@@ -66,6 +66,10 @@ struct Entity {
     // one it was seen at rather than where it is now. Drawn, but dimmed, so a
     // frozen box does not read as a bug.
     bool dormant = false;
+    // The origin above came from the cache, not from a live read. Only a stale
+    // position is kept out of the aim - a dormant body that still reads its own
+    // origin is still where it says it is.
+    bool origin_stale = false;
 };
 
 // Is this body dead? Both signals have to agree, because each one lies in a
@@ -1100,7 +1104,12 @@ public:
             // A dormant body is not on screen - the engine is not drawing it - so
             // its position is last-known and shooting at it would be shooting at a
             // memory. The ESP still draws it; the aim never sees it.
-            if (e.dormant && !include_team) { drop("dormant (aim view)"); continue; }
+            //
+            // Gated on a *stale* origin rather than on dormancy alone: a dormant
+            // entity that still reads its own node origin is where it says it is,
+            // and excluding those would quietly empty the aim list on a server
+            // that marks pawns dormant aggressively.
+            if (e.origin_stale && !include_team) { drop("stale position (aim view)"); continue; }
 
             const std::uintptr_t sn = ps.scene;
             if (!sn) { drop("no scene node"); continue; }
@@ -1123,6 +1132,7 @@ public:
                 Vec3 cached{};
                 if (cached_origin(e.pawn, cached)) {
                     e.origin = cached;
+                    e.origin_stale = true;
                 } else {
                     drop(is_dormant ? "dormant, never seen" : "origin implausible");
                     continue;

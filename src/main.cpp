@@ -46,11 +46,81 @@ static AimCfg  g_aim;
 static AimState g_aim_state;
 static std::atomic<bool> g_run{ true };
 
+// Session trace, written by the render thread once a second.
+static std::FILE* g_trace_f = nullptr;
+static std::uint64_t g_trace_at = 0;
+static const std::uint64_t g_t0 = GetTickCount64();
+
 static std::mutex g_mu;
 static std::shared_ptr<Game> g_game;
 static Process g_proc;
 static bool g_demo = false;
 static std::atomic<bool> g_menu_open{ false };
+
+// One line a second: what the list offered, what was drawn, and why the rest was
+// not. This is the only honest way to answer "it works on bots" after the fact.
+static void trace_idle(std::uint64_t now, const char* why) {
+    if (!g_trace_f || now - g_trace_at < 1000) return;
+    g_trace_at = now;
+    std::fprintf(g_trace_f, "t %7llu  %s\n",
+                 static_cast<unsigned long long>(now - g_t0), why);
+    std::fflush(g_trace_f);
+}
+
+static void trace_now(const Game& g, int team, std::uintptr_t pawn, std::uint64_t now) {
+    if (!g_trace_f || now - g_trace_at < 1000) return;
+    g_trace_at = now;
+
+    std::vector<Game::Drop> slips;
+    const std::vector<Entity> ents =
+        g.snapshot(team, pawn, /*force=*/true, /*sparse=*/false, &slips,
+                   /*include_team=*/true);
+
+    int en = 0, tm = 0, unk = 0, dorm = 0, stale = 0, bones = 0, seen = 0, dead = 0;
+    for (const Entity& e : ents) {
+        if (!e.team_known) ++unk;
+        else if (e.friendly) ++tm;
+        else ++en;
+        if (e.dormant) ++dorm;
+        if (e.origin_stale) ++stale;
+        if (e.bone_ok[kHead]) ++bones;
+        if (e.visible) ++seen;
+    }
+
+    struct Reason { const char* why; int n; };
+    Reason rs[10]{};
+    int rn = 0;
+    for (const Game::Drop& d : slips) {
+        if (std::strstr(d.why, "dead")) ++dead;
+        int i = 0;
+        for (; i < rn; ++i) if (std::strcmp(rs[i].why, d.why) == 0) { ++rs[i].n; break; }
+        if (i == rn && rn < 10) { rs[rn].why = d.why; rs[rn].n = 1; ++rn; }
+    }
+
+    char why[256]{};
+    std::size_t o = 0;
+    for (int i = 0; i < rn && o < sizeof why; ++i) {
+        o += static_cast<std::size_t>(std::snprintf(why + o, sizeof why - o, "%s%s x%d",
+                                                    i ? ", " : "", rs[i].why, rs[i].n));
+    }
+
+    char line[768];
+    std::snprintf(line, sizeof line,
+                  "t %7llu  pawn %llX team %d  cand %zu  drawn %zu  en %d tm %d unk %d "
+                  "dead %d dorm %d stale %d bones %d seen %d  aim idx %d px %.1f "
+                  "frame %.1f  bind %d  aiments %d  drops [%s]",
+                  static_cast<unsigned long long>(now - g_t0),
+                  static_cast<unsigned long long>(pawn), team,
+                  g.cand_snapshot().size(), ents.size(), en, tm, unk, dead, dorm, stale,
+                  bones, seen, g_aim_state.last_index,
+                  static_cast<double>(g_aim_state.last_px),
+                  static_cast<double>(g_aim_state.frame_ms),
+                  g_aim_state.aim_was_down ? 1 : 0, g_aim_state.ents_n, why);
+
+    std::fputs(line, g_trace_f);
+    std::fputc('\n', g_trace_f);
+    std::fflush(g_trace_f);
+}
 
 // WIN32 subsystem has no console; borrow the parent's when launched from a shell.
 static bool attach_console() {
@@ -882,6 +952,18 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdline, int) {
     const int sw = GetSystemMetrics(SM_CXSCREEN);
     const int sh = GetSystemMetrics(SM_CYSCREEN);
 
+    // Evidence, on disk, from every session. Every "it only breaks in a real
+    // match" so far has needed the same four numbers - candidates, drawn, why the
+    // rest were not, and the aim state - and asking for them mid-round is not a
+    // plan. One line a second to plate_trace.txt costs nothing.
+    if (!(cmdline && wcsstr(cmdline, L"--notrace"))) {
+        if (fopen_s(&g_trace_f, "plate_trace.txt", "w") != 0) g_trace_f = nullptr;
+        if (g_trace_f) {
+            std::fprintf(g_trace_f, "plate trace  build %s\n", build_stamp());
+            std::fflush(g_trace_f);
+        }
+    }
+
     Overlay overlay;
     if (!overlay.create(sw, sh, L"")) {
         attach_console();
@@ -1004,11 +1086,14 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdline, int) {
                 observer_bit = game->player_slot();
                 derived_bit = game->derived_slot();
                 controller_idx = game->viewer_slot();
+                trace_now(*game, team, pawn, now_ms);
 
                 Cam cam = game->camera(pawn, g_esp.recoil_cam);
                 fov_deg = cam.fov;
                 cam.use_matrix = false;   // eye-angle projection; see matrix_validates
                 drawn = draw_esp(dl, ents, cam, g_esp, w, h, g_aim_state.target_index);
+            } else {
+                trace_idle(now_ms, "live, but the local player did not resolve");
             }
         } else if (g_demo) {
             std::vector<Entity> ents;
@@ -1020,6 +1105,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdline, int) {
             cam.vm = vm;
             cam.use_matrix = true;
             drawn = draw_esp(dl, ents, cam, g_esp, w, h, -1);
+        } else {
+            trace_idle(GetTickCount64(), "no game process attached");
         }
 
         // A capture only makes sense while the panel is up: closing it must not

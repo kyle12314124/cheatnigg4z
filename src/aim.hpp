@@ -212,6 +212,7 @@ struct AimState {
     float last_px = 0.f;
     int   last_index = -1;
     LeadState lead;             // velocity estimator that feeds the lead
+    int   ents_n = 0;           // bodies the solver actually received this tick
 
     // Triggerbot click state.
     bool  trig_down = false;
@@ -832,6 +833,7 @@ inline bool aim_tick(const Game& g, const AimCfg& cfg, float w, float h, AimStat
     // Sparse: the solver needs the pelvis..head spine, not feet, hands or the
     // whole 32-bone array. Same walk, roughly a quarter of the bytes.
     in.ents = g.snapshot(team, pawn, fresh, /*sparse=*/true);
+    st.ents_n = static_cast<int>(in.ents.size());
 
     // Real tick length for the ease law, from the performance counter. NOT
     // GetTickCount64: that clock ticks at ~15.6 ms, so a 4 ms loop reads dt = 0

@@ -603,6 +603,39 @@ scan_world (16 chunks)   1161 us   -> 4x a second = 0.5% of one core
 An incremental rotation mutating a shared cache is a class of bug that only exists
 while it is running; a periodic full sweep has no state to corrupt. If the list is
 wrong now, it is wrong at the source, and `--why` will say so.
+## The trace — stop guessing, write the evidence
+
+Two rounds of "it only breaks on real players" were answered with theory and both
+times the theory was cheap to check and expensive to be wrong about. Every session
+now writes `plate_trace.txt` next to the exe, one line a second, overwritten per
+launch. No flags, no console, nothing to remember:
+
+```
+t    3110  pawn 42B27307000 team 3  cand 4  drawn 3  en 1 tm 2 unk 0
+dead 1 dorm 0 stale 0 bones 3 seen 0  aim idx 20 px 128.7  frame 6.9
+bind 1  aiments 2  drops [dead: zero health, life state gone x1]
+```
+
+| field | what it settles |
+|---|---|
+| `cand` | what the entity list offered - compare with the scoreboard |
+| `drawn` | how many got a box |
+| `en/tm/unk` | side of every drawn body, including the unreadable-team case |
+| `dorm` | bodies the network stopped refreshing, drawn dim at the last known spot |
+| `stale` | of those, how many are on a cached position |
+| `bones` | bodies with a resolved head bone |
+| `aim ... px ... bind` | if the solver had a target and how far off it was |
+| `aiments` | bodies the solver *received* - teammates and stale positions are not in it |
+| `drops` | why every other candidate was not drawn |
+
+`aiments` is the number that decides the aim argument. If `bind 1` and `aiments 0`
+in a round with enemies in front of you, the solver is being handed an empty list
+and the maths is irrelevant. If `aiments 2` and `px` stays at 200 with the bind
+down, it is receiving targets and failing to converge, and that is a different
+file.
+
+`--notrace` turns it off.
+
 ## The flick that only happens against real players — the lead was reading a stair as a speed
 
 Bots were fine. Real players flicked. That is not a tuning difference, it is a

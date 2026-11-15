@@ -59,6 +59,30 @@ plate - external ESP + aim overlay for CS2
     exclusion; an unsigned exe that reads another process looks like a cheat to
     Defender, because it is one.
 
+
+  THE TRACE (read this before reporting anything)
+  ----------------------------------------------
+  Every session writes plate_trace.txt next to the exe, one line a second,
+  overwritten each launch:
+
+    t    3110  pawn 42B27307000 team 3  cand 4  drawn 3  en 1 tm 2 unk 0
+    dead 1 dorm 0 stale 0 bones 3 seen 0  aim idx 20 px 128.7  frame 6.9
+    bind 1  aiments 2  drops [dead: zero health, life state gone x1]
+
+  cand   entities the entity list offered
+  drawn  bodies that got a box
+  en/tm  enemy / teammate / unknown side
+  dorm   bodies the network stopped refreshing (drawn dim, last known spot)
+  bones  bodies with a resolved head bone
+  aim    the solver's target index and its pixel error, and whether the bind was down
+  aiments the bodies the aim solver actually received (teammates and stale
+          positions are not in that list)
+  drops  why each remaining candidate was not drawn
+
+  Compare "cand" with the scoreboard's live player count. If they agree, the ESP
+  is complete and anyone without a box is outside your PVS - the server never
+  sent them, and no read-only external can invent them.
+
   SETTINGS
   --------
   Everything in the panel is saved to plate.cfg next to the exe when you exit
