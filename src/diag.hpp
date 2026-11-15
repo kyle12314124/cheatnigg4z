@@ -912,7 +912,10 @@ inline int run_chunks(const Offsets& off) {
                 if (vt < lo || vt >= hi) continue;
                 bool hit = false;
                 for (VtCount& v : seen) if (v.vt == vt) { ++v.n; hit = true; break; }
-                if (!hit && seen.size() < 16) seen.push_back({ vt, 1 });
+                // 64, not 16: this table is the diagnostic that has to be trusted
+                // when someone asks "are all the players in the list". A display
+                // cap that silently truncates is the same mistake as a scan cap.
+                if (!hit && seen.size() < 64) seen.push_back({ vt, 1 });
             }
         }
 
