@@ -82,14 +82,26 @@ match is running.
 |---|---|
 | window | `tkinter` toplevel, `overrideredirect`, `-topmost`, `-transparentcolor` for the background key |
 | click-through | `WM_NCHITTEST` answered with `HTTRANSPARENT`, **not** `WS_EX_TRANSPARENT` |
+| focus | `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`, and focus handed back to the game |
 | drawing | canvas items recreated each frame (boxes, skeletons, health bars, ghost boxes) |
 | aim input | `SendInput` with `MOUSEEVENTF_MOVE`, relative counts |
 
-The click-through detail matters: setting `WS_EX_TRANSPARENT` on a window that
-Tk has made layered with a colour key **destroys the key**, and the overlay
-becomes an invisible hole — it paints nothing and passes nothing. Returning
-`HTTRANSPARENT` from the window procedure gives the same "mouse goes through"
-behaviour without touching the layered attributes.
+Three details here are the difference between working and unusable, and all
+three were found the hard way:
+
+- **Tk wraps a toplevel.** `winfo_id()` returns the child that paints; the
+  wrapper above it owns the extended styles, the layered colour key, and the
+  incoming `WM_NCHITTEST`. Styles and hooks applied to the child fix nothing and
+  can kill painting. Everything targets the wrapper.
+- **Setting `WS_EX_TRANSPARENT` breaks the colour key**, so the window paints
+  nothing at all. Answering `WM_NCHITTEST` with `HTTRANSPARENT` gets the same
+  mouse pass-through without touching the layered attributes.
+- **A focused overlay shows the mouse cursor.** CS2 hides the hardware cursor
+  only while its own window is active, so one activating window means the game
+  stops reading raw mouse and every aim correction drags a visible arrow across
+  the desktop. The overlay is `WS_EX_NOACTIVATE`, the menu starts hidden, and
+  closing the menu — or holding an aim/trigger bind while something else has
+  focus — hands focus back to CS2 (`aim.refocus 0` disables that).
 
 ## Aim
 
@@ -125,6 +137,8 @@ Two things keep the lock stable:
 | `aim.settle_px` | stop correcting inside this error |
 | `aim.max_step` | ceiling on one correction, in mouse counts (90 ≈ 2° at 0.022) |
 | `aim.flip_yaw` / `aim.flip_pitch` | invert a term if a build's handedness differs |
+| `aim.lead_ms` | predict a moving head this far ahead; 0 (default) = aim at the model |
+| `aim.refocus` | hand focus back to the game while a bind is held |
 | `trigger.px` | how close to the head counts as "on target" for the triggerbot |
 | `trigger.delay_ms` | minimum gap between trigger clicks |
 

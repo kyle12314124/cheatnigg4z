@@ -82,8 +82,64 @@ GAME_MODULE = "client.dll"
 GWLP_WNDPROC = -4
 WM_NCHITTEST = 0x0084
 HTTRANSPARENT = -1
+SW_RESTORE = 9
 WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+WNDENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
 _WND_HOOKS = []
+
+u32.GetForegroundWindow.restype = wt.HWND
+u32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+u32.IsWindowVisible.argtypes = [wt.HWND]
+u32.EnumWindows.argtypes = [WNDENUMPROC, wt.LPARAM]
+u32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+u32.GetWindowTextW.argtypes = [wt.HWND, wt.WCHAR * 512, ctypes.c_int]
+u32.SwitchToThisWindow.argtypes = [wt.HWND, wt.BOOL]
+u32.SetForegroundWindow.argtypes = [wt.HWND]
+u32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+
+
+def find_game_window(pid: int) -> int:
+    """The widest visible top-level window that belongs to the game.
+
+    Its only use is handing focus back: CS2 only hides the hardware cursor while
+    its own window is active, so the moment one of ours takes focus the cursor
+    appears, the game stops reading raw mouse, and the aim drags that arrow
+    around the desktop."""
+    best, best_area = 0, 0
+    found = []
+
+    def visit(hwnd, _lp):
+        owner = wt.DWORD()
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value == pid and u32.IsWindowVisible(hwnd):
+            rect = wt.RECT()
+            if u32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                area = (rect.right - rect.left) * (rect.bottom - rect.top)
+                found.append((area, hwnd))
+        return True
+
+    cb = WNDENUMPROC(visit)
+    _WND_HOOKS.append(cb)
+    u32.EnumWindows(cb, 0)
+    for area, hwnd in found:
+        if area > best_area:
+            best, best_area = hwnd, area
+    return best
+
+
+def focus_window(hwnd: int) -> bool:
+    """Give the game focus back. SwitchToThisWindow works from a background
+    process, which SetForegroundWindow on its own does not."""
+    if not hwnd:
+        return False
+    hwnd = wt.HWND(hwnd)
+    if u32.GetForegroundWindow() == hwnd:
+        return True
+    u32.SwitchToThisWindow(hwnd, True)
+    if u32.GetForegroundWindow() == hwnd:
+        return True
+    u32.SetForegroundWindow(hwnd)
+    return u32.GetForegroundWindow() == hwnd
 
 
 def find_pid(name: str) -> int:
@@ -843,7 +899,74 @@ class Overlay:
             pass
         self.canvas = tk.Canvas(self.root, bg=self.bg, highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
+        self._no_activate()
         self._click_through()
+
+    def _top_hwnd(self) -> int:
+        """The real top-level window handle.
+
+        Tk wraps a toplevel: `winfo_id()` is the child that does the drawing, and
+        the wrapper above it is what owns the extended styles, the layered colour
+        key and the incoming WM_NCHITTEST. Everything is applied to the wrapper -
+        touching the child's styles instead kills painting and fixes nothing."""
+        u32.GetParent.argtypes = [wt.HWND]
+        u32.GetParent.restype = wt.HWND
+        self.root.update_idletasks()
+        child = wt.HWND(int(self.root.winfo_id()))
+        parent = u32.GetParent(child)
+        return int(parent or child)
+
+    def _no_activate(self):
+        """Never take focus, and stay out of alt-tab.
+
+        A topmost window that activates is what makes the hardware cursor appear
+        over a fullscreen-windowed game: CS2 only hides it while its own window
+        is foreground, so the instant an overlay steals focus the game stops
+        reading raw mouse and the aim starts dragging the visible arrow around.
+        """
+        GWL_EXSTYLE = -20
+        WS_EX_NOACTIVATE = 0x08000000
+        WS_EX_TOOLWINDOW = 0x00000080
+        u32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+        u32.GetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int]
+        u32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+        u32.SetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_ssize_t]
+        hwnd = wt.HWND(self._top_hwnd())
+        style = u32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+        u32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE,
+                              style | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
+        if not self._key_intact():
+            # One retry: the layered key is the only thing making the window
+            # transparent, and a lost key means an opaque fullscreen panel.
+            try:
+                self.root.attributes("-transparentcolor", "")
+                self.root.attributes("-transparentcolor", self.bg)
+            except Exception:
+                pass
+            self.root.update_idletasks()
+
+    def _key_intact(self) -> bool:
+        """True when the layered colour key is still installed on the wrapper."""
+        GWL_EXSTYLE = -20
+        WS_EX_LAYERED = 0x00080000
+        u32.GetLayeredWindowAttributes.argtypes = [
+            wt.HWND, ctypes.POINTER(wt.DWORD), ctypes.POINTER(ctypes.c_ubyte),
+            ctypes.POINTER(wt.DWORD)]
+        u32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+        u32.GetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int]
+        hwnd = wt.HWND(self._top_hwnd())
+        if not (u32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED):
+            return False
+        key = wt.DWORD(0)
+        alpha = ctypes.c_ubyte(0)
+        flags = wt.DWORD(0)
+        if not u32.GetLayeredWindowAttributes(hwnd, ctypes.byref(key),
+                                              ctypes.byref(alpha), ctypes.byref(flags)):
+            return False
+        # COLORREF order is 0x00BBGGRR, not RGB - compare like for like.
+        want = (int(self.bg[5:7], 16) << 16) | (int(self.bg[3:5], 16) << 8) \
+            | int(self.bg[1:3], 16)
+        return key.value == want
 
     def _click_through(self):
         """Click-through without touching the extended styles.
@@ -862,7 +985,7 @@ class Overlay:
                                         wt.WPARAM, wt.LPARAM]
 
         self.root.update()
-        hwnd = wt.HWND(int(self.root.winfo_id()))
+        hwnd = wt.HWND(self._top_hwnd())
         old = u32.GetWindowLongPtrW(hwnd, GWLP_WNDPROC)
 
         def handler(h, msg, wp, lp):
@@ -1032,6 +1155,34 @@ def aim_counts(eye, ang, target, dpp, smooth=1.0, max_step=90.0,
     return dx, dy, d_yaw, d_pitch
 
 
+def lead_point(prev, head, at, lead_ms):
+    """Where a moving head will be in `lead_ms`, from two observed samples.
+
+    Bots walk in straight lines; people strafe, stop, and jiggle. Optional, off
+    by default (`aim.lead_ms 0`), because the client already interpolates and
+    over-predicting an interpolated position is how an aim starts missing.
+
+    Speed is capped at 500 units/s and the prediction at one body length: a
+    respawned player reusing a slot teleports a bone, and predicting a teleport
+    is worse than ignoring it.
+    """
+    if not prev or lead_ms <= 0.0:
+        return head
+    pos, was = prev
+    dt = at - was
+    if not 0.004 < dt < 0.30:
+        return head
+    vx = (head[0] - pos[0]) / dt
+    vy = (head[1] - pos[1]) / dt
+    vz = (head[2] - pos[2]) / dt
+    speed = math.sqrt(vx * vx + vy * vy + vz * vz)
+    if speed > 500.0 or speed < 1.0:
+        return head
+    k = lead_ms / 1000.0
+    out = (head[0] + vx * k, head[1] + vy * k, head[2] + vz * k)
+    return head if dist3(out, head) > 64.0 else out
+
+
 class Aim:
     """Angle solver. Target by screen distance to the crosshair, then the mouse
     moves by the degree delta at the game's own sensitivity.
@@ -1060,6 +1211,8 @@ class Aim:
         self.last_dx = 0              # last correction actually sent
         self.last_dy = 0
         self.dpp = 0.0                # measured degrees per count, 0 = use cfg
+        self.focus_hook = None        # called while a bind is held, to keep the game focused
+        self.lead: dict[int, tuple] = {}   # pawn -> (last head, when it changed)
 
     def run(self):
         while not self.stop.is_set():
@@ -1104,6 +1257,18 @@ class Aim:
         self.target = e.index
         self.last_px = math.sqrt(best_d)
 
+        # Remember when the head actually moved, so lead is measured against the
+        # real bone-update gap rather than the polling rate.
+        now = time.monotonic()
+        prev = self.lead.get(e.pawn)
+        if prev is None or prev[0] != e.head:
+            old = prev
+            if len(self.lead) > 64:
+                self.lead.clear()
+            self.lead[e.pawn] = (e.head, now)
+            prev = old                 # lead is measured from the previous move
+        aim_point = lead_point(prev, e.head, now, cfg.aim_lead_ms)
+
         if cfg.trigger_on and key_down(cfg.trigger_bind):
             if self.last_px <= cfg.trigger_px:
                 now = time.monotonic()
@@ -1117,6 +1282,13 @@ class Aim:
         if self.last_px <= cfg.aim_settle_px:
             self.sent_ang = None
             return
+
+        # While a bind is held the game must own the mouse. If another window
+        # took focus, CS2 stops hiding the hardware cursor and stops reading raw
+        # mouse, and every correction then drags a visible arrow across the
+        # desktop instead of turning the view.
+        if self.focus_hook and (key_down(cfg.aim_bind) or key_down(cfg.trigger_bind)):
+            self.focus_hook()
 
         # Learn the real degrees-per-count from the move we last asked for: the
         # game applied it, so the angle difference is the measurable truth.
@@ -1138,7 +1310,7 @@ class Aim:
             return
 
         dpp = self.dpp or max(0.0005, cfg.sens * cfg.m_yaw)
-        dx, dy, d_yaw, d_pitch = aim_counts(eye, ang, e.head, dpp,
+        dx, dy, d_yaw, d_pitch = aim_counts(eye, ang, aim_point, dpp,
                                             cfg.aim_smooth, cfg.aim_max_step,
                                             cfg.aim_flip_yaw, cfg.aim_flip_pitch)
 
@@ -1181,6 +1353,8 @@ aim.sens 1.0
 aim.m_yaw 0.022
 aim.flip_yaw 0
 aim.flip_pitch 0
+aim.refocus 1
+aim.lead_ms 0
 trigger.on 0
 trigger.bind 0x05
 trigger.px 6
@@ -1193,7 +1367,8 @@ BOOL_FIELDS = {"esp_on": "esp.on", "box": "esp.box", "skeleton": "esp.skeleton",
                "health": "esp.health", "names": "esp.names",
                "teammates": "esp.teammates", "aim_on": "aim.on",
                "trigger_on": "trigger.on", "aim_flip_yaw": "aim.flip_yaw",
-               "aim_flip_pitch": "aim.flip_pitch"}
+               "aim_flip_pitch": "aim.flip_pitch", "aim_refocus": "aim.refocus",
+               "aim_lead_ms": "aim.lead_ms"}
 
 NUM_FIELDS = {"aim_bind": "aim.bind", "trigger_bind": "trigger.bind",
               "max_dist_m": "esp.max_dist_m", "ghost_ms": "esp.ghost_ms",
@@ -1224,6 +1399,8 @@ class Config:
         self.m_yaw = 0.022
         self.aim_flip_yaw = False
         self.aim_flip_pitch = False
+        self.aim_refocus = True
+        self.aim_lead_ms = 0.0
         self.trigger_on = False
         self.trigger_bind = 0x05
         self.trigger_px = 6.0
@@ -1275,11 +1452,13 @@ class Menu:
         self.aim = aim
         self.game = game
         self.vars = {}
-        self.visible = True
+        self.visible = False           # starts hidden: focus belongs to the game
+        self.on_hide = None
         self.win = tk.Toplevel()
         self.win.title("plate")
         self.win.attributes("-topmost", True)
         self.win.geometry("320x470+24+24")
+        self.win.withdraw()
 
         tk.Label(self.win, text="F1 hide   x close   F2 exit",
                  anchor="w").pack(fill="x", padx=8, pady=(8, 4))
@@ -1298,6 +1477,7 @@ class Menu:
                 ("aim smooth", "aim_smooth", 1, 6, 0.1),
                 ("aim settle px", "aim_settle_px", 0, 8, 0.1),
                 ("aim step", "aim_max_step", 5, 400, 5),
+                ("aim lead ms", "aim_lead_ms", 0, 120, 5),
                 ("sens", "sens", 0.1, 6, 0.05),
                 ("m_yaw", "m_yaw", 0.005, 0.05, 0.001),
                 ("esp dist m", "max_dist_m", 0, 400, 5),
@@ -1326,6 +1506,8 @@ class Menu:
         else:
             self.win.deiconify()
         self.visible = not self.visible
+        if not self.visible and self.on_hide:
+            self.on_hide()      # closing the panel hands focus back to the game
 
     def sync(self):
         for attr, var in self.vars.items():
@@ -1639,6 +1821,16 @@ def run_selftest() -> int:
                                max_step=10000.0, flip_pitch=True)
     check(dyfp > 0, "flip_pitch inverts the pitch term", f"dy {dyfp:.0f}")
 
+    # lead: a head moving 300 u/s for 30 ms is 9 units further on
+    lp = lead_point(((110.0, 0.0, 0.0), 0.0), (113.0, 0.0, 0.0), 0.01, 30.0)
+    check(abs(lp[0] - 122.0) < 0.5, "lead projects a moving head", f"x {lp[0]:.1f}")
+    check(lead_point(None, (113.0, 0.0, 0.0), 0.01, 30.0) == (113.0, 0.0, 0.0),
+          "lead needs two samples", "")
+    check(lead_point(((110.0, 0.0, 0.0), 0.0), (113.0, 0.0, 0.0), 0.01, 0.0)
+          == (113.0, 0.0, 0.0), "lead off is a no-op", "")
+    jump = lead_point(((0.0, 0.0, 0.0), 0.0), (900.0, 0.0, 0.0), 0.01, 30.0)
+    check(jump == (900.0, 0.0, 0.0), "lead ignores a teleport", "")
+
     check(abs(norm_deg(190) - (-170)) < 0.01, "norm_deg wraps", "")
     check(abs(dist3((0, 0, 0), (3, 4, 0)) - 5) < 1e-6, "dist3", "")
 
@@ -1732,6 +1924,25 @@ def run_overlay(cfg: Config, game):
         except OSError:
             trace = None
     renderer = Renderer(game, cfg, overlay, aim, trace)
+
+    # Hand focus back to the game: at launch (run.bat was started from Explorer),
+    # when the menu closes, and while an aim/trigger bind is held.
+    pid = getattr(game.p, "pid", 0)
+    game_hwnd = find_game_window(pid) if pid else 0
+    focus_state = {"at": 0.0}
+
+    def ensure_focus(force: bool = False) -> None:
+        if not cfg.aim_refocus or not game_hwnd or menu.visible:
+            return
+        now = time.monotonic()
+        if not force and now - focus_state["at"] < 0.5:
+            return
+        focus_state["at"] = now
+        focus_window(game_hwnd)
+
+    menu.on_hide = lambda: ensure_focus(True)
+    aim.focus_hook = ensure_focus
+    overlay.root.after(300, lambda: ensure_focus(True))
 
     threading.Thread(target=aim.run, daemon=True).start()
 
