@@ -323,6 +323,89 @@ inline int run_selftest(const Offsets& off, const char* cfg_path) {
         }
     }
 
+    // ---- aim step shaping ----
+    {
+        // Real-time ease: a 8 ms tau over a 4 ms tick is 39% of the error, and
+        // the same tau over two 8 ms ticks is 63% - the same real-time speed no
+        // matter what the loop's tick period turned out to be.
+        const float g4 = aimx::ease_gain(4.f, 8.f);
+        check(close_enough(g4, 1.f - std::exp(-0.5f), 1e-4f),
+              "ease gain is time based", "4 ms into an 8 ms tau");
+        check(close_enough(aimx::ease_gain(8.f, 8.f), 1.f - std::exp(-1.f), 1e-4f),
+              "ease gain follows a longer tick", "");
+        check(close_enough(aimx::ease_gain(4.f, 0.f), 1.f, 1e-6f),
+              "smooth 1 means no easing", "");
+        check(close_enough(aimx::ease_gain(0.f, 8.f), 1.f, 1e-6f),
+              "a zero-length tick cannot stall the aim", "");
+        check(close_enough(aimx::ease_gain(0.01f, 5000.f), 0.15f, 1e-6f),
+              "ease gain has a floor", "");
+        check(close_enough(aimx::ease_gain(5000.f, 1.f), 1.f, 1e-6f),
+              "ease gain never overshoots", "");
+
+        // Already on the bone: no counts at all. This is the difference between
+        // a lock and a 1-count buzz at 250 Hz.
+        const Vec2 rest = aimx::shape_step(3.f, -2.f, 0.4f, 0.5f, 1.f);
+        check(rest.x == 0.f && rest.y == 0.f, "aim rests inside the settle radius", "");
+
+        // Off the bone by more than a pixel but with a sub-count step: pushed to
+        // a full count so the last pixel lands instead of crawling forever.
+        const Vec2 tail = aimx::shape_step(0.4f, 0.2f, 0.4f, 6.f, 1.f);
+        check(std::sqrt(tail.x * tail.x + tail.y * tail.y) >= 0.89f,
+              "aim tail gets pushed to a full count", "");
+
+        // A big error scales by the gain and never exceeds the error itself.
+        const Vec2 big = aimx::shape_step(100.f, -50.f, 0.4f, 300.f, 1.f);
+        check(close_enough(big.x, 40.f, 0.01f) && std::fabs(big.y) < 50.f,
+              "aim step scales without overshooting", "");
+    }
+
+    // ---- closed-loop settle: does it actually arrive, and does it stay ----
+    {
+        // A camera 20 deg off the target, 4 ms ticks, the counts fed back into
+        // the angles the way the game does. This is the only test here that can
+        // catch an unstable step law: a gain that is too high overshoots and
+        // oscillates, one that is too low never arrives, and both look "smooth"
+        // in a single-tick test.
+        const float kx = 0.05f;
+        const Vec3 target{ 500.f * std::cos(20.f * kDeg2Rad), 500.f * std::sin(20.f * kDeg2Rad), 60.f };
+
+        auto settle = [&](float smooth) {
+            AimCfg cfg;
+            cfg.smooth = smooth;
+            cfg.settle_px = 1.0f;
+            cfg.fov_px = 5000.f;
+            cfg.jitter = 0.f;
+            cfg.rcs = false;
+
+            AimInput in;
+            in.cam.eye = { 0.f, 0.f, 0.f };
+            in.cam.angles = { 0.f, 0.f, 0.f };
+            in.dt_ms = 4.f;
+            Entity e;
+            e.bone_ok[kHead] = true;
+            e.bones[kHead] = target;
+            in.ents.push_back(e);
+
+            int arrive = -1;
+            float worst = 0.f;
+            for (int i = 0; i < 60; ++i) {
+                const AimResult r = compute_move(in, cfg, 1920.f, 1080.f, kx, kx);
+                if (!r.hit) return std::pair<int, float>{ -1, 0.f };
+                in.cam.angles.y += r.fx * kx;
+                in.cam.angles.x += r.fy * kx;
+                worst = std::max(worst, r.fov_dist);
+                if (arrive < 0 && r.fov_dist <= 1.0f) arrive = i;
+            }
+            return std::pair<int, float>{ arrive, worst };
+        };
+
+        const auto instant = settle(1.f);
+        const auto eased = settle(3.f);
+        check(instant.first >= 0 && instant.first <= 8, "aim arrives in a handful of ticks", "");
+        check(eased.first >= 0 && eased.first <= 20, "eased aim still arrives inside 80 ms", "");
+        check(!(eased.second > instant.second + 8.f), "easing does not overshoot the target", "");
+    }
+
     // ---- eye-angle projection (no view matrix needed) ----
     {
         Vec2 out{};

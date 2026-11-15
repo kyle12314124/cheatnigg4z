@@ -14,7 +14,8 @@ struct AimCfg {
     bool key_toggle = false;  // false = hold to aim, true = press to latch
     int  bone = kHead;
     float fov_px = 160.f;
-    float smooth = 3.f;
+    float smooth = 3.f;          // ease time constant in ticks; 1 = no easing at all
+    float settle_px = 1.0f;      // inside this of the bone: send nothing, hold
     float sensitivity = 1.60f;  // fallback only: measured live once the key is held
     float yaw = 0.022f;         // m_yaw
     float rcs_scale = 2.0f;     // weapon_recoil_scale
@@ -125,6 +126,7 @@ struct AimInput {
     Cam cam{};
     Vec3 punch{};
     std::vector<Entity> ents;
+    float dt_ms = 0.f;   // real time since the last tick; 0 = assume cfg.tick_ms
 };
 
 struct AimResult {
@@ -220,6 +222,48 @@ inline float cap_turn(float counts, float deg_per_count, float max_deg) {
     return (deg > 0.f ? max_deg : -max_deg) / deg_per_count;
 }
 
+// Exponential approach gain for a real time step. tau <= 0 means "no easing",
+// which is what smooth = 1 means.
+//
+// Two clamps, both deliberate: a tick so short it would barely move still gets
+// 15% (otherwise the correction stalls completely on a machine with a fast
+// clock), and a tick so long the maths would ask for more than the whole error
+// gets exactly the whole error (never overshoot the bone).
+inline float ease_gain(float dt_ms, float tau_ms) {
+    if (!(tau_ms > 0.f)) return 1.f;
+    if (!(dt_ms > 0.f)) return 1.f;
+    const float g = 1.f - std::exp(-dt_ms / tau_ms);
+    return g < 0.15f ? 0.15f : (g > 1.f ? 1.f : g);
+}
+
+// One tick of correction, in mouse counts.
+//
+// This replaces "error / smooth" per tick, which had three separate feel
+// problems that all showed up as "the aim is mushy but also twitchy":
+//
+//   - error/3 forever: the crosshair arrives *near* the head and then noses in,
+//     because a 1.5 count error becomes 0.5, rounds to 0, and stays forever.
+//     Anything under a count that is still pointing at a target more than a pixel
+//     off is now pushed to a full count, so the last pixel actually lands.
+//   - the divisor was per tick, not per millisecond: a delayed tick (the entity
+//     scan runs on this same thread) silently slowed the aim down in real time.
+//   - inside `settle_px` of the bone the answer is zero, full stop. A standing
+//     target used to get a 1-count correction every 4 ms, which is a visible buzz
+//     rather than a lock.
+inline Vec2 shape_step(float ex, float ey, float gain, float fov_px, float settle_px) {
+    if (fov_px <= settle_px) return Vec2{ 0.f, 0.f };
+
+    float x = ex * gain;
+    float y = ey * gain;
+    const float len = std::sqrt(x * x + y * y);
+    if (len > 0.f && len < 0.9f) {
+        const float s = 0.9f / len;
+        x *= s;
+        y *= s;
+    }
+    return Vec2{ x, y };
+}
+
 } // namespace aimx
 
 inline AimResult compute_move(const AimInput& in, const AimCfg& cfg, float w, float h,
@@ -279,9 +323,20 @@ inline AimResult compute_move(const AimInput& in, const AimCfg& cfg, float w, fl
     const float ky = pitch_per_dy != 0.f ? pitch_per_dy :  base;
     if (std::fabs(kx) <= 0.0001f || std::fabs(ky) <= 0.0001f) return r;
 
+    // Remaining error in counts, then shaped by a real time step instead of a
+    // fixed per-tick divisor. `smooth` is now a time constant: 1 = immediate,
+    // 3 = ~8 ms of ease, 10 = ~36 ms of glide.
+    const float nominal = cfg.tick_ms > 0 ? static_cast<float>(cfg.tick_ms) : 4.f;
+    const float dt = in.dt_ms > 0.f ? in.dt_ms : nominal;
     const float smooth = cfg.smooth < 1.f ? 1.f : cfg.smooth;
-    float mx = dyaw / kx / smooth;
-    float my = dpitch / ky / smooth;
+    const float tau = (smooth - 1.f) * nominal;
+    const float gain = aimx::ease_gain(dt, tau);
+
+    const float ex = dyaw / kx;
+    const float ey = dpitch / ky;
+    const Vec2 shaped = aimx::shape_step(ex, ey, gain, best_d, cfg.settle_px < 0.f ? 0.f : cfg.settle_px);
+    float mx = shaped.x;
+    float my = shaped.y;
 
     if (cfg.jitter > 0.f) {
         static int s = 0x2545F491;
@@ -409,19 +464,30 @@ inline bool aim_tick(const Game& g, const AimCfg& cfg, float w, float h, AimStat
 
     // Steering is cheap; the process reads are not. The server moves bodies at
     // its own tick (~15.6 ms), so rebuilding the entity list 250 times a second
-    // buys nothing but doubles the reads. 12 ms keeps us inside one tick.
+    // buys nothing but doubles the reads. 8 ms keeps the bone point inside half a
+    // server tick, which removed the visible "aim is a beat behind the body" lag
+    // that 12 ms left in.
     const std::uint64_t snap_now = GetTickCount64();
-    const bool fresh = snap_now - st.snap_at >= 12;
+    const bool fresh = snap_now - st.snap_at >= 8;
     if (fresh) st.snap_at = snap_now;
 
     // Sparse: the solver needs the pelvis..head spine, not feet, hands or the
     // whole 32-bone array. Same walk, roughly a quarter of the bytes.
     in.ents = g.snapshot(team, pawn, fresh, /*sparse=*/true);
+    in.dt_ms = st.tick_at ? static_cast<float>(snap_now - st.tick_at) : 0.f;
 
-    AimResult r = compute_move(in, cfg, w, h, st.yaw_per_dx, st.pitch_per_dy, st.target_index);    st.last_px = r.fov_dist;
+    AimResult r = compute_move(in, cfg, w, h, st.yaw_per_dx, st.pitch_per_dy, st.target_index);
+    st.last_px = r.fov_dist;
     st.last_dx = r.fx;
     st.last_dy = r.fy;
     st.last_index = r.index;
+
+    // A new target means a new direction: carrying the sub-count remainder from
+    // the old one lands the first correction a fraction of a pixel off, which is
+    // exactly where a switch feels sloppy.
+    if (r.index != st.target_index) {
+        st.rx = st.ry = 0.f;
+    }
 
     // ---- demo-shape humaniser -------------------------------------------
     // A demo of an aimbot that teleports 180 degrees in one tick is not evidence

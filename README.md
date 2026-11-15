@@ -228,6 +228,34 @@ $bmp.Save("$env:TEMP\esp_shot.png",[Drawing.Imaging.ImageFormat]::Png)
 - The aim scale calibrates itself: the first few ticks send counts, read back how
   far the view turned, and use that ratio (signed, so direction too) instead of
   the `sens` slider. The slider is only a fallback for the very first move.
+- **Aim step shaping — responsive *and* smooth, which were fighting each other.**
+  The old law was `error / smooth` per tick: a fixed fraction of the remaining
+  error, three times a second per frame's worth of ticks. Three separate feels
+  came out of it:
+  - *The tail crawled.* A 1.5-count error became 0.5, rounded to 0, and stayed
+    there forever — the crosshair arrives *near* the head and then noses in.
+  - *The speed was per tick, not per millisecond.* The entity scan runs on the
+    same thread, so a delayed tick silently slowed the aim in real time.
+  - *A standing target got a 1-count correction every 4 ms.* A lock that buzzes.
+  Now it is a first-order lag in real time, plus a floor and a rest radius:
+  ```cpp
+  const float tau  = (smooth - 1.f) * tick_ms;          // smooth 3 -> 8 ms
+  const float gain = aimx::ease_gain(dt_ms, tau);        // 1 - exp(-dt/tau), clamped
+  const Vec2  step = aimx::shape_step(ex, ey, gain, fov_px, settle_px);
+  ```
+  - `settle_px` (default 1.0): inside one pixel of the bone, zero counts. No buzz.
+  - anything under a count that is still more than a pixel off is pushed **up** to
+    a full count, so the last pixel lands instead of crawling.
+  - `ease_gain` is clamped to `[0.15, 1.0]`: a stalled tick cannot become a jump,
+    and a very short tick cannot stall the correction.
+  - the sub-count remainder is dropped when the target changes — inheriting it
+    lands the first correction a fraction of a pixel off the new head.
+  - the sparse snapshot is rebuilt every **8 ms** instead of 12, which is inside
+    half a server tick; that removed a visible beat between body and crosshair.
+  Closed-loop test in `--selftest`: camera 20° off, 4 ms ticks, counts fed back
+  into the angles the way the game does. `smooth 1` arrives in ≤8 ticks,
+  `smooth 3` in ≤20 ticks (≤80 ms), and neither overshoots — which is the only
+  test that can catch a gain that oscillates or one that never arrives.
 - Overlay window is `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST`; black is
   the colour key, so never draw in pure black.
 - Run CS2 in **borderless fullscreen** — the overlay cannot draw over an

@@ -93,7 +93,7 @@ inline void load(const char* path, EspCfg& e, AimCfg& a) {
 #undef AI
 
 #define AF(field) apply_float(m, "aim." #field, a.field);
-    AF(fov_px) AF(smooth) AF(sensitivity) AF(yaw) AF(rcs_scale) AF(recoil_cam)
+    AF(fov_px) AF(smooth) AF(settle_px) AF(sensitivity) AF(yaw) AF(rcs_scale) AF(recoil_cam)
     AF(jitter) AF(max_dist_m) AF(reaction_ms) AF(max_turn_dps) AF(trigger_px)
 #undef AF
 }
@@ -137,7 +137,7 @@ inline bool save(const char* path, const EspCfg& e, const AimCfg& a) {
 #undef AI2
 
 #define AF2(field) f << "aim." #field << ' ' << a.field << '\n'
-    AF2(fov_px); AF2(smooth); AF2(sensitivity); AF2(yaw); AF2(rcs_scale); AF2(recoil_cam);
+    AF2(fov_px); AF2(smooth); AF2(settle_px); AF2(sensitivity); AF2(yaw); AF2(rcs_scale); AF2(recoil_cam);
     AF2(jitter); AF2(max_dist_m); AF2(reaction_ms); AF2(max_turn_dps); AF2(trigger_px);
 #undef AF2
 

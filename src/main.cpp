@@ -243,6 +243,15 @@ static bool draw_panel(const Overlay& overlay, bool live, int targets, int with_
                 group("feel");
                 ImGui::SliderFloat("fov", &g_aim.fov_px, 10.f, 600.f, "%.0f px");
                 ImGui::SliderFloat("smooth", &g_aim.smooth, 1.f, 30.f, "%.1f");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("ease time constant, in ticks of the aim loop.\n"
+                                      "1 = immediate, 3 = ~8 ms, 10 = ~36 ms glide.\n"
+                                      "it is real time now, not a per-tick divisor.");
+                ImGui::SliderFloat("settle", &g_aim.settle_px, 0.f, 6.f, "%.1f px");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("inside this many pixels of the bone, send nothing.\n"
+                                      "stops the 1-count buzz on a standing target.\n"
+                                      "0 = always correct, never rest.");
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("1 = instant snap, higher = slower pull");
                 ImGui::SliderFloat("jitter", &g_aim.jitter, 0.f, 4.f, "%.2f");
                 ImGui::SliderFloat("max dist", &g_aim.max_dist_m, 0.f, 400.f, "%.0f m");
