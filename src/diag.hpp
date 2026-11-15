@@ -953,6 +953,31 @@ inline int run_chunks(const Offsets& off) {
     return 0;
 }
 
+// What the overlay actually loaded, after migration and defaults. Answers "why
+// does the panel not match what I saved" without reading the file by hand.
+//   plate.exe --cfg
+inline int run_cfg(const EspCfg& e, const AimCfg& a) {
+    std::printf("effective settings\n\n");
+    std::printf("  esp.vis_mode      %d   %s\n", e.vis_mode,
+                e.vis_mode == 0 ? "all pawns, no mask read"
+                                : e.vis_mode == 1 ? "all, unseen faded" : "only seen");
+    std::printf("  esp.teammates     %d   %s\n", e.teammates ? 1 : 0,
+                e.teammates ? "own side drawn" : "enemies only");
+    std::printf("  esp.max_dist_m    %.0f%s\n", e.max_dist_m, e.max_dist_m <= 0.f ? "  (unlimited)" : "");
+    std::printf("  esp.smooth_ms     %.0f\n", e.smooth_ms);
+    std::printf("\n");
+    std::printf("  aim.enabled       %d\n", a.enabled ? 1 : 0);
+    std::printf("  aim.fov_px        %.0f   acquisition radius\n", a.fov_px);
+    std::printf("  aim.smooth        %.1f\n", a.smooth);
+    std::printf("  aim.settle_px     %.1f\n", a.settle_px);
+    std::printf("  aim.realtime_ease %d\n", a.realtime_ease ? 1 : 0);
+    std::printf("  aim.key           %d\n", a.key);
+    std::printf("  aim.triggerbot    %d\n", a.triggerbot ? 1 : 0);
+    std::printf("  aim.visible_only  %d\n", a.visible_only ? 1 : 0);
+    std::printf("\n  source: plate.cfg (defaults where a key is absent)\n");
+    return 0;
+}
+
 // The solver, against live geometry, with the returned counts fed back into the
 // angles the way the game applies them. Prints one line per tick, so "the aimbot
 // is ass" becomes either "no target inside the fov" or "it lands in N ticks".

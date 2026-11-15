@@ -516,6 +516,13 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdline, int) {
         return rc;
     }
 
+    if (cmdline && wcsstr(cmdline, L"--cfg")) {
+        attach_console();
+        const int rc = run_cfg(g_esp, g_aim);
+        std::fflush(stdout);
+        return rc;
+    }
+
     if (cmdline && wcsstr(cmdline, L"--aimprobe")) {
         attach_console();
         const int rc = run_aimprobe(g_off, g_aim);

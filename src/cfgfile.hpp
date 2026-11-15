@@ -79,12 +79,14 @@ inline void load(const char* path, EspCfg& e, AimCfg& a) {
     LF(max_dist_m) LF(recoil_cam) LF(fov_circle) LF(hidden_alpha) LF(skel_width) LF(smooth_ms)
 #undef LF
     apply_int(m, "esp.vis_mode", e.vis_mode);
-    // Old files stored two booleans; keep reading them so an upgrade does not
-    // silently reset the filter.
-    { bool hide = false, dim = false;
-      apply_bool(m, "esp.visible_only", hide);
-      apply_bool(m, "esp.dim_hidden", dim);
-      if (hide) e.vis_mode = 2; else if (dim) e.vis_mode = 1; }
+    // The two booleans an old file may carry are deliberately NOT honoured.
+    //
+    // `esp.visible_only 1` meant "hide pawns my observer bit does not mark", and
+    // it is the single setting that can make the ESP look blind: on a map where
+    // that bit never lights, every box vanishes and nothing says why. Anyone who
+    // still has it in their file asked for it before "all pawns" existed, so the
+    // default is applied instead of silently resurrecting the wall check. Set it
+    // again in the panel if you actually want it - it is one radio button.
     apply_rgba(m, "esp.box_color", e.box_color);
     apply_rgba(m, "esp.skel_color", e.skel_color);
     apply_rgba(m, "esp.health_color", e.health_color);
