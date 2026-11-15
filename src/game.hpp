@@ -56,6 +56,7 @@ struct Entity {
     bool body_ok = false;
 
     bool visible = false;   // engine says the local player can see this pawn
+    bool friendly = false;  // same team as us - drawn, never aimed at
 };
 
 // Where one pawn's skeleton actually lives this build. Resolved at runtime and
@@ -91,6 +92,10 @@ public:
     struct Candidate {
         int index;
         std::uintptr_t pawn;
+        // True when this entry matched the reference player-pawn vtable. That is
+        // proof of class, so a later scalar read that comes back nonsense must not
+        // be allowed to drop it - see snapshot().
+        bool by_class = false;
     };
 
     std::uintptr_t entity(int idx) const {
@@ -220,9 +225,8 @@ public:
                 // regardless of class. Two reads per non-pawn entity, ~80 reads a
                 // sweep over a full list, and the wall against drawing boxes on
                 // weapons and props is still the health/team test.
-                if (ref_vt && vt == ref_vt) {
-                    // same class as us: nothing more to prove
-                } else {
+                const bool by_class = (ref_vt && vt == ref_vt);
+                if (!by_class) {
                     const int hp = health_of(e);
                     const int tm = team_of(e);
                     if (hp <= 0 || hp > 100 || (tm != 2 && tm != 3)) { ++junk; continue; }
@@ -238,7 +242,7 @@ public:
                 }
                 if (dup) continue;
 
-                fresh.push_back({ lo + slot, e });
+                fresh.push_back({ lo + slot, e, by_class });
             }
         }
         // A null chunk pointer means the engine has nothing there, so clearing the
@@ -950,12 +954,14 @@ public:
 
     std::vector<Entity> snapshot(int local_team, const std::uintptr_t local_pawn,
                                  bool force = false, bool sparse = false,
-                                 std::vector<Drop>* drops = nullptr) const {
+                                 std::vector<Drop>* drops = nullptr,
+                                 bool include_team = false) const {
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (!force && snap_ok_ && snap_sparse_ == sparse &&
                 GetTickCount64() - snap_stamp_ <= 8 &&
-                snap_team_ == local_team && snap_pawn_ == local_pawn) {
+                snap_team_ == local_team && snap_pawn_ == local_pawn &&
+                snap_inc_ == include_team) {
                 return snap_;
             }
         }
@@ -1003,10 +1009,20 @@ public:
             e.health = ps.health;
             e.team = ps.team;
             e.life = ps.life;
-            if (e.health <= 0 || e.health > 100) { drop("health out of range"); continue; }
+            // Class is proof, scalars are evidence. A pawn that matched the
+            // player-pawn vtable is a player even if the health read came back as
+            // 0 or garbage - a live enemy disappearing because of one bad read is
+            // exactly the "it only shows five" symptom. Only the life state is
+            // allowed to drop it, because a corpse really is not a target.
+            if (!c.by_class && (e.health <= 0 || e.health > 100)) {
+                drop("health out of range");
+                continue;
+            }
+            if (e.health < 0 || e.health > 100) e.health = 100;   // display only
             if (e.life > 1) { drop("life state: dead"); continue; }
-            if (e.team == local_team) { drop("teammate"); continue; }
             if (e.team != 2 && e.team != 3) { drop("no team"); continue; }
+            e.friendly = (e.team == local_team);
+            if (e.friendly && !include_team) { drop("teammate"); continue; }
 
             const std::uintptr_t sn = ps.scene;
             if (!sn) { drop("no scene node"); continue; }
@@ -1096,6 +1112,7 @@ public:
             snap_team_ = local_team;
             snap_pawn_ = local_pawn;
             snap_sparse_ = sparse;
+            snap_inc_ = include_team;
             snap_ok_ = true;
         }
         return out;
@@ -1179,6 +1196,7 @@ private:
     mutable int snap_team_ = 0;
     mutable std::uintptr_t snap_pawn_ = 0;
     mutable bool snap_sparse_ = false;
+    mutable bool snap_inc_ = false;
     mutable bool snap_ok_ = false;
 
     // Resting punch, learned while no shots are being fired. Guarded separately

@@ -31,6 +31,7 @@ struct EspCfg {
     //
     // Mode 0 also skips the mask read per pawn, so it is the cheapest of the three.
     int vis_mode = 0;
+    bool teammates = true;   // draw our own side too - the ESP shows the server, not a team
 
     float max_dist_m = 300.f;     // 0 = unlimited
     float recoil_cam = 2.f;       // punch * weapon_recoil_scale; 0 disables
@@ -43,6 +44,7 @@ struct EspCfg {
     float skel_color[4]   = { 0.92f, 0.92f, 0.98f, 1.f };
     float health_color[4] = { 0.20f, 0.90f, 0.30f, 1.f };
     float target_color[4] = { 1.00f, 0.28f, 0.35f, 1.f };   // aim target
+    float team_color[4]   = { 0.45f, 0.72f, 1.00f, 1.f };   // your own side
 };
 
 namespace espx {
@@ -350,7 +352,8 @@ inline int draw_esp(ImDrawList* dl, const std::vector<Entity>& ents, const Cam& 
         // what is drawn - only mode 1 fades, only mode 2 hides.
         const float alpha = (cfg.vis_mode >= 1 && !e.visible) ? cfg.hidden_alpha : 1.f;
         const bool locked = (e.index == aim_index);
-        const float* main_col = locked ? cfg.target_color : cfg.box_color;
+        const float* main_col = locked ? cfg.target_color
+                                       : (e.friendly ? cfg.team_color : cfg.box_color);
         const ImU32 main = espx::col(main_col, alpha);
 
         const Vec3 raw_head = e.body_ok ? e.head : (e.origin + Vec3{ 0.f, 0.f, 72.f });

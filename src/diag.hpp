@@ -1045,7 +1045,8 @@ inline int run_why(const Offsets& off) {
     }
 
     std::vector<Game::Drop> drops;
-    const auto ents = g.snapshot(team, pawn, /*force=*/true, /*sparse=*/false, &drops);
+    const auto ents = g.snapshot(team, pawn, /*force=*/true, /*sparse=*/false, &drops,
+                                 /*include_team=*/true);
 
     const auto cands = g.cand_snapshot();
     std::printf("local pawn 0x%llX team %d   %zu candidate(s), %zu drawn\n\n",
@@ -1056,7 +1057,7 @@ inline int run_why(const Offsets& off) {
         std::printf("  %4d  dropped: %s\n", d.index, d.why);
 
     std::printf("\n  drawn: ");
-    for (const Entity& e : ents) std::printf("%d(hp %d) ", e.index, e.health);
+    for (const Entity& e : ents) std::printf("%d(%s hp %d) ", e.index, e.friendly ? "TEAM" : "enemy", e.health);
     std::printf("\n");
 
     // Anything in the list that is neither drawn nor explained is the real bug,

@@ -72,7 +72,7 @@ inline void load(const char* path, EspCfg& e, AimCfg& a) {
     LB(skeleton) LB(skel_joints) LB(skel_thick)
     LB(health) LB(hp_ramp) LB(hp_text)
     LB(distance) LB(head_dot) LB(snapline)
-    LB(offscreen)
+    LB(offscreen) LB(teammates)
 #undef LB
 
 #define LF(field) apply_float(m, "esp." #field, e.field);
@@ -89,6 +89,7 @@ inline void load(const char* path, EspCfg& e, AimCfg& a) {
     apply_rgba(m, "esp.skel_color", e.skel_color);
     apply_rgba(m, "esp.health_color", e.health_color);
     apply_rgba(m, "esp.target_color", e.target_color);
+    apply_rgba(m, "esp.team_color", e.team_color);
 
 #define AB(field) apply_bool(m, "aim." #field, a.field);
     AB(enabled) AB(rcs) AB(realtime_ease) AB(key_toggle) AB(visible_only) AB(triggerbot) AB(trigger_toggle)
@@ -124,7 +125,7 @@ inline bool save(const char* path, const EspCfg& e, const AimCfg& a) {
     SB(skeleton); SB(skel_joints); SB(skel_thick);
     SB(health); SB(hp_ramp); SB(hp_text);
     SB(distance); SB(head_dot); SB(snapline);
-    SB(offscreen);
+    SB(offscreen); SB(teammates);
     f << "esp.vis_mode " << e.vis_mode << '\n';
 #undef SB
 
@@ -140,6 +141,7 @@ inline bool save(const char* path, const EspCfg& e, const AimCfg& a) {
     rgba("skel_color", e.skel_color);
     rgba("health_color", e.health_color);
     rgba("target_color", e.target_color);
+    rgba("team_color", e.team_color);
 
     f << '\n';
 #define AB2(field) f << "aim." #field << ' ' << (a.field ? 1 : 0) << '\n'

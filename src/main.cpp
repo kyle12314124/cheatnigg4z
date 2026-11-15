@@ -217,6 +217,11 @@ static bool draw_panel(const Overlay& overlay, bool live, int targets, int with_
                     ImGui::SetTooltip("the old wall check: hide pawns your own observer bit\n"
                                       "does not mark. if the bit is wrong on a map, boxes\n"
                                       "vanish - which is why 'all pawns' is the default.");
+                ImGui::Checkbox("teammates", &g_esp.teammates);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("draw your own side too, in the team colour.\n"
+                                      "the ESP shows the server, not one team.\n"
+                                      "the aimbot never aims at them either way.");
 
                 group("range and camera");
                 ImGui::SliderFloat("max dist", &g_esp.max_dist_m, 0.f, 500.f, "%.0f m");
@@ -906,21 +911,16 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdline, int) {
             }
 
             if (have) {
-                // The overlay rebuilds the whole list on its own schedule instead of
-                // borrowing the aim thread's. Two reasons: the aim thread stops
-                // scanning when the game briefly stops looking alive, and an
-                // incremental rotation mutates a shared cache that a bug in it can
-                // corrupt silently. A full sweep is 1.2 ms; at four a second that
-                // is half a percent of one core, and it makes "the ESP lost a
-                // player" structurally impossible rather than merely unlikely.
-                static std::uint64_t last_world = 0;
-                const std::uint64_t scan_now = GetTickCount64();
-                if (scan_now - last_world >= 250) {
-                    last_world = scan_now;
-                    game->scan_world();
-                }
+                // Rebuild the whole list here only if nobody else has recently.
+                // The aim thread sweeps every 400 ms; doing a full 1.2 ms sweep on
+                // the render thread every 250 ms was a dropped frame four times a
+                // second, which is felt as the game hitching - so this is the
+                // safety net, not the schedule.
+                if (game->scan_stale(600)) game->scan_world();
 
-                const std::vector<Entity> ents = game->snapshot(team, pawn);
+                const std::vector<Entity> ents =
+                    game->snapshot(team, pawn, /*force=*/false, /*sparse=*/false,
+                                   /*drops=*/nullptr, /*include_team=*/g_esp.teammates);
                 targets = static_cast<int>(ents.size());
                 for (const Entity& e : ents) {
                     if (e.bone_ok[kHead]) ++with_bones;
