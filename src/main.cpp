@@ -293,10 +293,15 @@ static bool draw_panel(const Overlay& overlay, bool live, int targets, int with_
 
                 group("feel");
                 ImGui::SliderFloat("fov", &g_aim.fov_px, 10.f, 900.f, "%.0f px");
-                ImGui::SliderFloat("smooth", &g_aim.smooth, 1.f, 30.f, "%.1f");
+                ImGui::SliderFloat("converge", &g_aim.smooth, 1.f, 20.f, "%.1f");
                 if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("error / smooth per tick - the original law.\n"
-                                      "1 = full error every tick, 3 = a third of it.");
+                    ImGui::SetTooltip("frames to reach the target. 1 = the whole error\n"
+                                      "every frame, which is a lock. 3 = a third per frame,\n"
+                                      "which trails a strafing player and never closes.");
+                ImGui::SliderFloat("lead", &g_aim.lead, 0.f, 2.f, "%.1f frames");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("aim where the body will be when the counts render,\n"
+                                      "not where the snapshot saw it. 0 = no lead.");
                 ImGui::Checkbox("realtime ease (beta)", &g_aim.realtime_ease);
                 if (ImGui::IsItemHovered())
                     ImGui::SetTooltip("swaps the divisor for a first-order lag in real\n"

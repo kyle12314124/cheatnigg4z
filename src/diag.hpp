@@ -1047,7 +1047,8 @@ inline int run_cfg(const EspCfg& e, const AimCfg& a) {
     std::printf("\n");
     std::printf("  aim.enabled       %d\n", a.enabled ? 1 : 0);
     std::printf("  aim.fov_px        %.0f   acquisition radius\n", a.fov_px);
-    std::printf("  aim.smooth        %.1f\n", a.smooth);
+    std::printf("  aim.smooth        %.1f   frames to converge (1 = lock)\n", a.smooth);
+    std::printf("  aim.lead          %.1f   frames of target motion\n", a.lead);
     std::printf("  aim.settle_px     %.1f\n", a.settle_px);
     std::printf("  aim.realtime_ease %d\n", a.realtime_ease ? 1 : 0);
     std::printf("  aim.key           %d\n", a.key);

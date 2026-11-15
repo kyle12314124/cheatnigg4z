@@ -400,52 +400,102 @@ if (st.sent_ok && st.last_px <= 40.f) { /* wait for the game to apply it */ }
 
 Far corrections go out every tick; near ones are paced.
 
-## Aim — one correction per rendered frame, paced against the measured frame
+## Aim — rebuilt: gain 1, one send per frame, and lead
 
-The image the engine draws is the only thing a correction can affect, so the
-ceiling on useful corrections is the frame rate - not this loop's tick rate. The
-loop runs at 250 Hz; a 144 Hz game consumes counts at 144 Hz. Everything above
-that is movement nobody sees, except as overshoot.
+Three separate faults made the aim feel broken, and only the third one was in the
+solver.
 
-The previous build skipped the "wait for the game to apply it" gate for anything
-further than 40 px from the bone, on the theory that far corrections all point the
-same way. They do - but two or three of them still landed **inside one frame**,
-each solved from angles that did not yet include the ones already sent. The view
-overshot and came back. That is the shudder.
+### 1. gain 0.33 cannot track anything
 
-The gate is now unconditional, and its timeout comes from the game itself:
+The shipped law was `error / smooth` with `smooth = 3`. That is a proportional
+controller with gain 0.33, and its standing error against a moving target is
+`(1/gain - 1) x target speed`: a strafing player at 400 px/s leaves a **800 px
+trail** the crosshair never closes. On a still target it needed ~8 frames just to
+arrive, which reads as being dragged rather than pulled.
+
+`smooth` is now **frames to converge** and ships at **1** - the whole error, every
+frame. A saved `aim.smooth` of exactly `3` (the old default, i.e. never touched) is
+migrated to 1 on load, the same once-only migration used for the dead `fov_px 160`.
+
+### 2. the settle radius was measuring the wrong point
+
+The dead band that stops a lock from buzzing was measured to the point in the
+snapshot. With lead on, the crosshair is deliberately *ahead* of that point, so
+every frame looked "already on target" and the dead band suppressed exactly the
+correction that would have kept up. The crosshair then alternated between dead on
+and one frame behind: a 6 px shake at half the frame rate.
+
+```cpp
+float aim_d = best_d;
+if (in.cam.project(aim_pt, px, w, h)) {        // aim_pt, not best_pt
+    aim_d = hypot(px.x - halfw, px.y - halfh);
+}
+if (settle > 0.f && aim_d <= settle) { /* hold */ }
+```
+
+### 3. no lead, so a strafing body always had one frame of escape
+
+Counts are rendered after they are computed. A player at 250 u/s covers ~2 units
+in a 7 ms frame, and at 40 m that is more than a head width. Velocity is a finite
+difference against the same point last frame - no history buffer, no smearing
+across a target switch - clamped to 900 u/s because a respawn is a teleport:
+
+```cpp
+Vec3 v = (best_pt - in.last_point) / fs;          // units per second
+if (len > 900.f) v = v * (900.f / len);
+aim_pt = best_pt + v * (fs * cfg.lead);           // cfg.lead defaults to 1 frame
+```
+
+### the numbers
+
+Closed loop, 144 Hz, a body strafing at ~400 px/s, measuring the residual *after*
+the correction and *after* the body has moved on:
+
+```
+smooth 3, no lead   18.9 px   <- the old shipped law
+smooth 1, no lead    6.0 px   <- gain fixed alone
+smooth 1, lead 1     0.0 px   <- locks
+```
+
+```
+[PASS] gain 1 tracks a strafing target closer than gain 1/3
+[PASS] lead removes the frame of target motion
+[PASS] lead holds a strafing target inside a head
+```
+
+### pacing, unchanged: one correction per rendered frame
+
+The loop runs at 250 Hz; the engine consumes counts at 60-240 Hz. Two corrections
+inside one frame are both solved from angles that do not include the other, and
+that is overshoot-and-return - the shudder. The gate is unconditional, and its
+timeout comes from the measured frame:
 
 ```cpp
 if (st.sent_ok) {
     const float frame = clamp(st.frame_ms, 4.f, 30.f);
-    const std::uint64_t timeout = (std::uint64_t)(frame * 1.25f + 0.5f);
     if (!aimx::input_consumed(raw.yaw, raw.pitch, st.sent_yaw, st.sent_pitch,
-                              since, 0.0008f, timeout))
-        return false;      // the last batch is still in flight
+                              since, 0.0008f, (std::uint64_t)(frame * 1.25f + 0.5f)))
+        return false;
 }
 ```
 
 `frame_ms` is measured, not assumed: a frame is any tick where the raw view angle
-actually changed. EMA of that gap, clamped to 2..60 ms so an alt-tab or a loading
-stutter cannot poison the estimate permanently.
-
-One send per frame is slower in wall time than three, so the stride grows while the
-crosshair is still far out:
-
-```cpp
-if (r.hit && !r.rest && r.fov_dist > 40.f) { r.fx *= 1.7f; r.fy *= 1.7f; }
-```
-
-0.33 of the remaining error per frame becomes 0.56 - still a contraction, so it
-cannot overshoot, and a 12 degree flick lands in half the frames.
-
-Selftest:
+changed, EMA'd and clamped to 2..60 ms.
 
 ```
 [PASS] aim gate holds while the view has not moved
 [PASS] aim gate releases on the frame timeout
 [PASS] aim gate releases as soon as the view moves
 [PASS] aim gate ignores sub epsilon noise
+```
+
+### the dials, in the order they matter
+
+```
+converge  1.0    frames to reach the target; 1 = lock, 3+ = a soft pull
+lead      1.0    frames of target motion; 0 turns prediction off
+settle    0.6    px dead band; raise it if a still target twitches
+fov       280    acquisition radius in px
 ```
 
 ### dead is dead only when both signals agree

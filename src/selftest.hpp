@@ -444,6 +444,71 @@ inline int run_selftest(const Offsets& off, const char* cfg_path) {
         }
     }
 
+    // ---- the shipped law against a moving target ----
+    // A proportional controller with gain below 1 cannot track: it settles at a
+    // standing error proportional to the target's speed, and that standing error
+    // is what "the aimbot is ass" looks like. Gain 1 closes it, and lead removes
+    // the one frame of motion the snapshot is always behind by.
+    {
+        const float px_per_deg = 1920.f / 90.f;
+        const float step_deg = 6.f / px_per_deg;    // ~400 px/s at 144 fps
+
+        auto track = [&](float smooth, float lead) {
+            AimCfg cfg;
+            cfg.smooth = smooth;
+            cfg.lead = lead;
+            cfg.settle_px = 0.6f;
+            cfg.fov_px = 9000.f;
+            cfg.jitter = 0.f;
+            cfg.realtime_ease = false;
+
+            AimInput in;
+            in.cam.eye = { 0.f, 0.f, 0.f };
+            in.cam.angles = { 0.f, 0.f, 0.f };
+            in.frame_ms = 1000.f / 144.f;
+            Entity e;
+            e.index = 7;
+            e.bone_ok[kHead] = true;
+            in.ents.push_back(e);
+
+            const float kx = 0.05f;
+            float target_yaw = 2.f;
+            float worst_late = 0.f;
+            for (int i = 0; i < 40; ++i) {
+                const float rad = target_yaw * kDeg2Rad;
+                in.ents[0].bones[kHead] = { 600.f * std::cos(rad), 600.f * std::sin(rad), 60.f };
+                const AimResult r = compute_move(in, cfg, 1920.f, 1080.f, kx, kx);
+                if (!r.hit) return 1e9f;
+                in.cam.angles.y += r.fx * kx;
+                in.cam.angles.x += r.fy * kx;
+                in.last_point = r.point;
+                in.last_index = r.index;
+
+                // Measure AFTER the correction and AFTER the body has moved on:
+                // that residual is what the next frame has to chase. Measured
+                // before the correction it would just report one frame of target
+                // motion for every law, lead or not.
+                target_yaw += step_deg;
+                const float rad2 = target_yaw * kDeg2Rad;
+                const Vec3 raw2{ 600.f * std::cos(rad2), 600.f * std::sin(rad2), 60.f };
+                const Vec3 want = angles_from_dir(raw2 - in.cam.eye);
+                const float ey = normalize_deg(want.y - in.cam.angles.y);
+                const float ep = normalize_deg(want.x - in.cam.angles.x);
+                const float miss = std::sqrt(ey * ey + ep * ep) * px_per_deg;
+                if (i >= 8) worst_late = std::max(worst_late, miss);
+            }
+            return worst_late;
+        };
+
+        const float lagging = track(3.f, 0.f);
+        const float locked  = track(1.f, 0.f);
+        const float led     = track(1.f, 1.f);
+
+        check(locked < lagging, "gain 1 tracks a strafing target closer than gain 1/3", "");
+        check(led < locked * 0.5f, "lead removes the frame of target motion", "");
+        check(led < 4.f, "lead holds a strafing target inside a head", "");
+    }
+
     // ---- settle radius: a lock, not a buzz ----
     {
         AimCfg cfg;

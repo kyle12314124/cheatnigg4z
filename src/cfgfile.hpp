@@ -104,7 +104,7 @@ inline void load(const char* path, EspCfg& e, AimCfg& a) {
 
 #define AF(field) apply_float(m, "aim." #field, a.field);
     AF(fov_px) AF(smooth) AF(settle_px) AF(sensitivity) AF(yaw) AF(rcs_scale) AF(recoil_cam)
-    AF(jitter) AF(max_dist_m) AF(reaction_ms) AF(max_turn_dps) AF(trigger_px)
+    AF(jitter) AF(max_dist_m) AF(reaction_ms) AF(max_turn_dps) AF(trigger_px) AF(lead)
 #undef AF
 
     // The shipped acquisition radius used to be 160 px, which is a ~12 degree cone
@@ -113,6 +113,13 @@ inline void load(const char* path, EspCfg& e, AimCfg& a) {
     // value never moved the slider, so it is migrated once rather than left to make
     // the aim look broken.
     if (a.fov_px == 160.f) a.fov_px = 280.f;
+
+    // `aim.smooth` used to ship as 3, meaning "a third of the error per frame".
+    // That is a gain of 0.33, which never closes a moving target and took eight
+    // frames to reach a still one. Nobody who left it alone wanted a trail that
+    // long, so it is migrated once; 1 is the full error per frame, i.e. a lock.
+    // Anyone who genuinely picked a softer pull will have a value other than 3.
+    if (a.smooth == 3.f) a.smooth = 1.f;
 }
 
 inline bool save(const char* path, const EspCfg& e, const AimCfg& a) {

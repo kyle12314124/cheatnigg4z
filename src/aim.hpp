@@ -14,8 +14,9 @@ struct AimCfg {
     bool key_toggle = false;  // false = hold to aim, true = press to latch
     int  bone = kHead;
     float fov_px = 280.f;      // acquisition radius, pixels from the crosshair
-    float smooth = 3.f;          // ease time constant in ticks; 1 = no easing at all
+    float smooth = 1.f;          // frames to converge: 1 = full error every frame (a lock)
     float settle_px = 0.6f;      // inside this of the bone: send nothing, hold
+    float lead = 1.f;            // frames of target motion to lead, 0 = aim at where it was
     bool realtime_ease = false;  // new step law; off = the original error/smooth
     float sensitivity = 1.60f;  // fallback only: measured live once the key is held
     float yaw = 0.022f;         // m_yaw
@@ -133,6 +134,14 @@ struct AimInput {
     Vec3 punch{};
     std::vector<Entity> ents;
     float dt_ms = 0.f;   // real time since the last tick; 0 = assume cfg.tick_ms
+
+    // For lead. The point the solver aimed at last frame and the index it
+    // belonged to, plus the measured frame interval, so it can estimate the
+    // body's velocity and aim where it will be when the counts are rendered
+    // rather than where it was when they were computed.
+    Vec3 last_point{};
+    int   last_index = -1;
+    float frame_ms = 7.f;
 };
 
 struct AimResult {
@@ -144,6 +153,7 @@ struct AimResult {
     float fy = 0.f;   // corrections under one count never move the mouse
     float fov_dist = 0.f;
     int index = -1;   // entity index chosen, for target stickiness
+    Vec3 point{};     // the world point that was aimed at, for next frame's lead
 };
 
 // Sub-count remainder carried between ticks. Without it, smooth=4 on a small
@@ -175,6 +185,8 @@ struct AimState {
     float last_dy = 0.f;
     float last_px = 0.f;
     int   last_index = -1;
+    Vec3  last_aim_pt{};
+    int   last_aim_index = -1;
 
     // Triggerbot click state.
     bool  trig_down = false;
@@ -370,9 +382,49 @@ inline AimResult compute_move(const AimInput& in, const AimCfg& cfg, float w, fl
     if (keep) { best = keep; best_pt = keep_pt; }
     if (!best) return r;
 
-    const Vec3 want = angles_from_dir(best_pt - in.cam.eye);
+    // Lead. One frame of target motion is not free: a strafing player covers
+    // ~2 units at 250 u/s and a 7 ms frame, and at 40 m that is several pixels -
+    // more than a head. Aiming at the point the snapshot reported therefore
+    // leaves a standing offset exactly the size of one frame of movement, no
+    // matter how perfect the gain is, because the counts are applied after the
+    // body has already moved.
+    //
+    // Velocity is a finite difference against the same point last frame, which
+    // needs no history buffer and cannot smear across a target switch. Clamped,
+    // because a respawn or a slot recycle is a teleport and predicting 2000 u/s
+    // for one frame would fling the crosshair.
+    Vec3 aim_pt = best_pt;
+    if (cfg.lead > 0.f && in.last_index == best->index &&
+        (in.last_point.x != 0.f || in.last_point.y != 0.f || in.last_point.z != 0.f)) {
+        const float fs = (in.frame_ms > 1.f ? in.frame_ms : 7.f) / 1000.f;
+        Vec3 v = (best_pt - in.last_point) / fs;
+        float len = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+        const float kMaxSpeed = 900.f;   // past any player, short of a teleport
+        if (len > kMaxSpeed) { v = v * (kMaxSpeed / len); len = kMaxSpeed; }
+        if (len > 1.f) aim_pt = best_pt + v * (fs * cfg.lead);
+    }
+
+    const Vec3 want = angles_from_dir(aim_pt - in.cam.eye);
     float dpitch = normalize_deg(want.x - in.cam.angles.x);
     float dyaw   = normalize_deg(want.y - in.cam.angles.y);
+
+    // Distance in pixels from the crosshair to the point we actually aim at.
+    //
+    // This must be the leaded point, not the raw one. Measured to the raw point,
+    // a leading solver looks "already on target" every frame - the crosshair is
+    // level with where the body was - and the settle radius then stops exactly
+    // the correction that would have kept up with it. The result is a crosshair
+    // that alternates between dead on and one frame behind: a 6 px shake at half
+    // the frame rate.
+    float aim_d = best_d;
+    {
+        const float halfw = w * 0.5f, halfh = h * 0.5f;
+        Vec2 px{};
+        if (in.cam.project(aim_pt, px, w, h)) {
+            const float ax = px.x - halfw, ay = px.y - halfh;
+            aim_d = std::sqrt(ax * ax + ay * ay);
+        }
+    }
 
     if (cfg.rcs) {
         dpitch -= in.punch.x * cfg.rcs_scale;
@@ -388,48 +440,73 @@ inline AimResult compute_move(const AimInput& in, const AimCfg& cfg, float w, fl
     const float ky = pitch_per_dy != 0.f ? pitch_per_dy :  base;
     if (std::fabs(kx) <= 0.0001f || std::fabs(ky) <= 0.0001f) return r;
 
-    // Remaining error in counts. Two laws, and the default is the old one: the
-    // real-time ease is behind `realtime_ease` because it measurably changed the
-    // feel and the feel is not mine to change without being asked twice.
+    // How much of the remaining error goes out this frame.
     //
-    // old law:  error / smooth per tick - a fixed fraction of what is left.
-    // new law:  first-order lag in real time, with a settle radius and a tail
-    //           floor so the last pixel lands and a still target is not buzzed.
+    // `smooth` is frames-to-converge, not a magic divisor. 1 means the whole
+    // error, every frame - which is what a lock looks like: one correction, then
+    // nothing, because the next frame's error is inside the settle radius.
+    //
+    // It used to default to 3, and that was the bug behind "the aimbot is ass".
+    // A fixed 1/3 of the error per frame is a proportional controller with gain
+    // 0.33, which never converges to a moving target: it settles at a standing
+    // error of (1/gain - 1) x target speed, so a strafing enemy at 400 px/s left
+    // an 800 px trail the crosshair could never close. On a still target it took
+    // eight frames to arrive, and eight frames of travel looks like the aim is
+    // being dragged rather than yanked.
+    const float smooth = cfg.smooth < 1.f ? 1.f : cfg.smooth;
+    const float settle = cfg.settle_px < 0.f ? 0.f : cfg.settle_px;
     float mx = 0.f;
     float my = 0.f;
-    const float settle = cfg.settle_px < 0.f ? 0.f : cfg.settle_px;
 
-    // Already on the bone. Both laws share this, because it is not a shaping law:
-    // it is the difference between a lock and a buzz.
+    // Already on the bone. This is not shaping, it is the difference between a
+    // lock and a buzz:
     //
-    // With the plain divisor, a 2 px error sends 1 count (0.6 px), which leaves
-    // 1.4 px, which rounds to 0, so the carried sub-count remainder builds until
-    // it crosses another count and fires again - a ~1-count pulse several times a
-    // frame. On a still target that is the vibration, and on a moving one it is
-    // the overshoot-and-return that reads as jitter. Inside the radius the answer
-    // is zero counts and the remainder is dropped, so nothing accumulates.
-    if (settle > 0.f && best_d <= settle) {
+    // one count is about half a pixel at 90 fov on 1080p. With the whole error
+    // going out, a 0.9 px error becomes 2 counts, lands at -0.1 px, and the next
+    // frame sends 0 - so nothing oscillates. But a 0.7 px error becomes 1 count,
+    // which lands at +0.2 the other way, and without a dead band the two states
+    // alternate forever: the ~1-count pulse is the visible vibration on a still
+    // target.
+    if (settle > 0.f && aim_d <= settle) {
         r.hit = true;
         r.rest = true;
-        r.fov_dist = (keep == best) ? keep_d : best_d;
+        r.fov_dist = aim_d;
         r.index = best->index;
+        r.point = best_pt;
         return r;
     }
 
     if (cfg.realtime_ease) {
         const float nominal = cfg.tick_ms > 0 ? static_cast<float>(cfg.tick_ms) : 4.f;
         const float dt = in.dt_ms > 0.f ? in.dt_ms : nominal;
-        const float smooth = cfg.smooth < 1.f ? 1.f : cfg.smooth;
         const float tau = (smooth - 1.f) * nominal;
         const float gain = aimx::ease_gain(dt, tau);
         const Vec2 shaped = aimx::shape_step(dyaw / kx, dpitch / ky, gain, best_d,
-                                             cfg.settle_px < 0.f ? 0.f : cfg.settle_px);
+                                             settle);
         mx = shaped.x;
         my = shaped.y;
     } else {
-        const float smooth = cfg.smooth < 1.f ? 1.f : cfg.smooth;
         mx = dyaw / kx / smooth;
         my = dpitch / ky / smooth;
+    }
+
+    // The last sub-count of the error. With smooth = 1 the whole error is asked
+    // for, so the only thing left over is rounding: 0.4 of a count is not sent,
+    // and the caller carries it, so a target that is 0.2 px away still gets a
+    // count eventually instead of sitting there forever. That carry is what makes
+    // the settle radius the only dead band - there is no second one hiding in the
+    // rounding.
+    if (smooth <= 1.f && !cfg.realtime_ease) {
+        // A single count is the floor of what the mouse can express. Asking for
+        // less than one while the error is larger than the settle radius means
+        // the pulse never fires at all, which reads as "it stops just short".
+        const float want_len = std::sqrt(mx * mx + my * my);
+        const float err_len  = std::sqrt((dyaw / kx) * (dyaw / kx) + (dpitch / ky) * (dpitch / ky));
+        if (want_len > 0.f && want_len < 1.f && err_len >= 1.f) {
+            const float s = 1.f / want_len;
+            mx *= s;
+            my *= s;
+        }
     }
 
     if (cfg.jitter > 0.f) {
@@ -443,8 +520,9 @@ inline AimResult compute_move(const AimInput& in, const AimCfg& cfg, float w, fl
     r.fy = my;
     r.dx = static_cast<int>(std::lround(mx));
     r.dy = static_cast<int>(std::lround(my));
-    r.fov_dist = (keep == best) ? keep_d : best_d;
+    r.fov_dist = aim_d;
     r.index = best->index;
+    r.point = best_pt;
     return r;
 }
 
@@ -459,6 +537,8 @@ inline bool aim_tick(const Game& g, const AimCfg& cfg, float w, float h, AimStat
         st.tick_at = 0;
         st.sent_ok = false;
         st.sent_at = 0;
+        st.last_aim_pt = {};
+        st.last_aim_index = -1;
     };
     const auto release_trigger = [&] {
         if (st.trig_down) {
@@ -500,6 +580,9 @@ inline bool aim_tick(const Game& g, const AimCfg& cfg, float w, float h, AimStat
     AimInput in;
     in.cam = g.camera(pawn, cfg.recoil_cam);
     in.punch = in.cam.punch;   // the camera already read it; no second process read
+    in.last_point = st.last_aim_pt;
+    in.last_index = st.last_aim_index;
+    in.frame_ms = st.frame_ms;
 
     // Measure the real degrees-per-count from what the game did with the counts
     // we sent - signed, so direction is learned too. The counters accumulate
@@ -636,18 +719,8 @@ inline bool aim_tick(const Game& g, const AimCfg& cfg, float w, float h, AimStat
     st.last_dx = r.fx;
     st.last_dy = r.fy;
     st.last_index = r.index;
-
-    // One correction per frame is the fastest the engine can show, so a long
-    // approach now takes as many frames as it has room for. Give it a longer
-    // stride while it is still far out: 0.33 of the remaining error per frame
-    // against a 12 degree error is ~9 frames of travel, which reads as a lazy
-    // swing. 1.7x that is still a contraction (0.56 < 1), so it cannot
-    // overshoot, and the same flick lands in half the frames.
-    if (r.hit && !r.rest && r.fov_dist > 40.f) {
-        constexpr float far_stride = 1.7f;
-        r.fx *= far_stride;
-        r.fy *= far_stride;
-    }
+    st.last_aim_pt = r.point;
+    st.last_aim_index = r.index;
 
     // ---- demo-shape humaniser -------------------------------------------
     // A demo of an aimbot that teleports 180 degrees in one tick is not evidence
