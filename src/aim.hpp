@@ -128,6 +128,33 @@ inline int poll_any_key(std::uint64_t armed_at) {
     return 0;
 }
 
+// Velocity for the lead, measured from *when the point actually changed*.
+//
+// This is the difference between a bot match and a real one, and it is why the
+// aim only flicked against real players.
+//
+// A remote player's bones are written by the server's snapshot: 64 times a
+// second online, 128 on a faceit server. The solver ticks at 250 Hz and the game
+// renders faster than both. So three ticks out of four see the *same* bone
+// position - delta zero - and the fourth sees the whole 15.6 ms of movement.
+// Dividing that delta by one 7 ms frame reports double the real speed, and the
+// tick after it divides zero by 7 ms and reports nothing at all. The crosshair
+// predicts twice as far as the body will travel, then stops predicting: a flick,
+// sixty-four times a second, in the same direction every time.
+//
+// A bot on a listen server moves on every single frame, which is exactly why the
+// same code felt fine there.
+//
+// So: divide by the gap between two *different* points, and hold the last
+// velocity while the bones sit still. A stair becomes a ramp.
+struct LeadState {
+    Vec3  pt{};         // last point seen for `index`
+    Vec3  vel{};        // world units per second, held between server updates
+    int   index = -1;
+    float at = 0.f;     // ms, when `pt` last changed
+    bool  has = false;
+};
+
 // Everything the solver needs, with no process behind it. Lets the same maths
 // run against the demo scene and against the live game.
 struct AimInput {
@@ -136,12 +163,10 @@ struct AimInput {
     std::vector<Entity> ents;
     float dt_ms = 0.f;   // real time since the last tick; 0 = assume cfg.tick_ms
 
-    // For lead. The point the solver aimed at last frame and the index it
-    // belonged to, plus the measured frame interval, so it can estimate the
-    // body's velocity and aim where it will be when the counts are rendered
-    // rather than where it was when they were computed.
-    Vec3 last_point{};
-    int   last_index = -1;
+    // Lead. `lead` is caller-owned and updated in place, so the velocity survives
+    // between ticks; `t_ms` is the clock that samples it (0 = the wall clock).
+    LeadState* lead = nullptr;
+    float t_ms = 0.f;
     float frame_ms = 7.f;
 };
 
@@ -186,8 +211,7 @@ struct AimState {
     float last_dy = 0.f;
     float last_px = 0.f;
     int   last_index = -1;
-    Vec3  last_aim_pt{};
-    int   last_aim_index = -1;
+    LeadState lead;             // velocity estimator that feeds the lead
 
     // Triggerbot click state.
     bool  trig_down = false;
@@ -427,22 +451,50 @@ inline AimResult compute_move(const AimInput& in, const AimCfg& cfg, float w, fl
     // because a respawn or a slot recycle is a teleport and predicting 2000 u/s
     // for one frame would fling the crosshair.
     Vec3 aim_pt = best_pt;
-    if (cfg.lead > 0.f && in.last_index == best->index &&
-        (in.last_point.x != 0.f || in.last_point.y != 0.f || in.last_point.z != 0.f)) {
+    if (cfg.lead > 0.f && in.lead) {
+        LeadState& L = *in.lead;
+        const float now = (in.t_ms > 0.f) ? in.t_ms : static_cast<float>(aimx::now_ms());
         const float fs = (in.frame_ms > 1.f ? in.frame_ms : 7.f) / 1000.f;
-        const Vec3 delta = best_pt - in.last_point;
-        const float step = std::sqrt(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z);
 
-        // An index is a slot, and a slot gets reused. If the point that "belongs"
-        // to this index moved further in one frame than a body can run, it is not
-        // this body - it is the previous occupant. Predicting from that throws the
-        // crosshair sideways for one frame, which is a flick with no visible cause.
-        if (step < 40.f) {
-            Vec3 v = delta / fs;
-            const float len = step / fs;
-            const float kMaxSpeed = 900.f;   // past any player, short of a teleport
-            if (len > kMaxSpeed) v = v * (kMaxSpeed / len);
-            if (len > 1.f) aim_pt = best_pt + v * (fs * cfg.lead);
+        if (!L.has || L.index != best->index) {
+            L.index = best->index;
+            L.pt = best_pt;
+            L.vel = {};
+            L.at = now;
+            L.has = true;
+        } else {
+            const Vec3 d = best_pt - L.pt;
+            const float step = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+            const float gap = now - L.at;
+
+            if (step > 0.02f) {
+                // An index is a slot, and a slot gets reused. If the point that
+                // "belongs" to this index moved further than a body can run, it is
+                // not this body - it is the previous occupant. Predicting from
+                // that flings the crosshair sideways for one frame.
+                if (step < 40.f && gap > 0.5f && gap < 150.f) {
+                    const float gs = gap / 1000.f;
+                    Vec3 v = d / gs;
+                    const float speed = step / gs;
+                    const float kMaxSpeed = 900.f;   // past any player, short of a teleport
+                    if (speed > kMaxSpeed) v = v * (kMaxSpeed / speed);
+                    L.vel = v;
+                } else {
+                    L.vel = {};        // teleport, or a read that stalled for too long
+                }
+                L.pt = best_pt;
+                L.at = now;
+            } else if (gap > 60.f) {
+                // 60 ms of silence is nearly four missed snapshots. A body that
+                // was moving produces an update every 15.6 ms online, so this is
+                // a body that stopped - and holding the old velocity would aim
+                // ahead of a standing target for as long as the memory lasted.
+                L.vel = {};
+            }
+        }
+
+        if (L.vel.x != 0.f || L.vel.y != 0.f || L.vel.z != 0.f) {
+            aim_pt = best_pt + L.vel * (fs * cfg.lead);
         }
     }
 
@@ -591,8 +643,7 @@ inline bool aim_tick(const Game& g, const AimCfg& cfg, float w, float h, AimStat
         st.tick_at = 0;
         st.sent_ok = false;
         st.sent_at = 0;
-        st.last_aim_pt = {};
-        st.last_aim_index = -1;
+        st.lead = {};
     };
     const auto release_trigger = [&] {
         if (st.trig_down) {
@@ -645,8 +696,8 @@ inline bool aim_tick(const Game& g, const AimCfg& cfg, float w, float h, AimStat
     // opt-in via cfg.rcs.
     in.cam = g.camera(pawn, 0.f);
     in.punch = cfg.rcs ? g.aim_punch(pawn) : Vec3{};
-    in.last_point = st.last_aim_pt;
-    in.last_index = st.last_aim_index;
+    in.lead = &st.lead;
+    in.t_ms = static_cast<float>(aimx::now_ms());
     in.frame_ms = st.frame_ms;
 
     // Measure the real degrees-per-count from what the game did with the counts
@@ -804,8 +855,6 @@ inline bool aim_tick(const Game& g, const AimCfg& cfg, float w, float h, AimStat
     st.last_dx = r.fx;
     st.last_dy = r.fy;
     st.last_index = r.index;
-    st.last_aim_pt = r.point;
-    st.last_aim_index = r.index;
 
     // ---- demo-shape humaniser -------------------------------------------
     // A demo of an aimbot that teleports 180 degrees in one tick is not evidence

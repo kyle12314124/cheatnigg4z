@@ -466,6 +466,9 @@ inline int run_selftest(const Offsets& off, const char* cfg_path) {
             in.cam.eye = { 0.f, 0.f, 0.f };
             in.cam.angles = { 0.f, 0.f, 0.f };
             in.frame_ms = 1000.f / 144.f;
+            LeadState lv;
+            in.lead = &lv;
+            float clock = 0.f;
             Entity e;
             e.index = 7;
             e.bone_ok[kHead] = true;
@@ -475,14 +478,14 @@ inline int run_selftest(const Offsets& off, const char* cfg_path) {
             float target_yaw = 2.f;
             float worst_late = 0.f;
             for (int i = 0; i < 40; ++i) {
+                in.t_ms = clock;
+                clock += in.frame_ms;
                 const float rad = target_yaw * kDeg2Rad;
                 in.ents[0].bones[kHead] = { 600.f * std::cos(rad), 600.f * std::sin(rad), 60.f };
                 const AimResult r = compute_move(in, cfg, 1920.f, 1080.f, kx, kx);
                 if (!r.hit) return 1e9f;
                 in.cam.angles.y += r.fx * kx;
                 in.cam.angles.x += r.fy * kx;
-                in.last_point = r.point;
-                in.last_index = r.index;
 
                 // Measure AFTER the correction and AFTER the body has moved on:
                 // that residual is what the next frame has to chase. Measured
@@ -507,6 +510,88 @@ inline int run_selftest(const Offsets& off, const char* cfg_path) {
         check(locked < lagging, "gain 1 tracks a strafing target closer than gain 1/3", "");
         check(led < locked * 0.5f, "lead removes the frame of target motion", "");
         check(led < 4.f, "lead holds a strafing target inside a head", "");
+    }
+
+    // ---- lead velocity must survive a server that only updates 64 Hz ----
+    //
+    // Online, a remote player's bones are written by the snapshot ~64 times a
+    // second while the solver ticks at 250 Hz. Dividing the whole 15.6 ms of
+    // movement by one 7 ms frame reported double speed, and the ticks in between
+    // reported nothing: predict too far, then not at all, sixty-four times a
+    // second. This checks the held estimator instead - the velocity must stay
+    // near the body's real speed on *every* tick, update or not.
+    {
+        AimCfg cfg;
+        cfg.fov_px = 9000.f;
+        cfg.smooth = 1.f;
+        cfg.lead = 1.f;
+        cfg.settle_px = 0.f;
+        cfg.jitter = 0.f;
+        cfg.realtime_ease = false;
+        cfg.max_dist_m = 0.f;
+
+        AimInput in;
+        in.cam.eye = { 0.f, 0.f, 0.f };
+        in.cam.angles = { 0.f, 0.f, 0.f };
+        in.frame_ms = 4.f;
+        LeadState lead;
+        in.lead = &lead;
+
+        Entity e;
+        e.index = 3;
+        e.bone_ok[kHead] = true;
+        e.bones[kHead] = { 300.f, 0.f, 0.f };
+        in.ents.push_back(e);
+
+        const float speed = 250.f;       // world units per second, sideways
+        const float tick_ms = 4.f;
+        const float update_ms = 1000.f / 64.f;
+        float t = 0.f;
+        float since_update = 0.f;
+        float worst = 0.f;
+        float lowest = 1e9f;
+
+        for (int i = 0; i < 400; ++i) {
+            if (since_update >= update_ms - 0.01f) {
+                in.ents[0].bones[kHead].y += speed * (since_update / 1000.f);
+                since_update = 0.f;
+            }
+            in.t_ms = t;
+            t += tick_ms;
+            since_update += tick_ms;
+            compute_move(in, cfg, 1920.f, 1080.f, 0.05f, 0.05f);
+
+            if (i > 40) {
+                const float v = std::sqrt(lead.vel.x * lead.vel.x +
+                                          lead.vel.y * lead.vel.y +
+                                          lead.vel.z * lead.vel.z);
+                worst = std::max(worst, v);
+                lowest = std::min(lowest, v);
+            }
+        }
+
+        char det[96];
+        std::snprintf(det, sizeof det, "held %.1f  peak %.1f  true %.1f",
+                      static_cast<double>(lowest), static_cast<double>(worst),
+                      static_cast<double>(speed));
+        check(worst < speed * 1.30f,
+              "a 64 Hz update is not read as double speed", det);
+        check(lowest > speed * 0.70f,
+              "the lead velocity is held between server updates", det);
+
+        // A body that stops must stop being predicted. Holding 250 u/s at a
+        // standing target is a permanent aim offset, which is its own flicker.
+        for (int i = 0; i < 30; ++i) {
+            in.t_ms = t;
+            t += tick_ms;
+            compute_move(in, cfg, 1920.f, 1080.f, 0.05f, 0.05f);
+        }
+        const float stopped = std::sqrt(lead.vel.x * lead.vel.x + lead.vel.y * lead.vel.y +
+                                        lead.vel.z * lead.vel.z);
+        char stop_det[64];
+        std::snprintf(stop_det, sizeof stop_det, "velocity %.1f after 120 ms still",
+                      static_cast<double>(stopped));
+        check(stopped < 1.f, "a body that stops stops being predicted", stop_det);
     }
 
     // ---- settle radius: a lock, not a buzz ----
@@ -834,6 +919,13 @@ inline int run_selftest(const Offsets& off, const char* cfg_path) {
             Mat4 vm{};
             Vec3 eye{};
             make_demo_scene(ents, vm, eye, 16.f / 9.f);
+
+            // The dropout bridge keeps the last corners per body for a few frames
+            // so a one-frame gap does not blink. That state is global, and the
+            // previous test in this file drew three bodies, so clear it - the
+            // assertion below is "nothing at all", and it must mean nothing from
+            // this call.
+            espx::smooth_state() = espx::EspSmooth{};
 
             Cam back;
             back.eye = eye;

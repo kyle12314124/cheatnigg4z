@@ -57,6 +57,15 @@ struct Entity {
 
     bool visible = false;   // engine says the local player can see this pawn
     bool friendly = false;  // same team as us - drawn, never aimed at
+    // The team byte read back as neither 2 nor 3. On a live server that happens
+    // to real players - a pawn that has just spawned, or one whose controller has
+    // not replicated yet - and dropping it is a player with no box. It is drawn,
+    // but never aimed at, because an unknown side is not a safe side to shoot.
+    bool team_known = true;
+    // The network has stopped refreshing this body, so the position is the last
+    // one it was seen at rather than where it is now. Drawn, but dimmed, so a
+    // frozen box does not read as a bug.
+    bool dormant = false;
 };
 
 // Is this body dead? Both signals have to agree, because each one lies in a
@@ -478,6 +487,27 @@ public:
         const std::uintptr_t sn = scene_node(pawn);
         if (!sn) return true;
         return p_.read<std::uint8_t>(sn + off_.snDormant, 0) != 0;
+    }
+
+    // Last position each pawn was seen at while it was actually networked.
+    //
+    // A dormant entity gets no updates, so its scene node origin can read as
+    // zero or junk for the entire time the player is out of the PVS. Without a
+    // memory of where they were, that player simply does not exist until they
+    // walk back into range - which is the difference between a bot match (never
+    // dormant, always drawn) and a real one.
+    void remember_origin(std::uintptr_t pawn, const Vec3& at) const {
+        std::lock_guard<std::mutex> lk(origin_mu_);
+        if (last_origin_.size() > 256) last_origin_.clear();   // a new match, or slot churn
+        last_origin_[pawn] = at;
+    }
+
+    bool cached_origin(std::uintptr_t pawn, Vec3& out) const {
+        std::lock_guard<std::mutex> lk(origin_mu_);
+        const auto it = last_origin_.find(pawn);
+        if (it == last_origin_.end()) return false;
+        out = it->second;
+        return plausible(out);
     }
 
     Vec3 eye_position(std::uintptr_t pawn) const {
@@ -1049,21 +1079,57 @@ public:
                 continue;
             }
             if (e.health < 0 || e.health > 100) e.health = 100;   // display only
-            if (e.team != 2 && e.team != 3) { drop("no team"); continue; }
-            e.friendly = (e.team == local_team);
-            if (e.friendly && !include_team) { drop("teammate"); continue; }
+            e.team_known = (e.team == 2 || e.team == 3);
+            e.friendly = e.team_known && (e.team == local_team);
+
+            // The team byte is the one scalar that reads back as zero for a real
+            // player on a live server - a fresh spawn, a controller that has not
+            // replicated yet. The old code dropped anything that was not 2 or 3,
+            // which is a player with no box and no line in the panel.
+            //
+            // The ESP draws it; the aim does not. An unknown side is not a safe
+            // side to shoot, so it is excluded from the aim snapshot by the same
+            // path that excludes teammates.
+            if (!e.team_known) {
+                if (!include_team) { drop("unknown team (aim view)"); continue; }
+            } else if (e.friendly && !include_team) {
+                drop("teammate");
+                continue;
+            }
+
+            // A dormant body is not on screen - the engine is not drawing it - so
+            // its position is last-known and shooting at it would be shooting at a
+            // memory. The ESP still draws it; the aim never sees it.
+            if (e.dormant && !include_team) { drop("dormant (aim view)"); continue; }
 
             const std::uintptr_t sn = ps.scene;
             if (!sn) { drop("no scene node"); continue; }
-            if (p_.read<std::uint8_t>(sn + off_.snDormant, 0) != 0) {
-                // Dormant means "not networked to you", which is the normal state
-                // for a bot standing far away. Keep it if it still has a position,
-                // otherwise the ESP silently loses everyone across the map.
-                if (!plausible(p_.read<Vec3>(sn + off_.snAbsOrigin))) { drop("dormant, no position"); continue; }
-            }
 
+            const bool is_dormant = p_.read<std::uint8_t>(sn + off_.snDormant, 0) != 0;
+            e.dormant = is_dormant;
             e.origin = p_.read<Vec3>(sn + off_.snAbsOrigin);
-            if (!plausible(e.origin)) { drop("origin implausible"); continue; }
+            if (!plausible(e.origin)) {
+                // Dormant means "not networked to you". Nothing refreshes that
+                // entity, so its scene node can read zero or stale junk for as
+                // long as the player stays out of the PVS - and on a live server
+                // that is most of the match, not a frame. A body dropped here is
+                // missing for all of it, which is the "not all players are shown"
+                // report, and it is invisible on a bot match because a bot on a
+                // listen server is never dormant.
+                //
+                // Falling back to the last position the player was actually seen
+                // at is a stale box. Absent is a player with no box at all, and
+                // stale beats absent every time.
+                Vec3 cached{};
+                if (cached_origin(e.pawn, cached)) {
+                    e.origin = cached;
+                } else {
+                    drop(is_dormant ? "dormant, never seen" : "origin implausible");
+                    continue;
+                }
+            } else {
+                remember_origin(e.pawn, e.origin);
+            }
 
             // One mask read per pawn: it decides visibility and feeds the bit
             // scorer, so there is no second read of the same field.
@@ -1199,6 +1265,11 @@ private:
     // the only shared mutable state.
     mutable std::mutex mu_;
     mutable std::unordered_map<std::uintptr_t, BoneProbe> bone_cache_;
+
+    // Last known good position per pawn, for bodies the network has stopped
+    // refreshing. Written by both the render and the aim thread.
+    mutable std::mutex origin_mu_;
+    mutable std::unordered_map<std::uintptr_t, Vec3> last_origin_;
 
     // Entity indices worth inspecting, cached so the aim thread does not pay the
     // full 2048-slot walk on every tick.

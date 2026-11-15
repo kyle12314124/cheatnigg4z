@@ -378,11 +378,19 @@ inline int draw_esp(ImDrawList* dl, const std::vector<Entity>& ents, const Cam& 
 
         // Mode 0 never looks at the mask, so a wrong observer bit cannot change
         // what is drawn - only mode 1 fades, only mode 2 hides.
+        //
+        // Dormant is a different signal from "unseen": the network has stopped
+        // refreshing that body, so its position is where it *was*. Dimming it is
+        // the difference between a stale box and a box that looks broken.
         const float alpha =
-            ((cfg.vis_mode >= 1 && !e.visible) ? cfg.hidden_alpha : 1.f) * appear;
+            ((cfg.vis_mode >= 1 && !e.visible) ? cfg.hidden_alpha : 1.f) *
+            (e.dormant ? 0.62f : 1.f) * appear;
         const bool locked = (e.index == aim_index);
+        // An unknown side is drawn in the teammate colour: it is never aimed at,
+        // so painting it as an enemy would be a lie the aimbot does not act on.
         const float* main_col = locked ? cfg.target_color
-                                       : (e.friendly ? cfg.team_color : cfg.box_color);
+                                       : ((e.friendly || !e.team_known) ? cfg.team_color
+                                                                        : cfg.box_color);
         const ImU32 main = espx::col(main_col, alpha);
 
         const Vec3 raw_head = e.body_ok ? e.head : (e.origin + Vec3{ 0.f, 0.f, 72.f });
@@ -641,18 +649,24 @@ inline int draw_esp(ImDrawList* dl, const std::vector<Entity>& ents, const Cam& 
         for (int i = 0; i < 4; ++i) sm.box_col[i] = main_col[i];
     }
 
-    // Bridge short dropouts. A body that was drawn last frame and is missing from
-    // this one - one failed read, a slot mid-recycle, a snapshot that arrived
-    // between two updates - is usually back within a frame or two. Vanishing for
-    // that gap is what flicker looks like; holding the last box at reduced alpha
-    // for up to 120 ms is invisible when the body is really gone and stops the
-    // blink when it isn't.
+    // Bridge short dropouts. A body that was drawn and is now missing from the
+    // snapshot - one failed read, a slot mid-recycle, a sparse refresh that
+    // arrived between two server updates - is usually back within a few frames.
+    // Vanishing for that gap is what flicker looks like.
+    //
+    // The old test required the body to have been drawn on the *immediately*
+    // preceding frame, so the bridge covered exactly one frame and a two-frame
+    // gap still blinked. Against real players on a 64 Hz server that happens
+    // constantly, because the snapshot the overlay builds is not the one the
+    // aim thread just built. Up to four missing frames is what a live server
+    // actually produces.
     if (cfg.box) {
         for (espx::BodySmooth& s : ss.slot) {
-            if (!s.have_box || s.box_frame + 1 != ss.frame) continue;
+            if (!s.have_box) continue;
+            if (s.box_frame >= ss.frame || ss.frame - s.box_frame > 4) continue;
             const std::uint64_t age = now_frame - s.box_at;
-            if (age > 120) continue;
-            const float fade = 1.f - static_cast<float>(age) / 120.f;
+            if (age > 160) continue;
+            const float fade = 1.f - static_cast<float>(age) / 160.f;
             dl->AddRect(s.lo, s.hi, espx::col(s.box_col, s.box_alpha * (0.20f + 0.45f * fade)),
                         0.f, 0, 1.4f);
         }

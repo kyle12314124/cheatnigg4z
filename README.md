@@ -603,6 +603,61 @@ scan_world (16 chunks)   1161 us   -> 4x a second = 0.5% of one core
 An incremental rotation mutating a shared cache is a class of bug that only exists
 while it is running; a periodic full sweep has no state to corrupt. If the list is
 wrong now, it is wrong at the source, and `--why` will say so.
+## The flick that only happens against real players — the lead was reading a stair as a speed
+
+Bots were fine. Real players flicked. That is not a tuning difference, it is a
+**tick rate** difference, and it lands squarely on the one input the solver takes
+from the world.
+
+Your own view angle is written by the mouse, every frame. An enemy's bones are
+written by the **server snapshot** - 64 times a second online, 128 on a faceit
+server - while the solver ticks at 250 Hz and the game renders faster than both.
+
+```
+t=0     bones update ─┐
+t=4     same point    │  3 ticks see no movement at all
+t=8     same point    │
+t=12    same point   ─┘
+t=16    bones update ── 16 ms of movement arrives at once
+```
+
+The old lead divided that 16 ms delta by **one 7 ms frame** and reported 570 u/s
+for a body doing 250, then the next three ticks divided zero by 7 ms and reported
+nothing. Predict twice as far, then not at all - sixty-four times a second, in the
+same direction every time. A bot on a listen server moves on every frame, which is
+exactly why the same code felt clean there.
+
+The velocity is now measured against the gap between two **different** points, and
+held while the bones sit still:
+
+```cpp
+if (step > 0.02f) {
+    if (step < 40.f && gap > 0.5f && gap < 150.f) {
+        const float gs = gap / 1000.f;         // the real gap, not the frame
+        Vec3 v = d / gs;
+        if (step / gs > 900.f) v = v * (900.f / (step / gs));
+        L.vel = v;
+    } else {
+        L.vel = {};                            // teleport, or a stalled read
+    }
+    L.pt = best_pt; L.at = now;
+} else if (gap > 60.f) {
+    L.vel = {};                                // four missed snapshots: it stopped
+}
+```
+
+A stair becomes a ramp: the prediction is continuous between updates, and 60 ms of
+silence means the body stopped rather than that the estimate is 60 ms old.
+
+```
+[PASS] a 64 Hz update is not read as double speed    held 250.0  peak 250.0  true 250.0
+[PASS] the lead velocity is held between server updates
+[PASS] a body that stops stops being predicted       velocity 0.0 after 120 ms still
+```
+
+`held 250.0 peak 250.0` is the whole point: the estimator returns the body's real
+speed on **every** tick, the ones with an update and the ones without.
+
 ## "It still flicks" — three causes, none of them the step law
 
 The gain and the direction were both correct by this point, so the flick had to be
@@ -828,7 +883,64 @@ Verified headless, so the draw path is exercised without a game:
 espshot: ...esp.bin  1000x640 BGRA  3 bodies, 1526 triangles
 ```
 
+## "Detected but not all" — three ways a networked player has no box
 
+The aim flick was a tick-rate bug. This one is a **dormancy** bug, and it is the
+same bot-versus-player split from the other side: a bot on a listen server is
+always networked, so none of these paths ever fire in a bot match.
+
+### 1. a dormant body whose scene node stops reading
+
+Dormant means "not networked to you". Nothing refreshes that entity, so its scene
+node origin can read zero or stale junk for as long as the player stays out of the
+PVS - which on a live server is most of the match, not a frame. The old code kept a
+dormant body only if its origin still parsed, and **dropped it otherwise**, so a
+player could be missing for a whole round while the list still held their pawn.
+
+```cpp
+Vec3 cached{};
+if (cached_origin(e.pawn, cached)) e.origin = cached;      // where they were last seen
+else { drop(is_dormant ? "dormant, never seen" : "origin implausible"); continue; }
+```
+
+A stale box beats no box. `last_origin_` is keyed by pawn pointer and cleared past
+256 entries, so a new match or slot churn cannot grow it.
+
+Dormant bodies are drawn **dimmed** (`0.62`) so a frozen box does not read as a bug,
+and they are excluded from the aim snapshot - the engine is not drawing them, so
+shooting at one is shooting at a memory.
+
+### 2. a real player whose team byte reads zero
+
+```cpp
+if (e.team != 2 && e.team != 3) { drop("no team"); continue; }        // old
+```
+
+A pawn that has just spawned, or whose controller has not replicated yet, reads
+`m_iTeamNum == 0` on a live server. That is a player - class-confirmed - thrown
+away for a scalar that is not about them. They are drawn now, in the teammate
+colour, and kept out of the aim by the same path that keeps teammates out: an
+unknown side is not a safe side to shoot.
+
+```
+5 candidate(s), 5 drawn
+  5 distinct pawn(s) -> 2 enemy alive, 2 teammate alive, 1 unknown side, 0 dead
+  drawn: 10(enemy hp 100) 16(TEAM hp 100) 21(TEAM hp 100) 44(enemy hp 100) 2105(side? hp 100)
+```
+
+### 3. the dropout bridge only covered one frame
+
+The bridge that keeps the last drawn corners alive required the body to have been
+drawn on the *immediately preceding* frame, so it survived a one-frame gap and
+blinked on a two-frame one. Against real players on a 64 Hz server that is
+constant - the snapshot the overlay builds is not the one the aim thread just
+built. Four missing frames, 160 ms, is what a live server actually produces.
+
+```cpp
+if (s.box_frame >= ss.frame || ss.frame - s.box_frame > 4) continue;
+```
+
+## Universal ESP — the draw no longer depends on your eyes
 
 The ESP used to consult `m_entitySpottedState` for every pawn before deciding
 whether to draw it. That is one bit, indexed by your own observer slot, and when it
