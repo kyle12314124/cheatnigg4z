@@ -83,7 +83,7 @@ plate - external ESP + aim overlay for CS2
 
     t    3110  pawn 42B27307000 team 3  pitch 78 cand 4  drawn 3  en 1 tm 2
     unk 0  dead 1 dorm 0 stale 0 bones 3 seen 0  aim idx 20 px 128.7
-    frame 6.9  bind 1  aiments 2  drops [dead: zero health, life state gone x1]
+    frame 6.9  bind 1  aiments 2  aimview 3  drops [dead: zero health x1]
 
   pitch  the entity slot pitch in use; a "!" after it means it was not detected
          and everything below is suspect
@@ -96,6 +96,8 @@ plate - external ESP + aim overlay for CS2
   aim    the solver's target index and its pixel error, and whether the bind was down
   aiments the bodies the aim solver actually received (teammates and stale
           positions are not in that list)
+  aimview what it would receive right now, whether or not the bind is held - this
+          is the number that tells you if the aim list is empty for a real reason
   drops  why each remaining candidate was not drawn
 
   Compare "cand" with the scoreboard's live player count. If they agree, the ESP

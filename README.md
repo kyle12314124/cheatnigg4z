@@ -627,6 +627,7 @@ bind 1  aiments 2  drops [dead: zero health, life state gone x1]
 | `bones` | bodies with a resolved head bone |
 | `aim ... px ... bind` | if the solver had a target and how far off it was |
 | `aiments` | bodies the solver *received* - teammates and stale positions are not in it |
+| `aimview` | what it would receive right now, bind up or down |
 | `drops` | why every other candidate was not drawn |
 
 `aiments` is the number that decides the aim argument. If `bind 1` and `aiments 0`
