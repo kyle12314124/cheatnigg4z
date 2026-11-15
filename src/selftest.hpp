@@ -514,6 +514,19 @@ inline int run_selftest(const Offsets& off, const char* cfg_path) {
               "aim gate ignores sub epsilon noise", "");
     }
 
+    // ---- dead is dead only when both signals agree ----
+    // The overlay went blank twice because one field lied and the filter
+    // believed it. Health present always means alive; zero health needs the life
+    // state to agree before a body is thrown away.
+    {
+        check(!body_is_dead(100, 2, true),  "full health beats a dead life byte", "");
+        check(!body_is_dead(74, 0, true),   "live body is not dead", "");
+        check(!body_is_dead(0, 0, true),    "zero health while dying is still drawn", "");
+        check(body_is_dead(0, 2, true),     "zero health and life gone is dead", "");
+        check(body_is_dead(0, 2, false),    "zero health with no class proof is dead", "");
+        check(body_is_dead(0, 0, false),    "zero health, unproven class, is dropped", "");
+    }
+
     // ---- eye-angle projection (no view matrix needed) ----
     {
         Vec2 out{};

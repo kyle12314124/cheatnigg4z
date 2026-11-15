@@ -954,11 +954,89 @@ inline int run_chunks(const Offsets& off) {
     return 0;
 }
 
+// Compile stamp. Answers "am I even running the build I just copied" before any
+// other question, because that is the cheapest way to waste an evening.
+inline const char* build_stamp() { return __DATE__ " " __TIME__; }
+
+// A one-second ticker of everything the overlay decides, in the overlay's own
+// path. `--why` gives a snapshot; this gives the timeline, which is what a
+// "it only shows five and the aim does not lock" report actually needs.
+//   plate.exe --live 15
+inline int run_live(const Offsets& off, const EspCfg& esp, const AimCfg& aim, int seconds) {
+    Process proc;
+    if (!proc.attach(L"cs2.exe")) { std::printf("live: cs2.exe not running\n"); return 1; }
+    Game g(proc, off);
+    if (!g.ok()) { std::printf("live: no client.dll\n"); return 1; }
+
+    std::printf("live: build %s   %d s   esp.vis_mode %d   teammates %d   fov %.0f\n\n",
+                build_stamp(), seconds, esp.vis_mode, esp.teammates ? 1 : 0,
+                static_cast<double>(aim.fov_px));
+    std::printf("   t   pawn        team  cand  drawn  en  tm   aim: target  px    note\n");
+    std::printf("  --   ----------  ----  ----  -----  --  --   ----------------------\n");
+
+    for (int t = 0; t < seconds; ++t) {
+        g.scan_world();
+
+        std::uintptr_t pawn = 0;
+        int team = 0;
+        if (!g.local_player(pawn, team)) {
+            std::printf("%4d   (no local player - menu, death, or not spawned)\n", t);
+            Sleep(1000);
+            continue;
+        }
+
+        const auto ents = g.snapshot(team, pawn, /*force=*/true, /*sparse=*/false,
+                                     /*drops=*/nullptr, /*include_team=*/esp.teammates);
+        int en = 0, tm = 0;
+        for (const Entity& e : ents) (e.friendly ? tm : en)++;
+        const auto cands = g.cand_snapshot();
+
+        // The same solve the aim thread runs, so the number here is the number
+        // the aimbot will act on - not a second opinion.
+        Cam cam = g.camera(pawn, aim.recoil_cam);
+        AimInput in;
+        in.cam = cam;
+        in.punch = cam.punch;
+        in.ents = ents;
+        const AimResult r = compute_move(in, aim,
+                                         static_cast<float>(GetSystemMetrics(SM_CXSCREEN)),
+                                         static_cast<float>(GetSystemMetrics(SM_CYSCREEN)),
+                                         0.f, 0.f, -1);
+
+        std::printf("%4d   %p  %d     %2zu    %2zu  %2d  %2d", t,
+                    reinterpret_cast<void*>(pawn), team, cands.size(), ents.size(), en, tm);
+        if (r.hit) {
+            std::printf("   idx %d   %.1f px\n", r.index, static_cast<double>(r.fov_dist));
+        } else {
+            // Outside the fov there is no solve, so report the nearest enemy to
+            // the crosshair anyway: that number says whether the radius is too
+            // small, the projection is off, or the crosshair is simply elsewhere.
+            float best = 1e18f;
+            for (const Entity& e : ents) {
+                if (e.friendly) continue;
+                Vec2 px{};
+                const Vec3 pt = e.body_ok ? e.head : (e.bones[kHead].x == 0.f ? e.origin : e.bones[kHead]);
+                if (!in.cam.project(pt, px, static_cast<float>(GetSystemMetrics(SM_CXSCREEN)),
+                                    static_cast<float>(GetSystemMetrics(SM_CYSCREEN))))
+                    continue;
+                const float dx = px.x - static_cast<float>(GetSystemMetrics(SM_CXSCREEN)) * 0.5f;
+                const float dy = px.y - static_cast<float>(GetSystemMetrics(SM_CYSCREEN)) * 0.5f;
+                const float d = std::sqrt(dx * dx + dy * dy);
+                if (d < best) best = d;
+            }
+            if (best < 1e17f) std::printf("   none in fov, nearest %.0f px\n", static_cast<double>(best));
+            else std::printf("   none in fov, no enemy on screen\n");
+        }
+        Sleep(1000);
+    }
+    return 0;
+}
+
 // What the overlay actually loaded, after migration and defaults. Answers "why
 // does the panel not match what I saved" without reading the file by hand.
 //   plate.exe --cfg
 inline int run_cfg(const EspCfg& e, const AimCfg& a) {
-    std::printf("effective settings\n\n");
+    std::printf("effective settings   (build %s)\n\n", build_stamp());
     std::printf("  esp.vis_mode      %d   %s\n", e.vis_mode,
                 e.vis_mode == 0 ? "all pawns, no mask read"
                                 : e.vis_mode == 1 ? "all, unseen faded" : "only seen");

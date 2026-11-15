@@ -448,6 +448,66 @@ Selftest:
 [PASS] aim gate ignores sub epsilon noise
 ```
 
+### dead is dead only when both signals agree
+
+The overlay went blank twice because one field lied and the filter believed it:
+
+- `m_iHealth` reads 0 for a live player during a teardown, and for the preview
+  pawns that exist in team select;
+- the life-state byte reads "dead" for **everyone** in a lobby and in team
+  select, and drifts after a patch.
+
+Gating on either one alone is enough to erase the entire screen. The rule is now
+a single testable function:
+
+```cpp
+inline bool body_is_dead(int health, int life, bool class_confirmed) {
+    if (health > 0) return false;        // any health at all wins
+    if (!class_confirmed) return true;   // nothing to stand on
+    return life > 1;                     // dead, not dying
+}
+```
+
+```
+[PASS] full health beats a dead life byte
+[PASS] live body is not dead
+[PASS] zero health while dying is still drawn
+[PASS] zero health and life gone is dead
+[PASS] zero health with no class proof is dead
+```
+
+A bad byte now costs you a box on a corpse, not the whole overlay.
+
+### `--live` — the timeline, not a snapshot
+
+```bash
+plate.exe --live 15
+```
+
+```
+live: build Nov 15 2026 21:37:22   15 s   esp.vis_mode 0   teammates 1   fov 280
+
+   t   pawn        team  cand  drawn  en  tm   aim: target  px    note
+   0   0000042B53D73800  2      7     4   2   2   none in fov, no enemy on screen
+   1   0000042B53D73800  2      7     4   2   2   none in fov, nearest 118 px
+```
+
+Distinct pawns, drawn, per side, and the same solve the aim thread runs - once a
+second for as long as you ask. `--why` says what a single frame looks like;
+this says whether it changes.
+
+The panel header carries the build stamp for the same reason:
+
+```
+build Nov 15 2026 21:37:22    filter all pawns    teammates on
+```
+
+### the default bind now includes left alt
+
+`key 0` meant "either side button". On a mouse without thumb buttons that is a
+bind the hardware cannot produce, which reads as "the aimbot is not locking". It
+now accepts the two side buttons **or** left alt, and the panel label says so.
+
 ### counting the lobby, not guessing at it
 
 `--why` now prints the server against itself:

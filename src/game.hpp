@@ -59,6 +59,24 @@ struct Entity {
     bool friendly = false;  // same team as us - drawn, never aimed at
 };
 
+// Is this body dead? Both signals have to agree, because each one lies in a
+// different situation:
+//
+//   - health reads 0 for a live player when the read lands mid-teardown, or in
+//     team select where the preview pawn is spawned dead;
+//   - the life-state byte reads "dead" for everyone in a lobby, in team select,
+//     and whenever that field drifts after a patch.
+//
+// Gating on both means a bad byte in either one costs a box on a corpse, instead
+// of blanking the whole overlay - which is what "the ESP is broken" has actually
+// been, twice.
+inline bool body_is_dead(int health, int life, bool class_confirmed) {
+    const bool hp_zero = health <= 0;
+    if (!hp_zero) return false;                 // any health at all wins
+    if (!class_confirmed) return true;          // nothing to stand on
+    return life > 1;                            // dead, not dying
+}
+
 // Where one pawn's skeleton actually lives this build. Resolved at runtime and
 // cached per scene node, because the pointer offset moves between patches and a
 // wrong guess reads quaternions as positions - which looks almost right.
@@ -1009,17 +1027,28 @@ public:
             e.health = ps.health;
             e.team = ps.team;
             e.life = ps.life;
-            // Class is proof, scalars are evidence. A pawn that matched the
-            // player-pawn vtable is a player even if the health read came back as
-            // 0 or garbage - a live enemy disappearing because of one bad read is
-            // exactly the "it only shows five" symptom. Only the life state is
-            // allowed to drop it, because a corpse really is not a target.
-            if (!c.by_class && (e.health <= 0 || e.health > 100)) {
-                drop("health out of range");
+            // Class is proof, scalars are evidence. Two failure modes have to be
+            // survived here, and only the combination of both signals is allowed
+            // to drop a body:
+            //
+            //   - a class-confirmed pawn whose health read comes back 0 or
+            //     garbage. It is still a player; drawing it with a clamped number
+            //     beats losing a live enemy to one bad read.
+            //   - a life-state byte that reads "dead" for everyone, which happens
+            //     in team select, in a lobby, and whenever that field drifts after
+            //     a patch. Gating the whole ESP on it turns the screen black and
+            //     looks exactly like "the ESP is broken".
+            //
+            // Dead is therefore only dead when the health agrees: no health AND a
+            // life state past dying. Either signal alone is not enough.
+            const bool hp_zero = (e.health <= 0);
+            const bool life_dead = (e.life > 1);
+            if (body_is_dead(e.health, e.life, c.by_class)) {
+                drop(hp_zero && life_dead ? "dead: zero health, life state gone"
+                                          : "zero health, class unconfirmed");
                 continue;
             }
             if (e.health < 0 || e.health > 100) e.health = 100;   // display only
-            if (e.life > 1) { drop("life state: dead"); continue; }
             if (e.team != 2 && e.team != 3) { drop("no team"); continue; }
             e.friendly = (e.team == local_team);
             if (e.friendly && !include_team) { drop("teammate"); continue; }

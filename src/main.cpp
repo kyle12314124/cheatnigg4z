@@ -166,6 +166,15 @@ static bool draw_panel(const Overlay& overlay, bool live, int targets, int with_
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("close menu - f1 brings it back");
         }
 
+        // --- build stamp -----------------------------------------------------
+        // First line of every support answer is "are you running the build I
+        // just sent". Putting it where the panel opens means that question is
+        // answered by looking, not by another round of guessing.
+        ImGui::TextDisabled("build %s    filter %s    teammates %s", build_stamp(),
+                            g_esp.vis_mode == 0 ? "all pawns"
+                                                : g_esp.vis_mode == 1 ? "fade unseen" : "only seen",
+                            g_esp.teammates ? "on" : "off");
+
         // --- tabs ------------------------------------------------------------
         if (ImGui::BeginTabBar("##tabs", ImGuiTabBarFlags_None)) {
             if (ImGui::BeginTabItem("esp")) {
@@ -237,6 +246,33 @@ static bool draw_panel(const Overlay& overlay, bool live, int targets, int with_
             }
 
             if (ImGui::BeginTabItem("aim")) {
+                // Live state first, because "it is not locking" is either "the
+                // bind is not down", "there is no target in range" or "the
+                // solver is not allowed to send". Those are three different
+                // answers and this block names which one you have while the game
+                // is running, without a second console.
+                group("state");
+                {
+                    const bool held = bind_down(g_aim.key);
+                    const bool fg = ([] {
+                        DWORD pid = 0;
+                        GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+                        auto g = current_game();
+                        return g && pid == g->pid();
+                    })();
+                    ImGui::Text("bind %s   cs2 front %s   frame %.1f ms",
+                                held ? "DOWN" : "up", fg ? "yes" : "no",
+                                static_cast<double>(g_aim_state.frame_ms));
+                    ImGui::Text("target %d   px %.1f   %s",
+                                g_aim_state.last_index, static_cast<double>(g_aim_state.last_px),
+                                g_aim_state.sent_ok ? "sent, waiting for the frame" : "ready");
+                    ImGui::Text("sens %.5f deg/count   %s",
+                                static_cast<double>(g_aim_state.yaw_per_dx != 0.f
+                                                        ? g_aim_state.yaw_per_dx
+                                                        : -(g_aim.sensitivity * g_aim.yaw)),
+                                g_aim_state.samples ? "measured" : "fallback until first move");
+                }
+
                 group("target");
                 ImGui::Checkbox("aimbot enabled", &g_aim.enabled);
 
@@ -512,6 +548,21 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdline, int) {
     if (cmdline && wcsstr(cmdline, L"--list")) {
         attach_console();
         const int rc = run_list(g_off);
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--live")) {
+        attach_console();
+        int secs = 15;
+        if (const wchar_t* v = wcsstr(cmdline, L"--live")) {
+            const wchar_t* p = v + 6;
+            while (*p == L' ') ++p;
+            if (*p >= L'0' && *p <= L'9') secs = _wtoi(p);
+        }
+        if (secs < 1) secs = 1;
+        if (secs > 600) secs = 600;
+        const int rc = run_live(g_off, g_esp, g_aim, secs);
         std::fflush(stdout);
         return rc;
     }

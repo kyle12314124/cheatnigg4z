@@ -46,7 +46,12 @@ struct AimCfg {
 // as "either side button" so an old config still means what it did.
 inline bool bind_down(int vk) {
     if (vk == 0)
-        return (GetAsyncKeyState(VK_XBUTTON1) & 0x8000) || (GetAsyncKeyState(VK_XBUTTON2) & 0x8000);
+        // Left alt rides along with the side buttons so an untouched config is
+        // still testable on a mouse with no thumb buttons - "the aimbot is not
+        // locking" with a default bind that hardware cannot produce is not a bug
+        // report, it is a missing button.
+        return (GetAsyncKeyState(VK_XBUTTON1) & 0x8000) || (GetAsyncKeyState(VK_XBUTTON2) & 0x8000) ||
+               (GetAsyncKeyState(VK_LMENU) & 0x8000);
     return (GetAsyncKeyState(vk) & 0x8000) != 0;
 }
 
@@ -71,7 +76,7 @@ inline bool bind_active(int vk, bool toggle, bool& latched, bool& was_down) {
 // render loop does not allocate.
 inline void key_label(int vk, char* out, std::size_t n) {
     if (!out || !n) return;
-    if (vk == 0) { std::snprintf(out, n, "either side button"); return; }
+    if (vk == 0) { std::snprintf(out, n, "side button / left alt"); return; }
 
     switch (vk) {
         case VK_LBUTTON:  std::snprintf(out, n, "mouse1"); return;
