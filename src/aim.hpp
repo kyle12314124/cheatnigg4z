@@ -16,6 +16,7 @@ struct AimCfg {
     float fov_px = 160.f;
     float smooth = 3.f;          // ease time constant in ticks; 1 = no easing at all
     float settle_px = 1.0f;      // inside this of the bone: send nothing, hold
+    bool realtime_ease = false;  // new step law; off = the original error/smooth
     float sensitivity = 1.60f;  // fallback only: measured live once the key is held
     float yaw = 0.022f;         // m_yaw
     float rcs_scale = 2.0f;     // weapon_recoil_scale
@@ -323,20 +324,30 @@ inline AimResult compute_move(const AimInput& in, const AimCfg& cfg, float w, fl
     const float ky = pitch_per_dy != 0.f ? pitch_per_dy :  base;
     if (std::fabs(kx) <= 0.0001f || std::fabs(ky) <= 0.0001f) return r;
 
-    // Remaining error in counts, then shaped by a real time step instead of a
-    // fixed per-tick divisor. `smooth` is now a time constant: 1 = immediate,
-    // 3 = ~8 ms of ease, 10 = ~36 ms of glide.
-    const float nominal = cfg.tick_ms > 0 ? static_cast<float>(cfg.tick_ms) : 4.f;
-    const float dt = in.dt_ms > 0.f ? in.dt_ms : nominal;
-    const float smooth = cfg.smooth < 1.f ? 1.f : cfg.smooth;
-    const float tau = (smooth - 1.f) * nominal;
-    const float gain = aimx::ease_gain(dt, tau);
-
-    const float ex = dyaw / kx;
-    const float ey = dpitch / ky;
-    const Vec2 shaped = aimx::shape_step(ex, ey, gain, best_d, cfg.settle_px < 0.f ? 0.f : cfg.settle_px);
-    float mx = shaped.x;
-    float my = shaped.y;
+    // Remaining error in counts. Two laws, and the default is the old one: the
+    // real-time ease is behind `realtime_ease` because it measurably changed the
+    // feel and the feel is not mine to change without being asked twice.
+    //
+    // old law:  error / smooth per tick - a fixed fraction of what is left.
+    // new law:  first-order lag in real time, with a settle radius and a tail
+    //           floor so the last pixel lands and a still target is not buzzed.
+    float mx = 0.f;
+    float my = 0.f;
+    if (cfg.realtime_ease) {
+        const float nominal = cfg.tick_ms > 0 ? static_cast<float>(cfg.tick_ms) : 4.f;
+        const float dt = in.dt_ms > 0.f ? in.dt_ms : nominal;
+        const float smooth = cfg.smooth < 1.f ? 1.f : cfg.smooth;
+        const float tau = (smooth - 1.f) * nominal;
+        const float gain = aimx::ease_gain(dt, tau);
+        const Vec2 shaped = aimx::shape_step(dyaw / kx, dpitch / ky, gain, best_d,
+                                             cfg.settle_px < 0.f ? 0.f : cfg.settle_px);
+        mx = shaped.x;
+        my = shaped.y;
+    } else {
+        const float smooth = cfg.smooth < 1.f ? 1.f : cfg.smooth;
+        mx = dyaw / kx / smooth;
+        my = dpitch / ky / smooth;
+    }
 
     if (cfg.jitter > 0.f) {
         static int s = 0x2545F491;
@@ -468,26 +479,32 @@ inline bool aim_tick(const Game& g, const AimCfg& cfg, float w, float h, AimStat
     // server tick, which removed the visible "aim is a beat behind the body" lag
     // that 12 ms left in.
     const std::uint64_t snap_now = GetTickCount64();
-    const bool fresh = snap_now - st.snap_at >= 8;
+    const bool fresh = snap_now - st.snap_at >= 12;
     if (fresh) st.snap_at = snap_now;
 
     // Sparse: the solver needs the pelvis..head spine, not feet, hands or the
     // whole 32-bone array. Same walk, roughly a quarter of the bytes.
     in.ents = g.snapshot(team, pawn, fresh, /*sparse=*/true);
-    in.dt_ms = st.tick_at ? static_cast<float>(snap_now - st.tick_at) : 0.f;
+
+    // Real tick length for the ease law, from the performance counter. NOT
+    // GetTickCount64: that clock ticks at ~15.6 ms, so a 4 ms loop reads dt = 0
+    // on most ticks and 16 on the next one, and a time-based gain built on those
+    // numbers alternates between "almost nothing" and "the whole error". That is
+    // a jerky aim that looks like the solver is broken.
+    static LARGE_INTEGER qf{}, qc{}, last_qc{};
+    if (!qf.QuadPart) QueryPerformanceFrequency(&qf);
+    QueryPerformanceCounter(&qc);
+    in.dt_ms = (last_qc.QuadPart && qf.QuadPart)
+                   ? static_cast<float>((qc.QuadPart - last_qc.QuadPart) * 1000.0 /
+                                        static_cast<double>(qf.QuadPart))
+                   : 0.f;
+    last_qc = qc;
 
     AimResult r = compute_move(in, cfg, w, h, st.yaw_per_dx, st.pitch_per_dy, st.target_index);
     st.last_px = r.fov_dist;
     st.last_dx = r.fx;
     st.last_dy = r.fy;
     st.last_index = r.index;
-
-    // A new target means a new direction: carrying the sub-count remainder from
-    // the old one lands the first correction a fraction of a pixel off, which is
-    // exactly where a switch feels sloppy.
-    if (r.index != st.target_index) {
-        st.rx = st.ry = 0.f;
-    }
 
     // ---- demo-shape humaniser -------------------------------------------
     // A demo of an aimbot that teleports 180 degrees in one tick is not evidence

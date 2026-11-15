@@ -376,6 +376,7 @@ inline int run_selftest(const Offsets& off, const char* cfg_path) {
             cfg.fov_px = 5000.f;
             cfg.jitter = 0.f;
             cfg.rcs = false;
+            cfg.realtime_ease = true;   // this test guards the new law
 
             AimInput in;
             in.cam.eye = { 0.f, 0.f, 0.f };
@@ -404,6 +405,38 @@ inline int run_selftest(const Offsets& off, const char* cfg_path) {
         check(instant.first >= 0 && instant.first <= 8, "aim arrives in a handful of ticks", "");
         check(eased.first >= 0 && eased.first <= 20, "eased aim still arrives inside 80 ms", "");
         check(!(eased.second > instant.second + 8.f), "easing does not overshoot the target", "");
+
+        // The shipped default is the original law, so it gets its own guard: for
+        // the same setup it must still converge and still not overshoot.
+        {
+            AimCfg cfg;
+            cfg.smooth = 3.f;
+            cfg.fov_px = 5000.f;
+            cfg.jitter = 0.f;
+            cfg.rcs = false;
+            cfg.realtime_ease = false;
+
+            AimInput in;
+            in.cam.eye = { 0.f, 0.f, 0.f };
+            in.cam.angles = { 0.f, 0.f, 0.f };
+            Entity e;
+            e.bone_ok[kHead] = true;
+            e.bones[kHead] = target;
+            in.ents.push_back(e);
+
+            int arrive = -1;
+            float worst = 0.f;
+            for (int i = 0; i < 60; ++i) {
+                const AimResult r = compute_move(in, cfg, 1920.f, 1080.f, kx, kx);
+                if (!r.hit) break;
+                in.cam.angles.y += r.fx * kx;
+                in.cam.angles.x += r.fy * kx;
+                worst = std::max(worst, r.fov_dist);
+                if (arrive < 0 && r.fov_dist <= 1.0f) arrive = i;
+            }
+            check(arrive >= 0 && arrive <= 32, "original step law still converges", "");
+            check(worst < 400.f, "original step law does not overshoot", "");
+        }
     }
 
     // ---- eye-angle projection (no view matrix needed) ----

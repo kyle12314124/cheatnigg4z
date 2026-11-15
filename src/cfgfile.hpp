@@ -84,7 +84,7 @@ inline void load(const char* path, EspCfg& e, AimCfg& a) {
     apply_rgba(m, "esp.target_color", e.target_color);
 
 #define AB(field) apply_bool(m, "aim." #field, a.field);
-    AB(enabled) AB(rcs) AB(key_toggle) AB(visible_only) AB(triggerbot) AB(trigger_toggle)
+    AB(enabled) AB(rcs) AB(realtime_ease) AB(key_toggle) AB(visible_only) AB(triggerbot) AB(trigger_toggle)
 #undef AB
 
 #define AI(field) apply_int(m, "aim." #field, a.field);
@@ -128,7 +128,7 @@ inline bool save(const char* path, const EspCfg& e, const AimCfg& a) {
 
     f << '\n';
 #define AB2(field) f << "aim." #field << ' ' << (a.field ? 1 : 0) << '\n'
-    AB2(enabled); AB2(rcs); AB2(key_toggle); AB2(visible_only); AB2(triggerbot); AB2(trigger_toggle);
+    AB2(enabled); AB2(rcs); AB2(realtime_ease); AB2(key_toggle); AB2(visible_only); AB2(triggerbot); AB2(trigger_toggle);
 #undef AB2
 
 #define AI2(field) f << "aim." #field << ' ' << a.field << '\n'

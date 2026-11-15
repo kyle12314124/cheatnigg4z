@@ -244,13 +244,16 @@ static bool draw_panel(const Overlay& overlay, bool live, int targets, int with_
                 ImGui::SliderFloat("fov", &g_aim.fov_px, 10.f, 600.f, "%.0f px");
                 ImGui::SliderFloat("smooth", &g_aim.smooth, 1.f, 30.f, "%.1f");
                 if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("ease time constant, in ticks of the aim loop.\n"
-                                      "1 = immediate, 3 = ~8 ms, 10 = ~36 ms glide.\n"
-                                      "it is real time now, not a per-tick divisor.");
+                    ImGui::SetTooltip("error / smooth per tick - the original law.\n"
+                                      "1 = full error every tick, 3 = a third of it.");
+                ImGui::Checkbox("realtime ease (beta)", &g_aim.realtime_ease);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("swaps the divisor for a first-order lag in real\n"
+                                      "time. lands the last pixel and stops buzzing on a\n"
+                                      "still target - but it changes the feel. off by default.");
                 ImGui::SliderFloat("settle", &g_aim.settle_px, 0.f, 6.f, "%.1f px");
                 if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("inside this many pixels of the bone, send nothing.\n"
-                                      "stops the 1-count buzz on a standing target.\n"
+                    ImGui::SetTooltip("realtime ease only: inside this of the bone, send nothing.\n"
                                       "0 = always correct, never rest.");
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("1 = instant snap, higher = slower pull");
                 ImGui::SliderFloat("jitter", &g_aim.jitter, 0.f, 4.f, "%.2f");
