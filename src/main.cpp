@@ -69,7 +69,7 @@ struct DiagSnap {
     int self_hp = 0;
     bool self_in_list = false;   // our own pawn appears in the entity list: we are in a round
     int dead = 0, dorm = 0, stale = 0, bones = 0, seen = 0;
-    int aim_idx = -1, aim_ents = 0;
+    int aim_idx = -1, aim_ents = 0, aim_view = 0;
     bool aim_hold = false;
     float aim_px = 0.f;
     struct Item { int index; const char* why; };
@@ -139,6 +139,15 @@ static void diag_tick(const Game& g, int team, std::uintptr_t pawn, std::uint64_
     d.aim_px = g_aim_state.last_px;
     d.aim_ents = g_aim_state.ents_n;
     d.aim_hold = g_aim_state.aim_was_down;
+
+    // What the solver *would* receive right now, whether or not the bind is held.
+    // The aim only builds its list while the key is down, which is correct for
+    // cost and useless for diagnosis: the panel used to say "0 bodies" any time
+    // the bind was up, which reads as a broken aim list. This is the same
+    // snapshot call the aim thread makes, minus the mouse movement.
+    d.aim_view = static_cast<int>(
+        g.snapshot(team, pawn, /*force=*/true, /*sparse=*/false, nullptr,
+                   /*include_team=*/false).size());
     g_diag = d;
 
     if (!g_trace_f) return;
@@ -154,7 +163,7 @@ static void diag_tick(const Game& g, int team, std::uintptr_t pawn, std::uint64_
     std::snprintf(line, sizeof line,
                   "t %7llu  pawn %llX team %d  pitch %X%s cand %d  drawn %d  en %d tm %d unk %d "
                   "dead %d dorm %d stale %d bones %d seen %d  aim idx %d px %.1f "
-                  "frame %.1f  bind %d  aiments %d  drops [%s]",
+                  "frame %.1f  bind %d  aiments %d  aimview %d  drops [%s]",
                   static_cast<unsigned long long>(now - g_t0),
                   static_cast<unsigned long long>(pawn), team,
                   d.pitch, d.pitch_detected ? "" : "!",
@@ -162,7 +171,7 @@ static void diag_tick(const Game& g, int team, std::uintptr_t pawn, std::uint64_
                   d.bones, d.seen, d.aim_idx,
                   static_cast<double>(d.aim_px),
                   static_cast<double>(g_aim_state.frame_ms),
-                  g_aim_state.aim_was_down ? 1 : 0, d.aim_ents, why);
+                  g_aim_state.aim_was_down ? 1 : 0, d.aim_ents, d.aim_view, why);
 
     std::fputs(line, g_trace_f);
     std::fputc('\n', g_trace_f);
@@ -505,21 +514,12 @@ static bool draw_panel(const Overlay& overlay, bool live, int targets, int with_
                     ImGui::Text("pawn %llX   team %d   self hp %d",
                                 static_cast<unsigned long long>(d.pawn), d.team, d.self_hp);
                     ImGui::Text("cand %d    drawn %d", d.cand, d.drawn);
-                    if (!d.pitch_detected)
-                        ImGui::TextColored(ImVec4(1.f, 0.75f, 0.25f, 1.f),
-                                           "slot pitch not detected: our own pawn is in no\n"
-                                           "chunk the walk can read. no boxes and no targets\n"
-                                           "can be right until this resolves.");
-                    else if (d.pitch != 0x70)
-                        ImGui::TextDisabled("slot pitch 0x%X detected (cfg 0x70 stale)",
-                                            d.pitch);
-                    if (!d.self_in_list)
-                        ImGui::TextDisabled("our pawn is not among the candidates - either a\n"
-                                            "respawn (the pointer moved) or the chunk it lives\n"
-                                            "in has not been swept yet. drawn still works.");
-                    else if (d.cand <= 1)
+                    ImGui::TextDisabled("slot pitch 0x%X  %s", d.pitch,
+                                        d.pitch_detected ? "detected by finding us"
+                                                         : "from offsets.cfg, not confirmed");
+                    if (d.cand == 0)
                         ImGui::TextColored(ImVec4(1.f, 0.55f, 0.25f, 1.f),
-                                           "in a round but the list holds nobody else:\n"
+                                           "the list is empty while you are alive:\n"
                                            "run plate.exe --why and send the first 10 lines");
                     ImGui::Text("enemy %d   team %d   unknown %d", d.en, d.tm, d.unk);
                     ImGui::Text("dead %d   dormant %d   stale %d", d.dead, d.dorm, d.stale);
@@ -530,6 +530,13 @@ static bool draw_panel(const Overlay& overlay, bool live, int targets, int with_
                                 d.aim_hold ? "DOWN" : "up", d.aim_idx,
                                 static_cast<double>(d.aim_px));
                     ImGui::Text("solver got %d bodies", d.aim_ents);
+                    ImGui::TextDisabled("aim list would hold %d now (%s)", d.aim_view,
+                                        d.aim_hold ? "bind down" : "bind up");
+                    if (d.aim_view == 0 && d.en > 0)
+                        ImGui::TextColored(ImVec4(1.f, 0.55f, 0.25f, 1.f),
+                                           "%d enemies are drawn but none are aimable:\n"
+                                           "the filter between them is the bug, not the maths",
+                                           d.en);
                     if (d.aim_hold && d.aim_ents == 0)
                         ImGui::TextDisabled("bind is down and the solver has nothing:\n"
                                             "teammates, unknown side and cached positions\n"

@@ -1286,6 +1286,17 @@ inline int run_why(const Offsets& off) {
                     !e.team_known ? "side?" : (e.friendly ? "TEAM" : "enemy"), e.health);
     std::printf("\n");
 
+    // What the aim solver would get, which is a different list: teammates,
+    // unknown side and cached positions are excluded there. Printing it here is
+    // the difference between "the ESP sees them" and "the aim can shoot them".
+    {
+        const auto aimable = g.snapshot(team, pawn, /*force=*/true, /*sparse=*/false,
+                                        nullptr, /*include_team=*/false);
+        std::printf("  aimable: %zu  ", aimable.size());
+        for (const Entity& e : aimable) std::printf("%d ", e.index);
+        std::printf("\n");
+    }
+
     // Anything in the list that is neither drawn nor explained is the real bug,
     // so it is called out by index rather than left to be noticed.
     int unexplained = 0;
