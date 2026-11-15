@@ -853,7 +853,7 @@ inline int run_chunks(const Offsets& off) {
     for (std::uint32_t s : strides) std::printf("  stride 0x%02X  ", s);
     std::printf("\n");
 
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < 32; ++i) {
         const std::uintptr_t chunk = p.read<std::uintptr_t>(
             list + off.entChunkBase + off.entChunkStride * static_cast<std::uintptr_t>(i));
         const int base = i << shift;
@@ -861,7 +861,7 @@ inline int run_chunks(const Offsets& off) {
         std::printf("   %2d     0x%016llX   %5d..%-5d   ",
                     i, static_cast<unsigned long long>(chunk), base, base + span - 1);
 
-        if (!chunk) { std::printf("        -                -                -\n"); continue; }
+        if (chunk < 0x10000ull || chunk >= 0x00007F0000000000ull) { std::printf("        -                -                -\n"); continue; }
 
         for (std::uint32_t stride : strides) {
             std::vector<unsigned char> buf(static_cast<std::size_t>(span) * stride);
@@ -898,10 +898,10 @@ inline int run_chunks(const Offsets& off) {
         struct VtCount { std::uintptr_t vt; int n; };
         std::vector<VtCount> seen;
 
-        for (int i = 0; i < 16; ++i) {
+        for (int i = 0; i < 32; ++i) {
             const std::uintptr_t chunk = p.read<std::uintptr_t>(
                 list + off.entChunkBase + off.entChunkStride * static_cast<std::uintptr_t>(i));
-            if (!chunk) continue;
+            if (chunk < 0x10000ull || chunk >= 0x00007F0000000000ull) continue;
             std::vector<unsigned char> buf(static_cast<std::size_t>(span) * 0x70u);
             if (!p.read_raw(chunk, buf.data(), buf.size())) continue;
             for (int slot = 0; slot < span; ++slot) {
@@ -926,10 +926,10 @@ inline int run_chunks(const Offsets& off) {
         // "11 pawns but all hp 0" and "1 pawn total" look the same from the
         // filtered side, and they have opposite fixes.
         std::printf("\n  idx   vtable               hp/max  life   team  origin\n");
-        for (int i = 0; i < 16; ++i) {
+        for (int i = 0; i < 32; ++i) {
             const std::uintptr_t chunk = p.read<std::uintptr_t>(
                 list + off.entChunkBase + off.entChunkStride * static_cast<std::uintptr_t>(i));
-            if (!chunk) continue;
+            if (chunk < 0x10000ull || chunk >= 0x00007F0000000000ull) continue;
             std::vector<unsigned char> buf(static_cast<std::size_t>(span) * 0x70u);
             if (!p.read_raw(chunk, buf.data(), buf.size())) continue;
             for (int slot = 0; slot < span; ++slot) {

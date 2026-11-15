@@ -203,11 +203,20 @@ static bool draw_panel(const Overlay& overlay, bool live, int targets, int with_
                 }
 
                 group("filter");
-                ImGui::Checkbox("wall check - my eyes only", &g_esp.visible_only);
+                int mode = g_esp.vis_mode;
+                if (ImGui::RadioButton("all pawns", mode == 0)) g_esp.vis_mode = 0;
                 if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("hide boxes for pawns YOU cannot see.\n"
-                                      "uses your own bit of the spotted mask, not the team's.");
-                ImGui::Checkbox("fade hidden instead of hiding", &g_esp.dim_hidden);
+                    ImGui::SetTooltip("draw every pawn the entity list offers. no mask read,\n"
+                                      "no observer bit, nothing about the draw depends on\n"
+                                      "where you are looking.");
+                ImGui::SameLine();
+                if (ImGui::RadioButton("fade unseen", mode == 1)) g_esp.vis_mode = 1;
+                ImGui::SameLine();
+                if (ImGui::RadioButton("only seen", mode == 2)) g_esp.vis_mode = 2;
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("the old wall check: hide pawns your own observer bit\n"
+                                      "does not mark. if the bit is wrong on a map, boxes\n"
+                                      "vanish - which is why 'all pawns' is the default.");
 
                 group("range and camera");
                 ImGui::SliderFloat("max dist", &g_esp.max_dist_m, 0.f, 500.f, "%.0f m");
@@ -807,16 +816,17 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdline, int) {
                     // a few thousand reads and doing it inline is exactly what
                     // made the ESP hitch and lose bodies for a beat.
                     //
-                    // A full sweep every 400 ms, in four-chunk steps. It used to
+                    // A full sweep every 400 ms, in eight-chunk steps. It used to
                     // rotate 256 indices per call with a 1024 ceiling, so a
                     // player who joined after the cheat started could sit in a
                     // slot the scan never looked at - invisible all match. Chunks
-                    // are one bulk read each, so the whole list fits in four
-                    // cheap steps instead of one 1.7 ms stall.
+                    // are one bulk read each, so the whole list fits in eight
+                    // cheap steps instead of one 1.7 ms stall, and chunks past the
                     const std::uint64_t now = GetTickCount64();
+                    // end of the table are rejected by pointer range, not read.
                     if (now - last_scan > 100) {
                         last_scan = now;
-                        g->scan_step(4);
+                        g->scan_step(8);
                     }
                     if (!g_menu_open.load()) {
                         aim_tick(*g, g_aim,

@@ -20,8 +20,17 @@ struct EspCfg {
     bool head_dot = true;
     bool snapline = false;
     bool offscreen = false;       // edge arrows for targets outside the view
-    bool visible_only = false;    // hide anything the engine says you cannot see
-    bool dim_hidden = true;       // fade targets you cannot see instead of hiding
+    // Who gets a box at all.
+    //
+    //   0 = every pawn the entity list offers, full alpha, no visibility test -
+    //       nothing about the draw depends on our eyes, our observer bit or the
+    //       spotted mask. This is the default: the ESP shows the world, not the
+    //       slice of it we happen to be looking at.
+    //   1 = every pawn, but the ones we cannot see are faded
+    //   2 = only pawns we can see (the old wall check)
+    //
+    // Mode 0 also skips the mask read per pawn, so it is the cheapest of the three.
+    int vis_mode = 0;
 
     float max_dist_m = 300.f;     // 0 = unlimited
     float recoil_cam = 2.f;       // punch * weapon_recoil_scale; 0 disables
@@ -332,14 +341,14 @@ inline int draw_esp(ImDrawList* dl, const std::vector<Entity>& ents, const Cam& 
     int drawn = 0;
     for (const Entity* ep : order) {
         const Entity& e = *ep;
-        if (cfg.visible_only && !e.visible) continue;
+        if (cfg.vis_mode >= 2 && !e.visible) continue;
 
         const float metres = units_to_metres(dist_units(cam.eye, e.origin));
         if (cfg.max_dist_m > 0.f && metres > cfg.max_dist_m) continue;
 
-        // Cannot-see targets fade rather than vanish: a wall check that is wrong
-        // should look wrong, not erase someone.
-        const float alpha = (!e.visible && cfg.dim_hidden) ? cfg.hidden_alpha : 1.f;
+        // Mode 0 never looks at the mask, so a wrong observer bit cannot change
+        // what is drawn - only mode 1 fades, only mode 2 hides.
+        const float alpha = (cfg.vis_mode >= 1 && !e.visible) ? cfg.hidden_alpha : 1.f;
         const bool locked = (e.index == aim_index);
         const float* main_col = locked ? cfg.target_color : cfg.box_color;
         const ImU32 main = espx::col(main_col, alpha);

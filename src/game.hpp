@@ -114,7 +114,7 @@ public:
         const int chunk_idx = idx >> off_.entChunkShift;
         const std::uintptr_t chunk = p_.read<std::uintptr_t>(
             list + off_.entChunkBase + off_.entChunkStride * static_cast<std::uintptr_t>(chunk_idx));
-        if (!chunk) return 0;
+        if (!real_chunk(chunk)) return 0;
 
         const std::size_t o = static_cast<std::size_t>(idx & off_.entChunkMask) *
                               static_cast<std::size_t>(off_.entStride);
@@ -160,7 +160,18 @@ public:
     // that made late joiners invisible - a casual server hands out whatever slot
     // the entity system has free, which is regularly past 1024, and nothing above
     // that ceiling was ever looked at.
-    static constexpr int kChunkCount = 16;   // 16 x 512 = 8192 indices, whole list
+    static constexpr int kChunkCount = 32;   // 32 x 512 = 16384 indices, whole list
+
+    // Is this a real chunk pointer?
+    //
+    // The chunk table is shorter than kChunkCount - this build has six usable
+    // slots - so indices past the end read whatever follows it in engine memory.
+    // Those reads come back non-null (a module address, typically) and would cost
+    // a 57 KB bulk read each, every sweep, to find nothing. Chopping at the module
+    // range fixes it: D3D/engine/client images live high, entity chunks live low.
+    static bool real_chunk(std::uintptr_t chunk) {
+        return chunk >= 0x10000ull && chunk < 0x00007F0000000000ull;
+    }
 
     void scan_chunk(int chunk_i) const {
         const std::uintptr_t list = p_.read<std::uintptr_t>(client_ + off_.dwEntityList);
@@ -185,7 +196,7 @@ public:
         fresh.reserve(16);
         int junk = 0;
 
-        if (chunk) {
+        if (real_chunk(chunk)) {
             const std::size_t stride = static_cast<std::size_t>(off_.entStride);
             std::vector<unsigned char> buf(stride * static_cast<std::size_t>(span));
             if (!p_.read_raw(chunk, buf.data(), buf.size())) return;   // keep what we had
@@ -288,7 +299,7 @@ public:
     // process reads, small enough to run between two aim ticks, and a full sweep
     // every 4 calls means a joiner is picked up inside ~400 ms without ever
     // paying 1.7 ms in one go.
-    void scan_step(int chunks = 4) const {
+    void scan_step(int chunks = 8) const {
         const int n = (chunks < 1) ? 1 : (chunks > kChunkCount ? kChunkCount : chunks);
         for (int i = 0; i < n; ++i) {
             scan_chunk(scan_pos_);
@@ -645,7 +656,7 @@ public:
             const std::uintptr_t chunk = p_.read<std::uintptr_t>(
                 list + off_.entChunkBase +
                 off_.entChunkStride * static_cast<std::uintptr_t>(chunk_i));
-            if (!chunk) continue;
+            if (!real_chunk(chunk)) continue;
 
             std::vector<unsigned char> buf(stride * 0x200);
             if (!p_.read_raw(chunk, buf.data(), buf.size())) continue;

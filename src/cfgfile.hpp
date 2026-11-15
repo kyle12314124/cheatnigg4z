@@ -72,12 +72,19 @@ inline void load(const char* path, EspCfg& e, AimCfg& a) {
     LB(skeleton) LB(skel_joints) LB(skel_thick)
     LB(health) LB(hp_ramp) LB(hp_text)
     LB(distance) LB(head_dot) LB(snapline)
-    LB(offscreen) LB(visible_only) LB(dim_hidden)
+    LB(offscreen)
 #undef LB
 
 #define LF(field) apply_float(m, "esp." #field, e.field);
     LF(max_dist_m) LF(recoil_cam) LF(fov_circle) LF(hidden_alpha) LF(skel_width) LF(smooth_ms)
 #undef LF
+    apply_int(m, "esp.vis_mode", e.vis_mode);
+    // Old files stored two booleans; keep reading them so an upgrade does not
+    // silently reset the filter.
+    { bool hide = false, dim = false;
+      apply_bool(m, "esp.visible_only", hide);
+      apply_bool(m, "esp.dim_hidden", dim);
+      if (hide) e.vis_mode = 2; else if (dim) e.vis_mode = 1; }
     apply_rgba(m, "esp.box_color", e.box_color);
     apply_rgba(m, "esp.skel_color", e.skel_color);
     apply_rgba(m, "esp.health_color", e.health_color);
@@ -110,7 +117,8 @@ inline bool save(const char* path, const EspCfg& e, const AimCfg& a) {
     SB(skeleton); SB(skel_joints); SB(skel_thick);
     SB(health); SB(hp_ramp); SB(hp_text);
     SB(distance); SB(head_dot); SB(snapline);
-    SB(offscreen); SB(visible_only); SB(dim_hidden);
+    SB(offscreen);
+    f << "esp.vis_mode " << e.vis_mode << '\n';
 #undef SB
 
 #define SF(field) f << "esp." #field << ' ' << e.field << '\n'

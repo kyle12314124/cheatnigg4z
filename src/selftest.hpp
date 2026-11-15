@@ -666,6 +666,46 @@ inline int run_selftest(const Offsets& off, const char* cfg_path) {
             check(worst < 900.f, "skeleton never spikes off screen", buf);
         }
 
+        // ---- visibility does not gate the draw unless asked ----
+        // "all pawns" must be independent of the mask: a wrong observer bit, a
+        // map where the bit never lights up, and spectating all look identical
+        // from the draw's side, and none of them may empty the screen.
+        {
+            std::vector<Entity> ents;
+            Mat4 vm{};
+            Vec3 eye{};
+            make_demo_scene(ents, vm, eye, 16.f / 9.f);
+            for (Entity& e : ents) e.visible = false;
+
+            Cam cam;
+            cam.eye = eye;
+            cam.vm = vm;
+            cam.use_matrix = true;
+
+            EspCfg cfg;
+            cfg.skeleton = false;
+            cfg.health = false;
+            cfg.hp_text = false;
+            cfg.distance = false;
+            cfg.head_dot = false;
+            cfg.offscreen = false;
+            cfg.box = true;
+
+            ImDrawList* dl = ImGui::GetBackgroundDrawList();
+
+            cfg.vis_mode = 0;
+            const int all = draw_esp(dl, ents, cam, cfg, 1920.f, 1080.f);
+            cfg.vis_mode = 1;
+            const int faded = draw_esp(dl, ents, cam, cfg, 1920.f, 1080.f);
+            cfg.vis_mode = 2;
+            const int seen = draw_esp(dl, ents, cam, cfg, 1920.f, 1080.f);
+
+            std::snprintf(buf, sizeof buf, "all %d, faded %d, seen-only %d (3 bodies, none visible)",
+                          all, faded, seen);
+            check(all == 3 && faded == 3 && seen == 0,
+                  "ESP is universal unless a wall check is asked for", buf);
+        }
+
         // ---- off-screen indicator ----
         // Camera turned away from the body: no box is possible, and the edge
         // arrow is the only thing that should emit.

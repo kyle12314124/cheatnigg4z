@@ -318,6 +318,57 @@ Heavier than the old line-per-segment path, and still 0.5% of a 16.6 ms frame.
 The joint dots are most of the difference: 18 filled circles per body, each 12
 segments.
 
+## Universal ESP — the draw no longer depends on your eyes
+
+The ESP used to consult `m_entitySpottedState` for every pawn before deciding
+whether to draw it. That is one bit, indexed by your own observer slot, and when it
+is wrong — a map where it never lights, a build where the slot derivation drifts,
+spectating after a death — the boxes simply do not appear, and nothing says why.
+
+The draw is now independent of it by default:
+
+```
+all pawns     every pawn the entity list offers, full alpha, no mask read at all
+fade unseen   every pawn; the ones your bit does not mark are drawn at `fade`
+only seen     the old wall check
+```
+
+- **Mode 0 does not read the spotted mask at all.** No observer bit, no team union,
+  no derivation — so no wrong bit can empty the screen. It is also the cheapest of
+  the three, because the per-pawn mask read is skipped.
+- The choice persists as `esp.vis_mode` in `plate.cfg`. Old files that stored
+  `esp.visible_only` / `esp.dim_hidden` are read and mapped, so upgrading does not
+  silently reset the filter.
+- The aimbot keeps its own `visible_only` — that one stays a choice, because aiming
+  through walls is a different risk from drawing through them.
+
+Selftest, with three bodies all marked **not visible**:
+
+```
+[PASS] ESP is universal unless a wall check is asked for
+       all 3, faded 3, seen-only 0 (3 bodies, none visible)
+```
+
+## Entity range — why one map worked and the other did not
+
+The scan walked 16 chunks (8192 indices). That is not the whole list on this build:
+a busy map puts entities past it, and a pawn whose only slot is above 8192 is
+invisible for the entire match, on that map only.
+
+It now walks **32 chunks — 16384 indices**, and rejects any chunk pointer that is
+not a heap address:
+
+```cpp
+static bool real_chunk(std::uintptr_t chunk) {
+    return chunk >= 0x10000ull && chunk < 0x00007F0000000000ull;
+}
+```
+
+The chunk *table* is shorter than the range (six usable slots on this build), so
+indices past the end read whatever follows it in engine memory — non-null module
+addresses, which used to cost a 57 KB bulk read each, every sweep, to find nothing.
+The pointer range test makes those free.
+
 ## "The ESP stopped seeing players" — the three ways it can go dark
 
 All three are the same class of bug: one failed read somewhere turns the whole
