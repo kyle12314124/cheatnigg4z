@@ -1,0 +1,140 @@
+# plate — Python edition
+
+A read-only external overlay for CS2, written in plain Python. No compiler, no
+pip, no Visual C++ runtime, no DLL to drop next to the game.
+
+```
+python run.bat            (or: py -3 plate.py)
+```
+
+What it does is what the C++ build does: opens `cs2.exe` with
+`PROCESS_VM_READ`, reads the entity list and the bone arrays, and draws boxes,
+skeletons and health bars on a transparent, click-through window. It never
+writes to the game, never injects, never loads a driver, never creates a thread
+inside the process.
+
+## Requirements
+
+- Windows 10/11, 64-bit.
+- **CPython 3.9 or newer, 64-bit** from python.org. Tick *Add python.exe to
+  PATH* during setup, or `run.bat` will find it in
+  `%LOCALAPPDATA%\Programs\Python\Python3xx`.
+- Zero packages. `ctypes` and `tkinter` ship with CPython. If `tkinter` is
+  missing, re-run the installer and enable *tcl/tk and IDLE*.
+- CS2 in **fullscreen-windowed**. Exclusive fullscreen hides any overlay.
+- `offsets.cfg` — the same file the C++ build reads. The copy next to this
+  script is used first, then `..\offsets.cfg`.
+
+## Keys
+
+| key | action |
+|---|---|
+| F1 | show / hide the menu |
+| x or ESC | close the menu |
+| F2 | save `plate.ini` and exit |
+| aim bind (default mouse 5) | hold to aim |
+| trigger bind (default mouse 4) | hold to auto-fire when on target |
+
+Mouse virtual-key codes for `aim.bind` / `trigger.bind` in `plate.ini`:
+`0x01` left, `0x02` right, `0x04` middle, `0x05` X1, `0x06` X2. Any keyboard
+VK works too (`0x10` shift, `0x12` alt, `0x41` A …).
+
+## Commands
+
+```
+python plate.py             overlay + aim
+python plate.py --selftest  maths, config and offset parsing - no game needed
+python plate.py --verify    offsets against the live process, one line each
+python plate.py --scan      raw entity-list walk, chunk by chunk
+python plate.py --why       every candidate with the reason it was dropped
+```
+
+`--selftest` is the first thing to run after installing Python. If it passes,
+the machine is fine and any remaining problem is offsets or a game state.
+
+## How it reads the game
+
+| step | how |
+|---|---|
+| process | Toolhelp snapshot → pid, then `client.dll` base and size |
+| entity list | `client.dll + dwEntityList` → chunk table → 512-slot chunks |
+| slot pitch | **detected at runtime** by finding our own pawn (0x78/0x70/0x80/0x68/0x88) |
+| pawn scalars | one bulk read spanning `m_pGameSceneNode` … `m_iTeamNum` |
+| origin | `scene node + snAbsOrigin` |
+| bones | the skeleton pointer is located by shape (pelvis on the origin, head 40–120 units up), then a 0x20-stride array |
+| camera | eye position + `m_angEyeAngles`; the ESP subtracts aim punch while firing |
+| projection | world → screen with the engine's Hor+ layout (vertical fov = ¾ horizontal) |
+
+The pitch detection exists because it is the one offset that cannot be
+configured safely: read a 0x78 chunk at 0x70 and every entry is eight bytes off,
+so offset 0 — the entity — is never touched, and the list looks empty while a
+match is running.
+
+## Aim
+
+The solver aims the **raw eye angle** (no recoil filter, so it does not chase a
+climbing crosshair) and converts the degree delta to mouse counts with the
+game's own sensitivity:
+
+```
+counts = degrees / (sens * m_yaw)
+```
+
+Set `aim.sens` in `plate.ini` (or the menu slider) to your in-game sensitivity
+and `aim.m_yaw` to the game's `m_yaw` (0.022 by default). No calibration walk is
+needed because the current angle is read from memory, not inferred.
+
+| setting | meaning |
+|---|---|
+| `aim.fov_px` | how far from the crosshair a target can be, in pixels |
+| `aim.smooth` | divide each correction by this; 1 = lock, 2–3 = a visible pull |
+| `aim.settle_px` | stop correcting inside this error |
+| `aim.max_step` | ceiling on one correction, in mouse counts |
+| `trigger.px` | how close to the head counts as "on target" for the triggerbot |
+| `trigger.delay_ms` | minimum gap between trigger clicks |
+
+## Files it writes
+
+```
+plate.ini         settings, created on first run, saved on F2
+plate_trace.txt   one line a second while the overlay runs
+```
+
+The trace line:
+
+```
+t    3110  pawn 42B27307000 team 3  pitch 70  cand 9  drawn 9  en 5 tm 4
+aim idx 20 px 12.4  aimable 5  drops [dead x1]
+```
+
+| field | meaning |
+|---|---|
+| `pitch` | slot pitch in use; a `!` after it means detection failed |
+| `cand` | entities the list offered — compare with the scoreboard's alive count |
+| `drawn` | bodies that got a box |
+| `en` / `tm` | enemy / teammate |
+| `aimable` | bodies the aim solver would receive right now (teammates excluded) |
+| `drops` | why the rest were not drawn |
+
+## When nothing shows up
+
+1. `python plate.py --selftest` — if this fails, it is the install, not the game.
+2. `python plate.py --verify` — read it in a **round**, not the menu. Both lines
+   should PASS.
+3. `python plate.py --why` — prints every candidate and every drop reason.
+4. `pitch 0x… (not detected)` in the menu is normal: there is no pawn to find.
+   In a round it means `dwEntityList` is wrong for this build.
+5. Still nothing: `offsets.cfg` is stale after a CS2 patch. Refresh it from a
+   new dump.
+6. Window visible but no boxes: make sure CS2 is fullscreen-**windowed**, and
+   that `esp.on 1` in `plate.ini`.
+
+## Differences from the C++ build
+
+- Same offsets, same walk, same projection, same colours.
+- Reads are batched per chunk and cached for 100 ms; a full sweep is 32 bulk
+  reads. Drawing is tkinter canvas items, recreated each frame.
+- The Python build ships no offset dumper and no live calibration; the C++
+  `plate.exe` remains the tool for finding new offsets.
+- Performance: fine at 60 fps with ~10 bodies. Python cannot match the C++
+  build's read throughput, and does not need to at this scale.

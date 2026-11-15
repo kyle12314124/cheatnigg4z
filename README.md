@@ -4,6 +4,17 @@ Read-only external: `ReadProcessMemory` on `cs2.exe`, click-through D3D11 overla
 for drawing, `SendInput` relative mouse for the aim. No DLL, no injection — nothing
 of ours is ever loaded into the game process.
 
+Two builds, same offsets, same walk, same projection:
+
+| build | needs | run |
+|---|---|---|
+| C++ (`src/`) | VS2022 + C++ workload | `build.bat`, then `plate.exe` |
+| Python (`python/`) | CPython 3.9+ 64-bit, nothing else | `python\run.bat` |
+
+The Python build exists so the tool runs on a machine with no compiler: plain
+stdlib `ctypes` for `ReadProcessMemory` and `tkinter` for the overlay. See
+[`python/README.md`](python/README.md).
+
 ## Build
 
 Needs VS2022 with the C++ workload. ImGui is vendored in `third_party/imgui`.

@@ -1,0 +1,1519 @@
+#!/usr/bin/env python3
+"""plate - CS2 read-only external overlay, Python edition.
+
+No compiler, no pip, no VC runtime: CPython 3.9+ 64-bit, standard library only.
+ctypes talks to kernel32/user32, tkinter draws the overlay, and every read is
+ReadProcessMemory with PROCESS_VM_READ. Nothing is written to the game, nothing
+is injected, no driver, no hook.
+
+    python plate.py            overlay + aim
+    python plate.py --why      every candidate, with the reason it was dropped
+    python plate.py --scan     raw entity-list walk, chunk by chunk
+    python plate.py --verify   offsets against the live process
+
+Files next to this script:
+    offsets.cfg      hex offsets, the same file the C++ build reads
+    plate.ini        settings, created on first run, saved on F2
+    plate_trace.txt  one line a second while the overlay runs
+
+Keys: F1 menu on/off, x or ESC closes the menu, F2 exits and saves.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import ctypes.wintypes as wt
+import math
+import os
+import struct
+import sys
+import threading
+import time
+
+# ---------------------------------------------------------------- win32 layer
+
+k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+u32 = ctypes.WinDLL("user32", use_last_error=True)
+
+PROCESS_QUERY_INFORMATION = 0x0400
+PROCESS_VM_READ = 0x0010
+TH32CS_SNAPPROCESS = 0x00000002
+TH32CS_SNAPMODULE = 0x00000008
+TH32CS_SNAPMODULE32 = 0x00000010
+INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+MAX_PATH = 260
+
+k32.OpenProcess.restype = wt.HANDLE
+k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+k32.CloseHandle.argtypes = [wt.HANDLE]
+k32.ReadProcessMemory.restype = wt.BOOL
+k32.ReadProcessMemory.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
+                                  ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+
+
+class PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [("dwSize", wt.DWORD), ("cntUsage", wt.DWORD),
+                ("th32ProcessID", wt.DWORD), ("th32DefaultHeapID", ctypes.c_void_p),
+                ("th32ModuleID", wt.DWORD), ("cntThreads", wt.DWORD),
+                ("th32ParentProcessID", wt.DWORD), ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wt.DWORD), ("szExeFile", wt.WCHAR * MAX_PATH)]
+
+
+class MODULEENTRY32W(ctypes.Structure):
+    _fields_ = [("dwSize", wt.DWORD), ("th32ModuleID", wt.DWORD),
+                ("th32ProcessID", wt.DWORD), ("GlblcntUsage", wt.DWORD),
+                ("ProccntUsage", wt.DWORD), ("modBaseAddr", ctypes.c_void_p),
+                ("modBaseSize", wt.DWORD), ("hModule", wt.HMODULE),
+                ("szModule", wt.WCHAR * 256), ("szExePath", wt.WCHAR * MAX_PATH)]
+
+
+k32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+k32.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+k32.Module32FirstW.argtypes = [wt.HANDLE, ctypes.POINTER(MODULEENTRY32W)]
+k32.Module32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(MODULEENTRY32W)]
+
+GAME_EXE = "cs2.exe"
+GAME_MODULE = "client.dll"
+
+
+def find_pid(name: str) -> int:
+    snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snap == INVALID_HANDLE_VALUE:
+        return 0
+    entry = PROCESSENTRY32W()
+    entry.dwSize = ctypes.sizeof(entry)
+    pid = 0
+    try:
+        ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            if entry.szExeFile.lower() == name.lower():
+                pid = entry.th32ProcessID
+                break
+            ok = k32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        k32.CloseHandle(snap)
+    return pid
+
+
+def find_module(pid: int, name: str):
+    snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid)
+    if snap == INVALID_HANDLE_VALUE:
+        return 0, 0
+    entry = MODULEENTRY32W()
+    entry.dwSize = ctypes.sizeof(entry)
+    base = size = 0
+    try:
+        ok = k32.Module32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            if entry.szModule.lower() == name.lower():
+                base = int(entry.modBaseAddr or 0)
+                size = int(entry.modBaseSize)
+                break
+            ok = k32.Module32NextW(snap, ctypes.byref(entry))
+    finally:
+        k32.CloseHandle(snap)
+    return base, size
+
+
+class Proc:
+    """One handle, one read primitive. Everything else is layered on read()."""
+
+    def __init__(self, exe: str = GAME_EXE, module: str = GAME_MODULE):
+        self.pid = find_pid(exe)
+        if not self.pid:
+            raise RuntimeError(f"{exe} is not running")
+        self.handle = k32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, False, self.pid)
+        if not self.handle:
+            raise RuntimeError(f"OpenProcess failed (error {ctypes.get_last_error()}) - "
+                               "run as admin if CS2 runs as admin")
+        self.client, self.client_size = find_module(self.pid, module)
+        if not self.client:
+            raise RuntimeError(f"{module} not found in pid {self.pid}")
+        self.end = self.client + self.client_size
+        self.reads = 0
+
+    def close(self):
+        if self.handle:
+            k32.CloseHandle(self.handle)
+            self.handle = None
+
+    def read(self, addr: int, size: int):
+        if not addr or size <= 0 or size > 0x1000000:
+            return None
+        buf = ctypes.create_string_buffer(size)
+        got = ctypes.c_size_t(0)
+        self.reads += 1
+        if not k32.ReadProcessMemory(self.handle, ctypes.c_void_p(addr), buf,
+                                     ctypes.c_size_t(size), ctypes.byref(got)):
+            return None
+        if got.value != size:
+            return None
+        return buf.raw
+
+    def u64(self, addr: int, default: int = 0) -> int:
+        raw = self.read(addr, 8)
+        return struct.unpack("<Q", raw)[0] if raw else default
+
+    def u32(self, addr: int, default: int = 0) -> int:
+        raw = self.read(addr, 4)
+        return struct.unpack("<I", raw)[0] if raw else default
+
+    def i32(self, addr: int, default: int = 0) -> int:
+        raw = self.read(addr, 4)
+        return struct.unpack("<i", raw)[0] if raw else default
+
+    def u8(self, addr: int, default: int = 0) -> int:
+        raw = self.read(addr, 1)
+        return raw[0] if raw else default
+
+    def vec3(self, addr: int, default=(0.0, 0.0, 0.0)):
+        raw = self.read(addr, 12)
+        return struct.unpack("<3f", raw) if raw else default
+
+    def module_ptr(self, offset: int) -> int:
+        return self.u64(self.client + offset)
+
+
+# ------------------------------------------------------------------- offsets
+
+class Offsets:
+    """offsets.cfg, verbatim: hex without 0x, one `key value` per line."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self.values: dict[str, int] = {}
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                line = line.split("#", 1)[0].strip()
+                if not line:
+                    continue
+                parts = line.split()
+                if len(parts) < 2:
+                    continue
+                try:
+                    self.values[parts[0]] = int(parts[1], 16)
+                except ValueError:
+                    continue
+
+    def __getattr__(self, name: str) -> int:
+        try:
+            return self.values[name]
+        except KeyError:
+            raise AttributeError(f"offsets.cfg has no {name}") from None
+
+    def get(self, name: str, default: int = 0) -> int:
+        return self.values.get(name, default)
+
+
+# --------------------------------------------------------------------- maths
+
+CHUNK_COUNT = 32            # 32 chunks x 512 slots = the whole 16384-slot list
+PITCH_CANDIDATES = (0x78, 0x70, 0x80, 0x68, 0x88)
+
+def norm_deg(a: float) -> float:
+    while a > 180.0:
+        a -= 360.0
+    while a < -180.0:
+        a += 360.0
+    return a
+
+
+def angles_to(eye, target):
+    """Aim angles for a direction, in the engine's own convention: pitch is
+    negative when looking up, yaw is measured from +X toward +Y."""
+    dx = target[0] - eye[0]
+    dy = target[1] - eye[1]
+    dz = target[2] - eye[2]
+    flat = math.hypot(dx, dy)
+    yaw = math.degrees(math.atan2(dy, dx))
+    pitch = -math.degrees(math.atan2(dz, flat)) if (flat or dz) else 0.0
+    return pitch, yaw
+
+
+def project(eye, ang, point, w: float, h: float, fov: float = 90.0):
+    """World -> screen with the engine's Hor+ layout: vertical fov is 3/4 of the
+    horizontal reference, and a wider screen widens horizontally."""
+    pr = math.radians(ang[0])
+    yr = math.radians(ang[1])
+    cp, sp = math.cos(pr), math.sin(pr)
+    cy, sy = math.cos(yr), math.sin(yr)
+
+    fwd = (cp * cy, cp * sy, -sp)
+    right = (sy, -cy, 0.0)
+    up = (right[1] * fwd[2] - right[2] * fwd[1],
+          right[2] * fwd[0] - right[0] * fwd[2],
+          right[0] * fwd[1] - right[1] * fwd[0])
+
+    dx, dy, dz = point[0] - eye[0], point[1] - eye[1], point[2] - eye[2]
+    depth = dx * fwd[0] + dy * fwd[1] + dz * fwd[2]
+    if depth <= 0.01:
+        return None
+
+    f = fov if 1.0 < fov < 179.0 else 90.0
+    tan_h = math.tan(math.radians(f) * 0.5)
+    tv = tan_h * 0.75
+    th = tv * (w / h)
+
+    rx = dx * right[0] + dy * right[1] + dz * right[2]
+    ux = dx * up[0] + dy * up[1] + dz * up[2]
+    return (w * 0.5 * (1.0 + (rx / depth) / th),
+            h * 0.5 * (1.0 - (ux / depth) / tv))
+
+
+def dist3(a, b) -> float:
+    return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2)
+
+
+def plausible(v) -> bool:
+    if v is None:
+        return False
+    if any(x != x for x in v):
+        return False
+    if abs(v[0]) >= 20000 or abs(v[1]) >= 20000 or abs(v[2]) >= 5000:
+        return False
+    return not (v[0] == 0.0 and v[1] == 0.0 and v[2] == 0.0)
+
+
+def pitch_for(raw: bytes, want: int, pitches=PITCH_CANDIDATES) -> int:
+    """The slot pitch that puts `want` exactly on a slot boundary, or 0.
+
+    Pure, so it can be checked without a game: a chunk read at the wrong pitch
+    never touches offset 0 of an entry, which is the whole reason the list can
+    look empty while a match is running."""
+    for pitch in pitches:
+        for o in range(0, len(raw) - 7, pitch):
+            if struct.unpack_from("<Q", raw, o)[0] == want:
+                return pitch
+    return 0
+
+
+# ---------------------------------------------------------------------- game
+
+# Bone indices as this build orders them: pelvis, spine chain, legs 17-22.
+PELVIS, SPINE1, SPINE2, SPINE3, NECK, HEAD = 0, 2, 3, 4, 5, 6
+L_SHLDR, R_SHLDR, L_ELBOW, R_ELBOW, L_HAND, R_HAND = 8, 9, 10, 14, 11, 15
+L_HIP, R_HIP, L_KNEE, R_KNEE, L_FOOT, R_FOOT = 17, 20, 18, 21, 19, 22
+
+SKELETON_CHAINS = (
+    ((PELVIS, SPINE1, SPINE2, SPINE3, NECK, HEAD), 1.10),
+    ((SPINE3, L_SHLDR, L_ELBOW, L_HAND), 0.90),
+    ((SPINE3, R_SHLDR, R_ELBOW, R_HAND), 0.90),
+    ((PELVIS, L_HIP, L_KNEE, L_FOOT), 0.95),
+    ((PELVIS, R_HIP, R_KNEE, R_FOOT), 0.95),
+)
+
+CHUNK_COUNT = 32            # 32 chunks x 512 slots = the whole 16384-slot list
+PITCH_CANDIDATES = (0x78, 0x70, 0x80, 0x68, 0x88)
+
+
+class Entity:
+    __slots__ = ("index", "pawn", "health", "team", "life", "origin", "head",
+                 "bones", "dormant", "friendly", "known_team", "by_class")
+
+    def __init__(self, index: int, pawn: int):
+        self.index = index
+        self.pawn = pawn
+        self.health = 0
+        self.team = 0
+        self.life = 0
+        self.origin = None
+        self.head = None
+        self.bones: dict[int, tuple] = {}
+        self.dormant = False
+        self.friendly = False
+        self.known_team = False
+        self.by_class = False
+
+
+class Game:
+    def __init__(self, proc: Proc, off: Offsets):
+        self.p = proc
+        self.off = off
+        self.lock = threading.RLock()
+        self.scan_lock = threading.Lock()
+        self.chunk_cache: dict[int, tuple[float, bytes]] = {}
+        self.bone_cache: dict[int, tuple[int, int, int]] = {}
+        self.bone_fail: dict[int, float] = {}
+        self.last_origin: dict[int, tuple] = {}
+        self.pitch = 0
+        self.pitch_at = 0.0
+        self.cands: list[Entity] = []
+        self.cands_at = 0.0
+
+    # -- primitives -------------------------------------------------------
+
+    def list_root(self) -> int:
+        return self.p.module_ptr(self.off.dwEntityList)
+
+    def chunk_ptr(self, root: int, chunk_i: int) -> int:
+        return self.p.u64(root + self.off.entChunkBase +
+                          self.off.entChunkStride * chunk_i)
+
+    @staticmethod
+    def real_chunk(chunk: int) -> bool:
+        return 0x10000 <= chunk < 0x7F0000000000
+
+    def chunk_bytes(self, chunk: int, pitch: int):
+        span = (self.off.entChunkMask + 1) * pitch
+        now = time.monotonic()
+        with self.lock:
+            hit = self.chunk_cache.get(chunk)
+            if hit and now - hit[0] < 0.10:
+                return hit[1]
+        raw = self.p.read(chunk, span)
+        if raw is None:
+            return None
+        with self.lock:
+            if len(self.chunk_cache) > 8:
+                self.chunk_cache.clear()
+            self.chunk_cache[chunk] = (now, raw)
+        return raw
+
+    # -- slot pitch -------------------------------------------------------
+
+    def probe_pitch(self) -> int:
+        """The slot pitch, found by finding our own pawn.
+
+        A chunk read at the wrong pitch never touches offset 0 of an entry, so
+        the list shows a handful of unrelated objects and the ESP is empty while
+        the server in front of you is full. Our own pawn is the one entity that
+        must be in the list, so the pitch that finds it is the pitch in use."""
+        if self.pitch:
+            return self.pitch
+        now = time.monotonic()
+        with self.lock:
+            if now - self.pitch_at < 2.0:
+                return 0
+            self.pitch_at = now
+
+        me, _team = self.local_player()
+        if not me:
+            return 0
+        root = self.list_root()
+        if not root:
+            return 0
+
+        span = self.off.entChunkMask + 1
+        best, best_hits = 0, -1
+        for pitch in PITCH_CANDIDATES:
+            hits, found = 0, False
+            for ci in range(CHUNK_COUNT):
+                chunk = self.chunk_ptr(root, ci)
+                if not self.real_chunk(chunk):
+                    continue
+                raw = self.p.read(chunk, span * pitch)
+                if raw is None:
+                    continue
+                for slot in range(span):
+                    ent = struct.unpack_from("<Q", raw, slot * pitch)[0]
+                    if not ent:
+                        continue
+                    if ent == me:
+                        found = True
+                    vt = self.p.u64(ent)
+                    if self.p.client <= vt < self.p.end:
+                        hits += 1
+                if found:
+                    break
+            if not found:
+                continue
+            if hits > best_hits:
+                best, best_hits = pitch, hits
+        if best:
+            with self.lock:
+                self.pitch = best
+        return best
+
+    @property
+    def pitch_in_use(self) -> int:
+        return self.pitch or self.off.entStride
+
+    # -- pawn reads -------------------------------------------------------
+
+    def read_pawn(self, pawn: int):
+        """One bulk read for the scalars: (scene, health, life, team)."""
+        lo, hi = self.off.m_pGameSceneNode, self.off.m_iTeamNum
+        if hi <= lo or hi - lo > 0x800:
+            return None
+        raw = self.p.read(pawn + lo, hi + 1 - lo)
+        if raw is None:
+            return None
+
+        def rel(off: int) -> int:
+            return off - lo
+
+        scene = struct.unpack_from("<Q", raw, rel(lo))[0]
+        health = struct.unpack_from("<i", raw, rel(self.off.m_iHealth))[0]
+        life = raw[rel(self.off.m_lifeState)]
+        team = raw[rel(hi)]
+        return scene, health, life, team
+
+    def looks_like_entity(self, addr: int) -> bool:
+        if not addr:
+            return False
+        vt = self.p.u64(addr)
+        return self.p.client <= vt < self.p.end
+
+    def scene_of(self, pawn: int) -> int:
+        return self.p.u64(pawn + self.off.m_pGameSceneNode)
+
+    def origin_of(self, pawn: int):
+        sn = self.scene_of(pawn)
+        if not sn:
+            return None
+        v = self.p.vec3(sn + self.off.snAbsOrigin)
+        return v if plausible(v) else None
+
+    def is_dormant(self, pawn: int) -> bool:
+        sn = self.scene_of(pawn)
+        if not sn:
+            return True
+        return self.p.u8(sn + self.off.snDormant) != 0
+
+    def local_player(self):
+        """(pawn, team): the static slot, then controller -> handle, then the
+        controller's own team, which survives death and spectating."""
+        direct = self.p.module_ptr(self.off.dwLocalPlayerPawn)
+        if self.looks_like_entity(direct):
+            s = self.read_pawn(direct)
+            if s and s[3] in (2, 3):
+                return direct, s[3]
+
+        ctrl = self.p.module_ptr(self.off.dwLocalPlayerController)
+        if not ctrl:
+            return (direct, 0) if direct else (0, 0)
+        ctrl_team = self.p.u8(ctrl + self.off.m_iTeamNum)
+
+        handle = self.p.u32(ctrl + self.off.m_hPlayerPawn) & 0x7FFF
+        via_ctrl = self.entity(handle) if handle else 0
+        if self.looks_like_entity(via_ctrl):
+            team = self.p.u8(via_ctrl + self.off.m_iTeamNum)
+            if team not in (2, 3):
+                team = ctrl_team
+            if team in (2, 3):
+                return via_ctrl, team
+        if ctrl_team in (2, 3):
+            return direct, ctrl_team
+        return (direct, 0) if direct else (0, 0)
+
+    def entity(self, idx: int) -> int:
+        if idx < 0 or idx >= 0x10000:
+            return 0
+        root = self.list_root()
+        if not root:
+            return 0
+        chunk = self.chunk_ptr(root, idx >> self.off.entChunkShift)
+        if not self.real_chunk(chunk):
+            return 0
+        pitch = self.pitch_in_use
+        raw = self.chunk_bytes(chunk, pitch)
+        if raw is None:
+            return 0
+        off = (idx & self.off.entChunkMask) * pitch
+        if off + 8 > len(raw):
+            return 0
+        return struct.unpack_from("<Q", raw, off)[0]
+
+    def eye_position(self, pawn: int):
+        origin = self.origin_of(pawn)
+        if origin is None:
+            return None
+        view = self.p.vec3(pawn + self.off.m_vecViewOffset, (0.0, 0.0, 64.0))
+        return (origin[0] + view[0], origin[1] + view[1], origin[2] + view[2])
+
+    def eye_angles(self, pawn: int):
+        return self.p.vec3(pawn + self.off.m_angEyeAngles)
+
+    # -- bones ------------------------------------------------------------
+
+    def _score_bones(self, array: int, stride: int, pos: int, origin) -> int:
+        if not array:
+            return 0
+        raw = self.p.read(array, stride * (R_FOOT + 1) + pos)
+        if raw is None:
+            return 0
+        hits = 0
+        verts: list = []
+        for b in range(R_FOOT + 1):
+            o = b * stride + pos
+            if o + 12 > len(raw):
+                verts.append(None)
+                continue
+            v = struct.unpack_from("<3f", raw, o)
+            verts.append(v)
+            if plausible(v) and dist3(v, origin) < 150.0:
+                hits += 1
+        score = hits
+        pelvis = verts[PELVIS]
+        if pelvis and plausible(pelvis) and dist3(pelvis, origin) < 48.0:
+            score += 6
+        head = verts[HEAD]
+        if head and plausible(head):
+            dz = head[2] - origin[2]
+            if 40.0 < dz < 120.0:
+                score += 6
+            if dist3(head, origin) < 120.0:
+                score += 3
+        return score
+
+    def bone_layout(self, pawn: int):
+        """(array, stride, pos) for this pawn's skeleton. The model-state pointer
+        moves between builds, so it is located by shape: pelvis on the origin,
+        head 40-120 units above it, the chain within a body's reach."""
+        sn = self.scene_of(pawn)
+        if not sn:
+            return None
+        with self.lock:
+            hit = self.bone_cache.get(sn)
+            failed_at = self.bone_fail.get(sn)
+        if hit:
+            return hit
+        origin = self.origin_of(pawn)
+        if origin is None:
+            return None
+        now = time.monotonic()
+        if failed_at and now - failed_at < 1.5:
+            return None
+
+        offsets = []
+        if self.off.get("snBoneArray"):
+            offsets.append(self.off.snBoneArray)
+        offsets += [0x1C0, 0x1E0, 0x1A0, 0x1B0, 0x180, 0x160]
+        offsets += list(range(0x100, 0x340 + 1, 8))
+
+        best, best_score = None, 0
+        for o in offsets:
+            cand = self.p.u64(sn + o)
+            if not cand or cand < 0x10000:
+                continue
+            for pos in (0x0, 0xC, 0x10):
+                score = self._score_bones(cand, 0x20, pos, origin)
+                if score > best_score:
+                    best, best_score = (cand, 0x20, pos), score
+            if best_score >= 28:
+                break
+
+        with self.lock:
+            if best and best_score >= 12:
+                if len(self.bone_cache) > 512:
+                    self.bone_cache.clear()
+                self.bone_cache[sn] = best
+            else:
+                self.bone_fail[sn] = now
+                best = None
+        return best
+
+    def bones_of(self, pawn: int, wanted) -> dict:
+        layout = self.bone_layout(pawn)
+        if not layout or not wanted:
+            return {}
+        array, stride, pos = layout
+        wanted = sorted(wanted)
+        first, last = wanted[0], wanted[-1]
+        raw = self.p.read(array + first * stride + pos,
+                          (last - first) * stride + 12)
+        if raw is None:
+            return {}
+        out = {}
+        for b in wanted:
+            o = (b - first) * stride
+            if o + 12 > len(raw):
+                continue
+            v = struct.unpack_from("<3f", raw, o)
+            if plausible(v):
+                out[b] = v
+        return out
+
+    # -- the list ---------------------------------------------------------
+
+    def scan(self) -> list:
+        """One pass over every chunk: 32 bulk reads of 512 slots."""
+        with self.scan_lock:
+            self.probe_pitch()
+            root = self.list_root()
+            if not root:
+                return []
+            pitch = self.pitch_in_use
+            shift = self.off.entChunkShift
+            mask = self.off.entChunkMask
+            me, _team = self.local_player()
+            ref_vt = self.p.u64(me) if me else 0
+
+            found: list[Entity] = []
+            seen: set[int] = set()
+            for ci in range(CHUNK_COUNT):
+                chunk = self.chunk_ptr(root, ci)
+                if not self.real_chunk(chunk):
+                    continue
+                raw = self.chunk_bytes(chunk, pitch)
+                if raw is None:
+                    continue
+                base = ci << shift
+                for slot in range(mask + 1):
+                    o = slot * pitch
+                    if o + 8 > len(raw):
+                        break
+                    pawn = struct.unpack_from("<Q", raw, o)[0]
+                    if not pawn or pawn in seen:
+                        continue
+                    vt = self.p.u64(pawn)
+                    if not (self.p.client <= vt < self.p.end):
+                        continue
+                    by_class = bool(ref_vt) and vt == ref_vt
+                    scalars = self.read_pawn(pawn)
+                    if scalars is None:
+                        continue
+                    _scene, health, life, team = scalars
+                    if not by_class and (health <= 0 or health > 100 or team not in (2, 3)):
+                        continue
+                    seen.add(pawn)
+                    found.append(Entity(base + slot, pawn))
+            with self.lock:
+                self.cands = found
+                self.cands_at = time.monotonic()
+            return found
+
+    def snapshot(self, team: int, me: int, include_team: bool = True):
+        """(entities, drops) - everything the draw and the aim need, plus the
+        reason each candidate was left out."""
+        if not self.cands or time.monotonic() - self.cands_at > 0.40:
+            self.scan()
+
+        out: list[Entity] = []
+        drops: list[tuple[int, str]] = []
+
+        for c in list(self.cands):
+            if c.pawn == me:
+                continue                                  # never draw ourselves
+            scalars = self.read_pawn(c.pawn)
+            if scalars is None:
+                drops.append((c.index, "unreadable pawn"))
+                continue
+            _scene, health, life, pteam = scalars
+
+            if health <= 0:
+                drops.append((c.index, "dead"))
+                continue
+
+            e = Entity(c.index, c.pawn)
+            e.health = health
+            e.life = life
+            e.team = pteam
+            e.known_team = pteam in (2, 3)
+            e.friendly = e.known_team and pteam == team
+            e.by_class = c.by_class
+
+            if not e.known_team and not e.by_class:
+                drops.append((c.index, "unknown team and class"))
+                continue
+            if e.friendly and not include_team:
+                drops.append((c.index, "teammate (aim view)"))
+                continue
+
+            origin = self.origin_of(c.pawn)
+            dormant = self.is_dormant(c.pawn)
+            if origin is None:
+                with self.lock:
+                    cached = self.last_origin.get(c.pawn)
+                if cached is None:
+                    drops.append((c.index, "no origin, never seen"))
+                    continue
+                origin = cached
+            elif not dormant:
+                with self.lock:
+                    if len(self.last_origin) > 256:
+                        self.last_origin.clear()
+                    self.last_origin[c.pawn] = origin
+
+            e.origin = origin
+            e.dormant = dormant
+            e.bones = self.bones_of(c.pawn, {HEAD, PELVIS, SPINE1, SPINE2, SPINE3, NECK,
+                                            L_SHLDR, R_SHLDR, L_ELBOW, R_ELBOW,
+                                            L_HAND, R_HAND, L_HIP, R_HIP,
+                                            L_KNEE, R_KNEE, L_FOOT, R_FOOT})
+            head = e.bones.get(HEAD)
+            e.head = head if head else (origin[0], origin[1], origin[2] + 72.0)
+            out.append(e)
+
+        return out, drops
+
+    # -- camera -----------------------------------------------------------
+
+    def camera(self, pawn: int, recoil_scale: float = 1.0):
+        eye = self.eye_position(pawn)
+        if eye is None:
+            return None
+        ang = self.eye_angles(pawn)
+        if recoil_scale:
+            punch = self.read_punch(pawn)
+            if punch:
+                ang = (ang[0] - punch[0] * recoil_scale,
+                       ang[1] - punch[1] * recoil_scale, 0.0)
+        return eye, ang
+
+    def read_punch(self, pawn: int):
+        """Aim punch while firing, so the ESP does not climb with recoil. The
+        solver deliberately does not use this: it aims with the raw eye angle."""
+        if self.p.i32(pawn + self.off.m_iShotsFired) <= 0:
+            return None
+        base = self.p.u64(pawn + self.off.m_pAimPunchServices)
+        if not base:
+            return None
+        v = self.p.vec3(base + self.off.vecPunchAngle)
+        if not v or (v[0] == 0.0 and v[1] == 0.0):
+            return None
+        return v
+
+
+# ------------------------------------------------------------------- colours
+
+BOX_COLOUR = (0.16, 0.95, 0.45)
+TEAM_COLOUR = (0.45, 0.72, 1.00)
+TARGET_COLOUR = (1.00, 0.28, 0.35)
+SKEL_COLOUR = (0.92, 0.92, 0.98)
+HEALTH_COLOUR = (0.20, 0.90, 0.30)
+
+
+def rgb(c) -> str:
+    r, g, b = (max(0, min(255, int(v * 255))) for v in c[:3])
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+# ------------------------------------------------------------------- overlay
+
+class Overlay:
+    """Transparent, click-through, always-on-top canvas the size of the screen."""
+
+    def __init__(self, tk):
+        self.tk = tk
+        self.root = tk.Tk()
+        self.root.title("plate")
+        self.root.attributes("-topmost", True)
+        self.root.overrideredirect(True)
+        self.w = self.root.winfo_screenwidth()
+        self.h = self.root.winfo_screenheight()
+        self.root.geometry(f"{self.w}x{self.h}+0+0")
+        self.bg = "#010203"
+        self.root.configure(bg=self.bg)
+        try:
+            self.root.attributes("-transparentcolor", self.bg)
+        except Exception:
+            pass
+        self.canvas = tk.Canvas(self.root, bg=self.bg, highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True)
+        self._click_through()
+
+    def _click_through(self):
+        GWL_EXSTYLE = -20
+        WS_EX_LAYERED = 0x00080000
+        WS_EX_TRANSPARENT = 0x00000020
+        WS_EX_TOOLWINDOW = 0x00000080
+        u32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+        u32.GetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int]
+        u32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+        u32.SetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_ssize_t]
+        hwnd = wt.HWND(int(self.root.winfo_id()))
+        style = u32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+        u32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE,
+                              style | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW)
+
+    def clear(self):
+        self.canvas.delete("all")
+
+    def rect(self, x0, y0, x1, y1, colour, width=1):
+        self.canvas.create_rectangle(x0, y0, x1, y1, outline=colour, width=width)
+
+    def dashed(self, x0, y0, x1, y1, colour):
+        self.canvas.create_rectangle(x0, y0, x1, y1, outline=colour, width=1, dash=(3, 4))
+
+    def line(self, x0, y0, x1, y1, colour, width=1):
+        self.canvas.create_line(x0, y0, x1, y1, fill=colour, width=width)
+
+    def text(self, x, y, s, colour):
+        self.canvas.create_text(x, y, text=s, fill=colour, anchor="w",
+                                font=("Consolas", 10))
+
+
+# ---------------------------------------------------------------------- input
+
+MOUSEEVENTF_MOVE = 0x0001
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", wt.LONG), ("dy", wt.LONG), ("mouseData", wt.DWORD),
+                ("dwFlags", wt.DWORD), ("time", wt.DWORD),
+                ("dwExtraInfo", ctypes.c_size_t)]
+
+
+class INPUT(ctypes.Structure):
+    class _U(ctypes.Union):
+        _fields_ = [("mi", MOUSEINPUT)]
+
+    _anonymous_ = ("u",)
+    _fields_ = [("type", wt.DWORD), ("u", _U)]
+
+
+def _send(mi: MOUSEINPUT):
+    inp = INPUT(type=0, u=INPUT._U(mi=mi))
+    u32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(inp))
+
+
+def move_mouse(dx: int, dy: int):
+    _send(MOUSEINPUT(dx=dx, dy=dy, dwFlags=MOUSEEVENTF_MOVE))
+
+
+def click():
+    _send(MOUSEINPUT(dwFlags=MOUSEEVENTF_LEFTDOWN))
+    time.sleep(0.012)
+    _send(MOUSEINPUT(dwFlags=MOUSEEVENTF_LEFTUP))
+
+
+def key_down(vk: int) -> bool:
+    return bool(u32.GetAsyncKeyState(vk) & 0x8000)
+
+
+# ---------------------------------------------------------------------- aim
+
+class Aim:
+    """Angle solver. Target by screen distance to the crosshair, then the mouse
+    moves by exactly the degree delta at the game's own sensitivity:
+    counts = degrees / (sens * m_yaw) - no runtime calibration needed."""
+
+    def __init__(self, game: Game, cfg: "Config"):
+        self.g = game
+        self.cfg = cfg
+        self.stop = threading.Event()
+        self.last_px = 0.0
+        self.target = -1
+        self.list_n = 0
+        self.moves = 0
+        self.last_click = 0.0
+
+    def run(self):
+        while not self.stop.is_set():
+            try:
+                self.tick()
+            except Exception:
+                pass
+            time.sleep(0.004)
+
+    def tick(self):
+        cfg = self.cfg
+        me, team = self.g.local_player()
+        if not me:
+            self.target = -1
+            self.list_n = 0
+            return
+        cam = self.g.camera(me, 0.0)          # raw eye angle, no recoil filter
+        if cam is None:
+            return
+        eye, ang = cam
+        w, h = cfg.screen_w, cfg.screen_h
+        cx, cy = w * 0.5, h * 0.5
+
+        ents, _drops = self.g.snapshot(team, me, include_team=False)
+        self.list_n = len(ents)
+
+        best, best_d = None, max(1.0, cfg.aim_fov_px) ** 2
+        for e in ents:
+            p = project(eye, ang, e.head, w, h)
+            if p is None:
+                continue
+            d = (p[0] - cx) ** 2 + (p[1] - cy) ** 2
+            if d < best_d:
+                best, best_d = (e, p), d
+
+        if best is None:
+            self.target = -1
+            self.last_px = 0.0
+            return
+        e, p = best
+        self.target = e.index
+        self.last_px = math.sqrt(best_d)
+
+        if cfg.trigger_on and key_down(cfg.trigger_bind):
+            if self.last_px <= cfg.trigger_px:
+                now = time.monotonic()
+                if now - self.last_click > cfg.trigger_delay_ms / 1000.0:
+                    self.last_click = now
+                    click()
+
+        if not cfg.aim_on or not cfg.bind_down():
+            return
+        if self.last_px <= cfg.aim_settle_px:
+            return
+
+        want_pitch, want_yaw = angles_to(eye, e.head)
+        d_yaw = norm_deg(want_yaw - ang[1])
+        d_pitch = want_pitch - ang[0]
+
+        dpp = max(0.0005, cfg.sens * cfg.m_yaw)
+        dx = d_yaw / dpp
+        dy = d_pitch / dpp
+        if cfg.aim_smooth > 1.0:
+            dx /= cfg.aim_smooth
+            dy /= cfg.aim_smooth
+        dx = max(-cfg.aim_max_step, min(cfg.aim_max_step, dx))
+        dy = max(-cfg.aim_max_step, min(cfg.aim_max_step, dy))
+        if abs(dx) < 1 and abs(dy) < 1:
+            return
+        move_mouse(int(round(dx)), int(round(dy)))
+        self.moves += 1
+
+
+# -------------------------------------------------------------------- config
+
+DEFAULT_INI = """# plate.ini - written on exit (F2)
+esp.on 1
+esp.box 1
+esp.skeleton 1
+esp.health 1
+esp.names 0
+esp.teammates 1
+esp.max_dist_m 0
+esp.ghost_ms 3000
+aim.on 0
+aim.bind 0x06
+aim.fov_px 280
+aim.smooth 1
+aim.settle_px 0.6
+aim.max_step 90
+aim.sens 1.0
+aim.m_yaw 0.022
+trigger.on 0
+trigger.bind 0x05
+trigger.px 6
+trigger.delay_ms 25
+"""
+
+VK_F1, VK_F2, VK_X = 0x70, 0x71, 0x58
+
+BOOL_FIELDS = {"esp_on": "esp.on", "box": "esp.box", "skeleton": "esp.skeleton",
+               "health": "esp.health", "names": "esp.names",
+               "teammates": "esp.teammates", "aim_on": "aim.on",
+               "trigger_on": "trigger.on"}
+
+NUM_FIELDS = {"aim_bind": "aim.bind", "trigger_bind": "trigger.bind",
+              "max_dist_m": "esp.max_dist_m", "ghost_ms": "esp.ghost_ms",
+              "aim_fov_px": "aim.fov_px", "aim_smooth": "aim.smooth",
+              "aim_settle_px": "aim.settle_px", "aim_max_step": "aim.max_step",
+              "sens": "aim.sens", "m_yaw": "aim.m_yaw",
+              "trigger_px": "trigger.px", "trigger_delay_ms": "trigger.delay_ms"}
+
+
+class Config:
+    def __init__(self, path: str):
+        self.path = path
+        self.esp_on = True
+        self.box = True
+        self.skeleton = True
+        self.health = True
+        self.names = False
+        self.teammates = True
+        self.max_dist_m = 0.0
+        self.ghost_ms = 3000.0
+        self.aim_on = False
+        self.aim_bind = 0x06
+        self.aim_fov_px = 280.0
+        self.aim_smooth = 1.0
+        self.aim_settle_px = 0.6
+        self.aim_max_step = 90.0
+        self.sens = 1.0
+        self.m_yaw = 0.022
+        self.trigger_on = False
+        self.trigger_bind = 0x05
+        self.trigger_px = 6.0
+        self.trigger_delay_ms = 25.0
+        self.screen_w = 1920
+        self.screen_h = 1080
+        self.load()
+
+    def load(self):
+        if not os.path.exists(self.path):
+            with open(self.path, "w", encoding="utf-8") as handle:
+                handle.write(DEFAULT_INI)
+            return
+        by_key = {v: k for k, v in BOOL_FIELDS.items()}
+        by_key.update({v: k for k, v in NUM_FIELDS.items()})
+        with open(self.path, "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                line = line.split("#", 1)[0].strip()
+                if not line:
+                    continue
+                parts = line.split()
+                if len(parts) < 2 or parts[0] not in by_key:
+                    continue
+                attr = by_key[parts[0]]
+                try:
+                    value = float(parts[1]) if "." in parts[1] else int(parts[1], 0)
+                except ValueError:
+                    continue
+                setattr(self, attr, bool(value) if attr in BOOL_FIELDS else value)
+
+    def save(self):
+        with open(self.path, "w", encoding="utf-8") as handle:
+            handle.write("# plate.ini - written on exit (F2)\n")
+            for attr, key in BOOL_FIELDS.items():
+                handle.write(f"{key} {int(bool(getattr(self, attr)))}\n")
+            for attr, key in NUM_FIELDS.items():
+                handle.write(f"{key} {getattr(self, attr)}\n")
+
+    def bind_down(self) -> bool:
+        return key_down(self.aim_bind)
+
+
+# ---------------------------------------------------------------------- menu
+
+class Menu:
+    def __init__(self, tk, cfg: Config, aim: Aim, game: Game):
+        self.tk = tk
+        self.cfg = cfg
+        self.aim = aim
+        self.game = game
+        self.vars = {}
+        self.visible = True
+        self.win = tk.Toplevel()
+        self.win.title("plate")
+        self.win.attributes("-topmost", True)
+        self.win.geometry("320x470+24+24")
+
+        tk.Label(self.win, text="F1 hide   x close   F2 exit",
+                 anchor="w").pack(fill="x", padx=8, pady=(8, 4))
+        for label, attr in (("esp", "esp_on"), ("boxes", "box"),
+                            ("skeleton", "skeleton"), ("health bar", "health"),
+                            ("index label", "names"), ("draw teammates", "teammates"),
+                            ("aim", "aim_on"), ("triggerbot", "trigger_on")):
+            var = tk.BooleanVar(value=bool(getattr(cfg, attr)))
+            tk.Checkbutton(self.win, text=label, variable=var, anchor="w",
+                           command=lambda a=attr, v=var: setattr(cfg, a, bool(v.get()))
+                           ).pack(fill="x", padx=12)
+            self.vars[attr] = var
+
+        for label, attr, lo, hi, step in (
+                ("aim fov px", "aim_fov_px", 20, 900, 10),
+                ("aim smooth", "aim_smooth", 1, 6, 0.1),
+                ("aim settle px", "aim_settle_px", 0, 8, 0.1),
+                ("aim step", "aim_max_step", 5, 400, 5),
+                ("sens", "sens", 0.1, 6, 0.05),
+                ("m_yaw", "m_yaw", 0.005, 0.05, 0.001),
+                ("esp dist m", "max_dist_m", 0, 400, 5),
+                ("ghost ms", "ghost_ms", 0, 10000, 100),
+                ("trigger px", "trigger_px", 1, 40, 1)):
+            self._slider(label, attr, lo, hi, step)
+
+        self.status = tk.Label(self.win, text="", anchor="w", justify="left",
+                               font=("Consolas", 10))
+        self.status.pack(fill="x", padx=10, pady=8)
+
+    def _slider(self, label, attr, lo, hi, step):
+        frame = self.tk.Frame(self.win)
+        frame.pack(fill="x", padx=10, pady=1)
+        self.tk.Label(frame, text=label, width=13, anchor="w").pack(side="left")
+        var = self.tk.DoubleVar(value=float(getattr(self.cfg, attr)))
+        self.tk.Scale(frame, from_=lo, to=hi, orient="horizontal", variable=var,
+                      resolution=step, showvalue=True,
+                      command=lambda _v, a=attr, v=var: setattr(self.cfg, a, float(v.get()))
+                      ).pack(side="left", fill="x", expand=True)
+        self.vars[attr] = var
+
+    def toggle(self):
+        if self.visible:
+            self.win.withdraw()
+        else:
+            self.win.deiconify()
+        self.visible = not self.visible
+
+    def sync(self):
+        for attr, var in self.vars.items():
+            value = getattr(self.cfg, attr)
+            if attr in BOOL_FIELDS:
+                if bool(var.get()) != bool(value):
+                    var.set(bool(value))
+            elif abs(float(var.get()) - float(value)) > 1e-9:
+                var.set(float(value))
+
+    def tick_status(self):
+        cfg, g, aim = self.cfg, self.game, self.aim
+        self.status.config(
+            text=(f"aim list {aim.list_n}   target {aim.target}   "
+                  f"err {aim.last_px:.1f} px   moves {aim.moves}\n"
+                  f"pitch 0x{g.pitch_in_use:X}"
+                  f"{'' if g.pitch else ' (not detected - menu or wrong offsets)'}\n"
+                  f"reads {g.p.reads}"))
+
+
+# ---------------------------------------------------------------------- draw
+
+class Renderer:
+    def __init__(self, game: Game, cfg: Config, overlay: Overlay, aim: Aim, trace=None):
+        self.g = game
+        self.cfg = cfg
+        self.ov = overlay
+        self.aim = aim
+        self.ghosts: dict[int, tuple] = {}    # pawn -> (origin, head, last seen)
+        self.trace = trace
+        self.trace_at = 0.0
+        self.t0 = time.monotonic()
+
+    def draw(self):
+        cfg, ov, g = self.cfg, self.ov, self.g
+        ov.clear()
+        me, team = g.local_player()
+        if not me:
+            return
+        cam = g.camera(me, 1.0)               # ESP: recoil-filtered camera
+        if cam is None:
+            return
+        eye, ang = cam
+        w, h = ov.w, ov.h
+        ents, drops = g.snapshot(team, me, include_team=cfg.teammates)
+        live = set()
+        now = time.monotonic()
+
+        for e in ents:
+            live.add(e.pawn)
+            self.ghosts[e.pawn] = (e.origin, e.head, now)
+
+            if cfg.max_dist_m > 0 and dist3(eye, e.origin) * 0.01905 > cfg.max_dist_m:
+                continue
+            ph = project(eye, ang, e.head, w, h)
+            pf = project(eye, ang, e.origin, w, h)
+            if ph is None or pf is None:
+                continue
+            height = abs(pf[1] - ph[1])
+            if height < 3.0:
+                continue
+            box_w = max(3.0, min(height * 0.46, w * 0.6))
+            cx = (ph[0] + pf[0]) * 0.5
+            x0, x1 = cx - box_w * 0.5, cx + box_w * 0.5
+            y0, y1 = min(ph[1], pf[1]), max(ph[1], pf[1])
+
+            locked = e.index == self.aim.target
+            colour = TARGET_COLOUR if locked else (
+                TEAM_COLOUR if (e.friendly or not e.known_team) else BOX_COLOUR)
+            hexcol = rgb(colour)
+
+            if cfg.box:
+                ov.rect(x0 - 1, y0 - 1, x1 + 1, y1 + 1, "#000000", 3)
+                ov.rect(x0, y0, x1, y1, hexcol, 2)
+            if cfg.skeleton and e.bones:
+                self._skeleton(e, eye, ang, w, h,
+                               rgb(TARGET_COLOUR if locked else SKEL_COLOUR))
+            if cfg.health:
+                hx = x0 - 6
+                ov.line(hx, y0, hx, y1, "#102010", 4)
+                frac = max(0.0, min(1.0, e.health / 100.0))
+                ov.line(hx, y1 - (y1 - y0) * frac, hx, y1, rgb(HEALTH_COLOUR), 3)
+            if cfg.names:
+                ov.text(x0, y0 - 12, f"{e.index}  {e.health}hp", hexcol)
+
+        self._draw_ghosts(eye, ang, w, h, live, now)
+        self._trace(me, team, ents, drops, now)
+
+    def _skeleton(self, e: Entity, eye, ang, w, h, colour):
+        pts = {}
+        for b, v in e.bones.items():
+            p = project(eye, ang, v, w, h)
+            if p is not None:
+                pts[b] = p
+        for chain, weight in SKELETON_CHAINS:
+            prev = None
+            for b in chain:
+                p = pts.get(b)
+                if p is None:
+                    prev = None
+                    continue
+                if prev is not None:
+                    self.ov.line(prev[0], prev[1], p[0], p[1], colour,
+                                 max(1, int(round(1.6 * weight))))
+                prev = p
+
+    def _draw_ghosts(self, eye, ang, w, h, live, now):
+        if not self.cfg.box or self.cfg.ghost_ms <= 0:
+            return
+        window = self.cfg.ghost_ms / 1000.0
+        for pawn, (origin, head, at) in list(self.ghosts.items()):
+            if pawn in live:
+                continue
+            age = now - at
+            if age > window:
+                del self.ghosts[pawn]
+                continue
+            ph = project(eye, ang, head, w, h)
+            pf = project(eye, ang, origin, w, h)
+            if ph is None or pf is None:
+                continue
+            height = abs(pf[1] - ph[1])
+            if height < 3.0:
+                continue
+            box_w = max(3.0, min(height * 0.46, w * 0.6))
+            cx = (ph[0] + pf[0]) * 0.5
+            self.ov.dashed(cx - box_w * 0.5, min(ph[1], pf[1]),
+                           cx + box_w * 0.5, max(ph[1], pf[1]), rgb(BOX_COLOUR))
+
+    def _trace(self, me, team, ents, drops, now):
+        if self.trace is None or now - self.trace_at < 1.0:
+            return
+        self.trace_at = now
+        counts = {}
+        for _i, why in drops:
+            counts[why] = counts.get(why, 0) + 1
+        summary = ", ".join(f"{k} x{v}" for k, v in counts.items()) or "-"
+        enemies = sum(1 for e in ents if not e.friendly)
+        line = (f"t {int((now - self.t0) * 1000):7d}  pawn {me:X} team {team}  "
+                f"pitch {self.g.pitch_in_use:X}{'' if self.g.pitch else '!'}  "
+                f"cand {len(self.g.cands)}  drawn {len(ents)}  en {enemies} "
+                f"tm {len(ents) - enemies}  aim idx {self.aim.target} "
+                f"px {self.aim.last_px:.1f}  aimable {self.aim.list_n}  "
+                f"drops [{summary}]\n")
+        self.trace.write(line)
+        self.trace.flush()
+
+
+# ---------------------------------------------------------------------- runs
+
+def load_offsets() -> Offsets:
+    here = os.path.dirname(os.path.abspath(__file__))
+    for cand in (os.path.join(here, "offsets.cfg"),
+                 os.path.join(here, "..", "offsets.cfg")):
+        if os.path.exists(cand):
+            return Offsets(cand)
+    raise SystemExit("offsets.cfg not found next to plate.py")
+
+
+def run_scan(game: Game):
+    root = game.list_root()
+    me, _team = game.local_player()
+    game.scan()
+    print(f"scan: client 0x{game.p.client:X}  entlist 0x{root:X}  chunks {CHUNK_COUNT}")
+    if not root:
+        print("      entity list pointer is NULL - dwEntityList is wrong for this build")
+        return 1
+    print(f"      local pawn 0x{me:X}  pitch 0x{game.pitch_in_use:X}"
+          f"{'' if game.pitch else '  (NOT DETECTED)'}")
+    pitch, span = game.pitch_in_use, game.off.entChunkMask + 1
+    used = total = 0
+    for ci in range(CHUNK_COUNT):
+        chunk = game.chunk_ptr(root, ci)
+        if not game.real_chunk(chunk):
+            continue
+        raw = game.p.read(chunk, span * pitch)
+        if raw is None:
+            print(f"      chunk {ci:2d}  0x{chunk:X}  read failed")
+            continue
+        hits, ours = 0, False
+        for slot in range(span):
+            ent = struct.unpack_from("<Q", raw, slot * pitch)[0]
+            if not ent:
+                continue
+            if ent == me:
+                ours = True
+            if game.p.client <= game.p.u64(ent) < game.p.end:
+                hits += 1
+        if not hits:
+            continue
+        used, total = used + 1, total + hits
+        base = ci << game.off.entChunkShift
+        print(f"      chunk {ci:2d}  {base:5d}..{base + span - 1:<5d} 0x{chunk:X}  "
+              f"{hits} client-class slot(s){'  <- we are in this chunk' if ours else ''}")
+    print(f"      {used} chunk(s) with entities, {total} client-class slot(s)")
+    return 0
+
+
+def run_why(game: Game):
+    me, team = game.local_player()
+    if not me:
+        print("why: no local player resolved - join a round")
+        return 2
+    game.scan()
+    ents, drops = game.snapshot(team, me, include_team=True)
+    aimable, _ = game.snapshot(team, me, include_team=False)
+    scalars = game.read_pawn(me)
+    hp = scalars[1] if scalars else -1
+    print(f"local pawn 0x{me:X} team {team} hp {hp}   {len(game.cands)} candidate(s), "
+          f"{len(ents)} drawn, pitch 0x{game.pitch_in_use:X}"
+          f"{'' if game.pitch else ' (not detected)'}\n")
+
+    print("  idx   verdict")
+    for i, why in drops:
+        print(f"  {i:4d}  dropped: {why}")
+
+    print("\n  drawn: ", end="")
+    for e in ents:
+        side = "side?" if not e.known_team else ("TEAM" if e.friendly else "enemy")
+        print(f"{e.index}({side} hp {e.health}) ", end="")
+    print("\n  aimable: ", end="")
+    for e in aimable:
+        print(f"{e.index} ", end="")
+    print()
+    return 0
+
+
+def run_selftest() -> int:
+    """No game required. Proves the maths, the config and the pitch detector on
+    this machine, so a broken install is not mistaken for a broken offset."""
+    fails = 0
+    checks = []
+
+    def check(ok: bool, name: str, detail: str = ""):
+        nonlocal fails
+        print(f"  [{'PASS' if ok else 'FAIL'}] {name:34s} {detail}")
+        if not ok:
+            fails += 1
+
+    # projection: forward, and behind the camera
+    p = project((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (250.0, 0.0, 0.0), 1920, 1080)
+    check(p is not None and abs(p[0] - 960) < 1 and abs(p[1] - 540) < 1,
+          "project centre forward", f"{p[0]:.1f} {p[1]:.1f}" if p else "-")
+    check(project((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (-250.0, 0.0, 0.0), 1920, 1080) is None,
+          "project rejects behind", "")
+
+    # a body above the crosshair lands above the centre
+    p = project((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (250.0, 0.0, 60.0), 1920, 1080)
+    check(p is not None and p[1] < 540, "project up is up", f"y {p[1]:.1f}" if p else "-")
+
+    # angles: +X is zero, +Y is 90, up is negative pitch
+    check(abs(angles_to((0, 0, 0), (10, 0, 0))[1]) < 0.01, "angles +X yaw 0", "")
+    check(abs(angles_to((0, 0, 0), (0, 10, 0))[1] - 90) < 0.01, "angles +Y yaw 90", "")
+    check(angles_to((0, 0, 0), (0, 0, 10))[0] < -89.9, "angles up is negative pitch", "")
+    check(project((0, 0, 0), (0, 0, 0), (100, 100, 0), 1920, 1080) is not None,
+          "angles round trip projects", "")
+
+    check(abs(norm_deg(190) - (-170)) < 0.01, "norm_deg wraps", "")
+    check(abs(dist3((0, 0, 0), (3, 4, 0)) - 5) < 1e-6, "dist3", "")
+
+    # the pitch detector, on a synthetic chunk
+    span, pitch = 512, 0x78
+    want = 0x1234ABCD000
+    raw = bytearray(span * pitch)
+    struct.pack_into("<Q", raw, 300 * pitch, want)
+    check(pitch_for(bytes(raw), want) == pitch, "pitch detected 0x78",
+          hex(pitch_for(bytes(raw), want)))
+    check(pitch_for(bytes(raw), 0xDEAD000) == 0, "pitch 0 when absent", "")
+
+    # offsets and config
+    off = load_offsets()
+    check(off.get("dwEntityList") > 0, "offsets.cfg parsed",
+          hex(off.get("dwEntityList")))
+    cfg = Config(os.path.join(os.path.dirname(os.path.abspath(__file__)), "_test.ini"))
+    cfg.aim_on = True
+    cfg.aim_fov_px = 333.0
+    cfg.save()
+    again = Config(cfg.path)
+    check(again.aim_on is True and abs(again.aim_fov_px - 333.0) < 1e-6,
+          "settings survive save and load", "")
+    try:
+        os.remove(cfg.path)
+    except OSError:
+        pass
+
+    print(f"\n  {'OK' if fails == 0 else 'PROBLEMS'} ({fails} failed)")
+    return 0 if fails == 0 else 1
+
+
+def run_verify(game: Game):
+    ok = True
+    me, team = game.local_player()
+    root = game.list_root()
+    for name, value in (("entity list pointer", root), ("local pawn", me)):
+        print(f"  [{'PASS' if value else 'FAIL'}] {name:28s} 0x{value:X}")
+        ok = ok and bool(value)
+    if me:
+        eye = game.eye_position(me)
+        print(f"  team {team}   eye "
+              f"{' '.join(f'{v:.0f}' for v in eye) if eye else 'unreadable'}")
+        print(f"  pitch 0x{game.pitch_in_use:X}"
+              f"{'' if game.pitch else ' (not detected)'}")
+    return 0 if ok else 1
+
+
+def run_overlay(proc: Proc, off: Offsets, cfg: Config):
+    import tkinter as tk
+
+    game = Game(proc, off)
+    aim = Aim(game, cfg)
+    overlay = Overlay(tk)
+    cfg.screen_w, cfg.screen_h = overlay.w, overlay.h
+    menu = Menu(tk, cfg, aim, game)
+    try:
+        trace = open("plate_trace.txt", "w", encoding="utf-8")
+        trace.write(f"plate (python)  {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+        trace.flush()
+    except OSError:
+        trace = None
+    renderer = Renderer(game, cfg, overlay, aim, trace)
+
+    threading.Thread(target=aim.run, daemon=True).start()
+
+    state = {"f1": False, "f2": False, "x": False}
+
+    def edge(vk: int, name: str) -> bool:
+        now = key_down(vk)
+        fired = now and not state[name]
+        state[name] = now
+        return fired
+
+    def tick():
+        try:
+            if edge(VK_F1, "f1"):
+                menu.toggle()
+            if edge(VK_X, "x") and menu.visible:
+                menu.toggle()
+            if edge(VK_F2, "f2"):
+                cfg.save()
+                aim.stop.set()
+                if trace:
+                    trace.close()
+                overlay.root.destroy()
+                return
+            if cfg.esp_on:
+                renderer.draw()
+            else:
+                overlay.clear()
+            menu.tick_status()
+            menu.sync()
+        except Exception as exc:               # one bad frame must not kill the loop
+            try:
+                menu.status.config(text=f"frame error: {exc}")
+            except Exception:
+                pass
+        overlay.root.after(15, tick)
+
+    overlay.root.after(60, tick)
+    overlay.root.mainloop()
+    return 0
+
+
+def main(argv):
+    here = os.path.dirname(os.path.abspath(__file__))
+    os.chdir(here)
+    off = load_offsets()
+    if "--selftest" in argv:
+        return run_selftest()
+    try:
+        proc = Proc()
+    except RuntimeError as exc:
+        print(f"plate: {exc}")
+        return 1
+    print(f"plate: cs2.exe pid {proc.pid}  client.dll 0x{proc.client:X} "
+          f"({proc.client_size / 1048576:.1f} MB)")
+    cfg = Config(os.path.join(here, "plate.ini"))
+    game = Game(proc, off)
+    try:
+        if "--verify" in argv:
+            return run_verify(game)
+        if "--scan" in argv:
+            return run_scan(game)
+        if "--why" in argv:
+            return run_why(game)
+        return run_overlay(proc, off, cfg)
+    finally:
+        proc.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

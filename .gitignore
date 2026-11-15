@@ -20,3 +20,6 @@ imgui.ini
 # vendored dependency - clone it, do not commit it
 third_party/imgui/
 plate_trace.txt
+plate.ini
+python/plate.ini
+__pycache__/
