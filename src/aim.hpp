@@ -13,7 +13,7 @@ struct AimCfg {
     int  key = 0;             // 0 = either side button, else any virtual-key code
     bool key_toggle = false;  // false = hold to aim, true = press to latch
     int  bone = kHead;
-    float fov_px = 160.f;
+    float fov_px = 280.f;      // acquisition radius, pixels from the crosshair
     float smooth = 3.f;          // ease time constant in ticks; 1 = no easing at all
     float settle_px = 0.6f;      // inside this of the bone: send nothing, hold
     bool realtime_ease = false;  // new step law; off = the original error/smooth
@@ -544,7 +544,13 @@ inline bool aim_tick(const Game& g, const AimCfg& cfg, float w, float h, AimStat
     // would ask for the same movement again - the classic overshoot-and-return
     // jitter. Waiting costs at most one game frame and the loop keeps its 4 ms
     // cadence for everything else.
-    if (st.sent_ok) {
+    //
+    // Not while the crosshair is still far from the target, though: out there the
+    // corrections are all in the same direction and waiting only makes the swing
+    // arrive late. The gate is for the last few pixels, where an overshoot is
+    // visible; applying it to a 100 px approach is what made a big flick feel
+    // sluggish.
+    if (st.sent_ok && st.last_px <= 40.f) {
         const std::uint64_t since = aimx::now_ms() - st.sent_at;
         if (!aimx::input_consumed(raw_angles.y, raw_angles.x, st.sent_yaw, st.sent_pitch, since)) {
             return false;

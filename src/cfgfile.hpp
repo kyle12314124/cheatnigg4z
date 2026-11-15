@@ -103,6 +103,13 @@ inline void load(const char* path, EspCfg& e, AimCfg& a) {
     AF(fov_px) AF(smooth) AF(settle_px) AF(sensitivity) AF(yaw) AF(rcs_scale) AF(recoil_cam)
     AF(jitter) AF(max_dist_m) AF(reaction_ms) AF(max_turn_dps) AF(trigger_px)
 #undef AF
+
+    // The shipped acquisition radius used to be 160 px, which is a ~12 degree cone
+    // on a 768p screen: you had to be almost on the head before the solver lifted a
+    // finger, which reads as "the aimbot does nothing". Anyone still carrying that
+    // value never moved the slider, so it is migrated once rather than left to make
+    // the aim look broken.
+    if (a.fov_px == 160.f) a.fov_px = 280.f;
 }
 
 inline bool save(const char* path, const EspCfg& e, const AimCfg& a) {

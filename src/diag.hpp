@@ -950,6 +950,128 @@ inline int run_chunks(const Offsets& off) {
     return 0;
 }
 
+// The solver, against live geometry, with the returned counts fed back into the
+// angles the way the game applies them. Prints one line per tick, so "the aimbot
+// is ass" becomes either "no target inside the fov" or "it lands in N ticks".
+//   plate.exe --aimprobe
+inline int run_aimprobe(const Offsets& off, const AimCfg& cfg) {
+    Process proc;
+    if (!proc.attach(L"cs2.exe")) { std::printf("aimprobe: cs2.exe not running\n"); return 1; }
+    Game g(proc, off);
+    if (!g.ok()) { std::printf("aimprobe: no client.dll\n"); return 1; }
+
+    std::uintptr_t pawn = 0;
+    int team = 0;
+    if (!g.local_player(pawn, team)) { std::printf("aimprobe: no local player\n"); return 2; }
+
+    g.scan_all();
+
+    Cam cam = g.camera(pawn, cfg.recoil_cam);
+    AimInput in;
+    in.cam = cam;
+    in.punch = cam.punch;
+    in.ents = g.snapshot(team, pawn, /*force=*/true, /*sparse=*/true);
+
+    std::printf("aimprobe: %zu enemy pawn(s), fov cap %.0f px, screen centre\n", in.ents.size(), cfg.fov_px);
+
+    // Report each target's pixel distance from the crosshair before simulating:
+    // this is the number that says whether the fov is the problem.
+    for (const Entity& e : in.ents) {
+        Vec2 px{};
+        const Vec3 pt = e.body_ok ? e.head : (e.bones[kHead].x == 0.f ? e.origin : e.bones[kHead]);
+        if (!cam.project(pt, px, 1366.f, 768.f)) { std::printf("  idx %4d  off screen\n", e.index); continue; }
+        const float dx = px.x - 683.f, dy = px.y - 384.f;
+        std::printf("  idx %4d  pixel %.0f,%.0f  fovdist %.0f  %s\n", e.index, px.x, px.y,
+                    std::sqrt(dx * dx + dy * dy),
+                    std::sqrt(dx * dx + dy * dy) <= cfg.fov_px ? "inside fov" : "OUTSIDE fov");
+    }
+
+    std::printf("\n  tick   fovdist   dx   dy   hit\n");
+
+    // Point the *simulated* camera 12 degrees off the nearest body's head and let
+    // the solver close it. Without this offset every run would just print "no
+    // target in fov" whenever the crosshair happens to be nowhere near anyone,
+    // which proves nothing about the step law.
+    if (!in.ents.empty()) {
+        const Entity* near_e = &in.ents[0];
+        float best = 1e18f;
+        for (const Entity& e : in.ents) {
+            const float d = dist_units(cam.eye, e.origin);
+            if (d < best) { best = d; near_e = &e; }
+        }
+        const Vec3 pt = near_e->body_ok ? near_e->head : near_e->origin;
+        const Vec3 want = angles_from_dir(pt - cam.eye);
+        in.cam.angles = want;
+        in.cam.raw_angles = want;
+        in.cam.angles.y += 12.f;         // 12 deg of yaw error to work off
+        in.cam.raw_angles = in.cam.angles;
+        std::printf("  simulated camera -> idx %d head, +12 deg yaw error\n", near_e->index);
+    }
+
+    for (int i = 0; i < 10; ++i) {
+        const AimResult r = compute_move(in, cfg, 1366.f, 768.f);
+        std::printf("  %4d  %7.1f  %4d %4d   %s\n", i, r.fov_dist, r.dx, r.dy, r.hit ? "yes" : "NO");
+        if (!r.hit) break;
+        // Feed back through the *raw* angles: the game adds mouse counts to the
+        // raw angle, and the camera re-derives the corrected one from it.
+        in.cam.raw_angles.y -= r.fx * 0.0352f;
+        in.cam.raw_angles.x += r.fy * 0.0352f;
+        in.cam.angles = in.cam.raw_angles;
+        if (r.dx == 0 && r.dy == 0) { std::printf("  settled inside the settle radius\n"); break; }
+    }
+    return 0;
+}
+
+// Every pawn the list offered, and the exact reason it is or is not drawn. This
+// is the difference between "the ESP misses that guy" and "that guy is a corpse
+// behind a dormant boundary with an unreadable scene node".
+//   plate.exe --why
+inline int run_why(const Offsets& off) {
+    Process proc;
+    if (!proc.attach(L"cs2.exe")) { std::printf("why: cs2.exe not running\n"); return 1; }
+    Game g(proc, off);
+    if (!g.ok()) { std::printf("why: no client.dll\n"); return 1; }
+
+    g.scan_all();
+
+    std::uintptr_t pawn = 0;
+    int team = 0;
+    if (!g.local_player(pawn, team)) {
+        std::printf("why: no local player resolved - join a round\n");
+        return 2;
+    }
+
+    std::vector<Game::Drop> drops;
+    const auto ents = g.snapshot(team, pawn, /*force=*/true, /*sparse=*/false, &drops);
+
+    const auto cands = g.cand_snapshot();
+    std::printf("local pawn 0x%llX team %d   %zu candidate(s), %zu drawn\n\n",
+                static_cast<unsigned long long>(pawn), team, cands.size(), ents.size());
+
+    std::printf("  idx   verdict\n");
+    for (const Game::Drop& d : drops)
+        std::printf("  %4d  dropped: %s\n", d.index, d.why);
+
+    std::printf("\n  drawn: ");
+    for (const Entity& e : ents) std::printf("%d(hp %d) ", e.index, e.health);
+    std::printf("\n");
+
+    // Anything in the list that is neither drawn nor explained is the real bug,
+    // so it is called out by index rather than left to be noticed.
+    int unexplained = 0;
+    for (const auto& c : cands) {
+        bool in_drops = false, in_ents = false;
+        for (const Game::Drop& d : drops) if (d.index == c.index) { in_drops = true; break; }
+        for (const Entity& e : ents) if (e.index == c.index) { in_ents = true; break; }
+        if (!in_drops && !in_ents) {
+            std::printf("  %4d  UNEXPLAINED - neither drawn nor dropped\n", c.index);
+            ++unexplained;
+        }
+    }
+    if (!unexplained) std::printf("\n  every candidate is accounted for\n");
+    return 0;
+}
+
 // Every entity the list offers, with the reason it was kept or dropped. Answers
 // "why does the ESP skip that guy" without a debugger.
 inline int run_list(const Offsets& off) {

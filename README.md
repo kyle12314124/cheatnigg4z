@@ -318,6 +318,88 @@ Heavier than the old line-per-segment path, and still 0.5% of a 16.6 ms frame.
 The joint dots are most of the difference: 18 filled circles per body, each 12
 segments.
 
+## "It misses enemies" and "the aimbot is ass" — two commands, two answers
+
+Both complaints were answered by instrumentation instead of another guess.
+
+### `--why` — every pawn accounted for, by name of the reason
+
+```bash
+plate.exe --why
+```
+
+```
+local pawn 0x42B2617C800 team 3   10 candidate(s), 2 drawn
+
+  idx   verdict
+    24  dropped: teammate
+    95  dropped: life state: dead
+  2085  dropped: health out of range
+  2385  dropped: this is us
+
+  drawn: 114(hp 100) 2473(hp 100)
+
+  every candidate is accounted for
+```
+
+The drop reasons come from the **same** `snapshot()` the overlay calls — not a
+parallel copy of the filter that can drift away from it. Anything in the list that
+is neither drawn nor explained is printed as `UNEXPLAINED`, because that is the
+only output that means the ESP is actually missing someone.
+
+In that run every enemy who was alive had a box. The ones without one were
+teammates, corpses, and us.
+
+### `--aimprobe` — the acquisition radius was the whole problem
+
+```bash
+plate.exe --aimprobe
+```
+
+```
+aimprobe: 5 enemy pawn(s), fov cap 160 px
+  idx   95  pixel 467,360  fovdist 217  OUTSIDE fov
+  idx  110  pixel 427,361  fovdist 257  OUTSIDE fov
+  idx  114  pixel 189,352  fovdist 495  OUTSIDE fov
+  idx 2197  pixel -865,273  fovdist 1552  OUTSIDE fov
+  idx 2473  pixel 364,377  fovdist 319  OUTSIDE fov
+
+  tick   fovdist   dx   dy   hit
+     0      0.0     0    0   NO
+```
+
+**Five live enemies, all outside the cap, so the solver never lifted a finger.**
+160 px on a 768p screen is a ~12° cone — you had to already be on the head for it
+to help, which reads exactly like "the aimbot is ass".
+
+- default acquisition radius is now **280 px**, and the slider goes to 900
+- a saved `aim.fov_px` of exactly `160` (the old default, i.e. never touched) is
+  migrated once to 280 on load. Anyone who chose their own value keeps it.
+
+Pointed at a body with 12° of yaw error to work off, the solver then lands:
+
+```
+  simulated camera -> idx 2197 head, +12 deg yaw error
+     0    108.7   114    0   yes
+     3     31.8    34    0   yes
+     6      9.4    10    0   yes
+     9      2.8     3    0   yes
+```
+
+0.66 of the remaining error per tick, 250 Hz — 12° to under 3 px in 40 ms.
+
+### the gate no longer applies to a big flick
+
+The input-consumed gate stopped corrections stacking inside one game frame. That is
+right for the last few pixels and wrong for a 100 px approach, where every
+correction points the same way and waiting only makes the swing late:
+
+```cpp
+if (st.sent_ok && st.last_px <= 40.f) { /* wait for the game to apply it */ }
+```
+
+Far corrections go out every tick; near ones are paced.
+
 ## Universal ESP — the draw no longer depends on your eyes
 
 The ESP used to consult `m_entitySpottedState` for every pawn before deciding

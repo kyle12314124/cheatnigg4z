@@ -251,7 +251,7 @@ static bool draw_panel(const Overlay& overlay, bool live, int targets, int with_
                 if (ImGui::Combo("bone", &bone_idx, kBones, 4)) g_aim.bone = kValues[bone_idx];
 
                 group("feel");
-                ImGui::SliderFloat("fov", &g_aim.fov_px, 10.f, 600.f, "%.0f px");
+                ImGui::SliderFloat("fov", &g_aim.fov_px, 10.f, 900.f, "%.0f px");
                 ImGui::SliderFloat("smooth", &g_aim.smooth, 1.f, 30.f, "%.1f");
                 if (ImGui::IsItemHovered())
                     ImGui::SetTooltip("error / smooth per tick - the original law.\n"
@@ -507,6 +507,20 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdline, int) {
     if (cmdline && wcsstr(cmdline, L"--list")) {
         attach_console();
         const int rc = run_list(g_off);
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--aimprobe")) {
+        attach_console();
+        const int rc = run_aimprobe(g_off, g_aim);
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--why")) {
+        attach_console();
+        const int rc = run_why(g_off);
         std::fflush(stdout);
         return rc;
     }

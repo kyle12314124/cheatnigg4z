@@ -939,8 +939,16 @@ public:
     // second and never draws, so it takes the cheap read; the render path takes
     // the full one. The cache is keyed on it, or a sparse list would be handed to
     // the ESP and every box would lose its skeleton.
+    // Why a pawn the list offered did not become an Entity. Filled only when the
+    // caller passes a vector, so the hot path pays nothing.
+    struct Drop {
+        int index;
+        const char* why;
+    };
+
     std::vector<Entity> snapshot(int local_team, const std::uintptr_t local_pawn,
-                                 bool force = false, bool sparse = false) const {
+                                 bool force = false, bool sparse = false,
+                                 std::vector<Drop>* drops = nullptr) const {
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (!force && snap_ok_ && snap_sparse_ == sparse &&
@@ -967,31 +975,37 @@ public:
             Entity e;
             e.index = c.index;
             e.pawn = c.pawn;
-            if (!e.pawn || e.pawn == local_pawn) continue;
+            const auto drop = [&](const char* why) {
+                if (drops) drops->push_back({ c.index, why });
+            };
+
+            if (!e.pawn) { drop("no pawn pointer"); continue; }
+            if (e.pawn == local_pawn) { drop("this is us"); continue; }
 
             // Health, team, life state and the scene node in one read: they all
             // live in the same 0xC0 bytes, and four separate syscalls per body was
             // the bulk of the walk's cost.
             const PawnScalars ps = read_pawn(e.pawn);
-            if (!ps.ok) continue;
+            if (!ps.ok) { drop("scalars unreadable"); continue; }
             e.health = ps.health;
             e.team = ps.team;
             e.life = ps.life;
-            if (e.health <= 0 || e.health > 100) continue;
-            if (e.life > 1) continue;
-            if (e.team == local_team || (e.team != 2 && e.team != 3)) continue;
+            if (e.health <= 0 || e.health > 100) { drop("health out of range"); continue; }
+            if (e.life > 1) { drop("life state: dead"); continue; }
+            if (e.team == local_team) { drop("teammate"); continue; }
+            if (e.team != 2 && e.team != 3) { drop("no team"); continue; }
 
             const std::uintptr_t sn = ps.scene;
-            if (!sn) continue;
+            if (!sn) { drop("no scene node"); continue; }
             if (p_.read<std::uint8_t>(sn + off_.snDormant, 0) != 0) {
                 // Dormant means "not networked to you", which is the normal state
                 // for a bot standing far away. Keep it if it still has a position,
                 // otherwise the ESP silently loses everyone across the map.
-                if (!plausible(p_.read<Vec3>(sn + off_.snAbsOrigin))) continue;
+                if (!plausible(p_.read<Vec3>(sn + off_.snAbsOrigin))) { drop("dormant, no position"); continue; }
             }
 
             e.origin = p_.read<Vec3>(sn + off_.snAbsOrigin);
-            if (!plausible(e.origin)) continue;
+            if (!plausible(e.origin)) { drop("origin implausible"); continue; }
 
             // One mask read per pawn: it decides visibility and feeds the bit
             // scorer, so there is no second read of the same field.
