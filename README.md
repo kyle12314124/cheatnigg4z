@@ -318,6 +318,75 @@ Heavier than the old line-per-segment path, and still 0.5% of a 16.6 ms frame.
 The joint dots are most of the difference: 18 filled circles per body, each 12
 segments.
 
+## "The ESP stopped seeing players" — the three ways it can go dark
+
+All three are the same class of bug: one failed read somewhere turns the whole
+overlay off, and nothing on screen says which one. Each is now closed
+independently.
+
+### 1. The class filter could reject the entire lobby
+
+The scan kept an entity only if its vtable equalled **the local pawn's** vtable.
+That is cheap and correct — until `local_player()` hands back a stale pointer, at
+which point the reference vtable is garbage and every real player is filed under
+"other class". The list empties and the ESP draws nothing.
+
+It is now an accept, not the only accept: an entity whose own health and team read
+like a player is kept regardless of class.
+
+```cpp
+if (ref_vt && vt == ref_vt) { /* same class as us */ }
+else { if (hp <= 0 || hp > 100 || (tm != 2 && tm != 3)) { ++junk; continue; } }
+```
+
+The `rejected as other class` counter was also being overwritten by whichever
+chunk ran last — usually an empty one, so it always read 0. It accumulates across
+a sweep now, which is what makes it worth printing.
+
+### 2. Being dead turned the overlay off
+
+`local_player()` required `health > 0` on the two static paths. A corpse has health
+0, so for the length of every death, respawn and team-select the render path took
+its `else` branch and drew nothing at all.
+
+Health is no longer part of the test. A pawn is validated by shape instead:
+
+```cpp
+bool looks_like_entity(std::uintptr_t p) const;   // first qword is a client.dll vtable
+```
+
+Team comes from the **controller**, which keeps `m_iTeamNum` through death,
+spectating and a half-loaded round, and `m_hPlayerPawn` is followed as a second
+route to the same pawn.
+
+### 3. One failed read cost a frame of the whole overlay
+
+The render path now carries the last good `(pawn, team)` for 2 seconds. A round
+transition or a single dropped read can no longer blank the ESP.
+
+### `--chunks` — which of the three is it
+
+```bash
+plate.exe --chunks
+```
+
+Prints, per chunk, how many slots hold a client.dll-vtable entity at three
+candidate strides; then the RTTI class name of every vtable in the list; then
+every entity with hp/max, life, team and origin. RTTI is read from the
+`RTTICompleteObjectLocator` behind the vtable, so the names are the engine's, not
+guesses:
+
+```
+0x00007FFF04BB2368  x11  .?AVC_BaseModelEntity@@
+0x00007FFF04C21D58  x1   .?AVC_CSPlayerPawn@@        <- ours
+0x00007FFF04C23A10  x1   .?AVC_CSObserverPawn@@
+0x00007FFF04B59CF0  x2   .?AVC_CSGO_TeamSelectCounterTerroristPosition@@
+```
+
+That is the difference between "the ESP is broken" and "there is one player-pawn
+in this world and you are in team select", and it took one command to tell them
+apart.
+
 ## Late joiners — the bug where only the starting players showed
 
 Reported from a live casual match: everyone present when the overlay started was

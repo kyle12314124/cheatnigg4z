@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 #include "offsets.hpp"
 #include "mem.hpp"
 #include "game.hpp"
@@ -795,6 +795,157 @@ inline int run_vis(const Offsets& off) {
         }
         if (slot < 0)
             std::printf("\n  no slot resolved yet: this frame used m_bSpotted, not the mask bit.\n");
+    }
+    return 0;
+}
+
+// MSVC x64 class name behind a vtable pointer. vtable[-1] is the
+// RTTICompleteObjectLocator, whose pTypeDescriptor is an RVA from the module
+// base, and the type descriptor's name starts 16 bytes in.
+//
+// This is the only way to know for certain that a vtable is "the player pawn"
+// rather than a guess based on which slot it occupies.
+inline const char* rtti_name(Process& p, const Game& g, std::uintptr_t vt) {
+    static char buf[4][64];
+    static int which = 0;
+    char* out = buf[which % 4];
+    ++which;
+    std::snprintf(out, 64, "?");
+
+    const std::uintptr_t col = p.read<std::uintptr_t>(vt - 8);
+    if (col < g.client() || col >= g.client() + g.client_size()) return out;
+
+    const std::uint32_t td_rva = p.read<std::uint32_t>(col + 12);
+    if (!td_rva) return out;
+
+    const std::uintptr_t td = g.client() + td_rva;
+    char name[64] = {};
+    if (!p.read_raw(td + 16, name, sizeof name - 1)) return out;
+    name[sizeof name - 1] = 0;
+    std::snprintf(out, 64, "%s", name);
+    return out;
+}
+
+// Per-chunk entity table walk, with stride candidates side by side. Answers
+// "is the chunk pointer wrong, or the element stride, or the range" without a
+// debugger, and does not need a local player - it is pure list geometry.
+//   plate.exe --chunks
+inline int run_chunks(const Offsets& off) {
+    Process p;
+    if (!p.attach(L"cs2.exe")) { std::printf("chunks: cs2.exe not running\n"); return 1; }
+    Game g(p, off);
+    if (!g.ok()) { std::printf("chunks: no client.dll\n"); return 1; }
+
+    const std::uintptr_t list = p.read<std::uintptr_t>(g.client() + off.dwEntityList);
+    if (!list) { std::printf("chunks: entity list pointer is null\n"); return 2; }
+
+    const std::uintptr_t lo = g.client();
+    const std::uintptr_t hi = lo + g.client_size();
+    const int shift  = static_cast<int>(off.entChunkShift);
+    const int span   = static_cast<int>(off.entChunkMask) + 1;
+
+    const std::uint32_t strides[3] = { 0x70u, 0x78u, 0x80u };
+
+    std::printf("entity list 0x%llX  shift %d  mask 0x%llX  span %d\n\n",
+                static_cast<unsigned long long>(list), shift,
+                static_cast<unsigned long long>(off.entChunkMask), span);
+    std::printf("  chunk   chunk ptr            index range      ");
+    for (std::uint32_t s : strides) std::printf("  stride 0x%02X  ", s);
+    std::printf("\n");
+
+    for (int i = 0; i < 16; ++i) {
+        const std::uintptr_t chunk = p.read<std::uintptr_t>(
+            list + off.entChunkBase + off.entChunkStride * static_cast<std::uintptr_t>(i));
+        const int base = i << shift;
+
+        std::printf("   %2d     0x%016llX   %5d..%-5d   ",
+                    i, static_cast<unsigned long long>(chunk), base, base + span - 1);
+
+        if (!chunk) { std::printf("        -                -                -\n"); continue; }
+
+        for (std::uint32_t stride : strides) {
+            std::vector<unsigned char> buf(static_cast<std::size_t>(span) * stride);
+            if (!p.read_raw(chunk, buf.data(), buf.size())) { std::printf("        read failed      "); continue; }
+            int hits = 0;
+            for (int slot = 0; slot < span; ++slot) {
+                std::uintptr_t e = 0;
+                std::memcpy(&e, buf.data() + static_cast<std::size_t>(slot) * stride, sizeof e);
+                if (!e) continue;
+                const std::uintptr_t vt = p.read<std::uintptr_t>(e);
+                if (vt >= lo && vt < hi) ++hits;
+            }
+            std::printf("      %4d          ", hits);
+        }
+        std::printf("\n");
+    }
+
+    std::printf("\n  hits = slots whose entity vtable lands in client.dll. The correct\n"
+                "  stride is the column with hits; a wrong one drifts 8 bytes per slot\n"
+                "  and only lands by accident near the start of the chunk.\n");
+
+    // Which vtables are actually in there, and which class the local pawn is.
+    // If every player pawn shares one vtable and ours is a different one, the
+    // scan's class filter is rejecting the whole lobby.
+    {
+        std::uintptr_t pawn = 0;
+        int team = 0;
+        const bool have_local = g.local_player(pawn, team);
+        const std::uintptr_t ref_vt = have_local ? p.read<std::uintptr_t>(pawn) : 0;
+        std::printf("\n  local pawn 0x%016llX  team %d  vtable 0x%016llX\n",
+                    static_cast<unsigned long long>(pawn), team,
+                    static_cast<unsigned long long>(ref_vt));
+
+        struct VtCount { std::uintptr_t vt; int n; };
+        std::vector<VtCount> seen;
+
+        for (int i = 0; i < 16; ++i) {
+            const std::uintptr_t chunk = p.read<std::uintptr_t>(
+                list + off.entChunkBase + off.entChunkStride * static_cast<std::uintptr_t>(i));
+            if (!chunk) continue;
+            std::vector<unsigned char> buf(static_cast<std::size_t>(span) * 0x70u);
+            if (!p.read_raw(chunk, buf.data(), buf.size())) continue;
+            for (int slot = 0; slot < span; ++slot) {
+                std::uintptr_t e = 0;
+                std::memcpy(&e, buf.data() + static_cast<std::size_t>(slot) * 0x70u, sizeof e);
+                if (!e) continue;
+                const std::uintptr_t vt = p.read<std::uintptr_t>(e);
+                if (vt < lo || vt >= hi) continue;
+                bool hit = false;
+                for (VtCount& v : seen) if (v.vt == vt) { ++v.n; hit = true; break; }
+                if (!hit && seen.size() < 16) seen.push_back({ vt, 1 });
+            }
+        }
+
+        std::printf("\n  distinct vtables across the whole list:\n");
+        for (const VtCount& v : seen)
+            std::printf("    0x%016llX  x%-3d %-46s %s\n",
+                        static_cast<unsigned long long>(v.vt), v.n, rtti_name(p, g, v.vt),
+                        v.vt == ref_vt ? "<- ours" : "");
+
+        // Every entity the list offers, unfiltered: class, health, team, origin.
+        // "11 pawns but all hp 0" and "1 pawn total" look the same from the
+        // filtered side, and they have opposite fixes.
+        std::printf("\n  idx   vtable               hp/max  life   team  origin\n");
+        for (int i = 0; i < 16; ++i) {
+            const std::uintptr_t chunk = p.read<std::uintptr_t>(
+                list + off.entChunkBase + off.entChunkStride * static_cast<std::uintptr_t>(i));
+            if (!chunk) continue;
+            std::vector<unsigned char> buf(static_cast<std::size_t>(span) * 0x70u);
+            if (!p.read_raw(chunk, buf.data(), buf.size())) continue;
+            for (int slot = 0; slot < span; ++slot) {
+                std::uintptr_t e = 0;
+                std::memcpy(&e, buf.data() + static_cast<std::size_t>(slot) * 0x70u, sizeof e);
+                if (!e) continue;
+                const std::uintptr_t vt = p.read<std::uintptr_t>(e);
+                if (vt < lo || vt >= hi) continue;
+                const Game::PawnScalars s = g.read_pawn(e);
+                const Vec3 o = g.origin_of(e);
+                std::printf("  %4d  0x%016llX  %3d/%3d  %d   %2d  %.0f %.0f %.0f%s\n",
+                            (i << shift) + slot, static_cast<unsigned long long>(vt),
+                            s.health, s.max_health, s.life, s.team, o.x, o.y, o.z,
+                            s.ok ? "" : "   (scalars unreadable)");
+            }
+        }
     }
     return 0;
 }

@@ -197,14 +197,25 @@ public:
                 const std::uintptr_t vt = p_.read<std::uintptr_t>(e);
                 if (vt < client_ || vt >= client_ + client_size_) continue;
 
-                if (ref_vt) {
-                    if (vt != ref_vt) { ++junk; continue; }
+                // Class filter. The reference vtable is the local pawn's class and
+                // it is the cheap test - one comparison, no extra reads. But it is
+                // also a single point of failure: if local_player() hands back a
+                // stale pointer, ref_vt is garbage and every pawn in the lobby is
+                // rejected as "other class". The whole ESP goes dark and nothing
+                // in the panel says why.
+                //
+                // So the reference match is now an accept, not the only accept: an
+                // entity whose own health and team read like a player is kept
+                // regardless of class. Two reads per non-pawn entity, ~80 reads a
+                // sweep over a full list, and the wall against drawing boxes on
+                // weapons and props is still the health/team test.
+                if (ref_vt && vt == ref_vt) {
+                    // same class as us: nothing more to prove
                 } else {
                     const int hp = health_of(e);
                     const int tm = team_of(e);
-                    if (hp <= 0 || hp > 100 || (tm != 2 && tm != 3)) continue;
+                    if (hp <= 0 || hp > 100 || (tm != 2 && tm != 3)) { ++junk; continue; }
                 }
-
                 // One pawn lives at several entity indices (the player-entity and
                 // its controller-side handle both resolve to it). Adding all of
                 // them draws four identical boxes per player and costs four bone
@@ -251,7 +262,11 @@ public:
                   [](const Candidate& a, const Candidate& b) { return a.index < b.index; });
         cand_stamp_ = GetTickCount64();
         cand_vt_ = ref_vt;
-        cand_junk_ = junk;
+        // Accumulated across a sweep rather than overwritten by the last chunk -
+        // "0 rejected as other class" used to just mean chunk 15 was empty, which
+        // is exactly the kind of number that sends you looking in the wrong place.
+        if (chunk_i == 0) cand_junk_ = 0;
+        cand_junk_ += junk;
     }
 
     // Every chunk, every time: the whole list in one pass. Sixteen 57 KB reads is
@@ -340,11 +355,20 @@ public:
         return s;
     }
 
+    // A pointer that looks like an entity: first qword is a vtable inside
+    // client.dll. Cheap, and it is the only test that works when the pawn is
+    // dead - health, team and life state are all zero or stale on a corpse.
+    bool looks_like_entity(std::uintptr_t p) const {
+        if (!p) return false;
+        const std::uintptr_t vt = p_.read<std::uintptr_t>(p);
+        return vt >= client_ && vt < client_ + client_size_;
+    }
+
     bool local_player(std::uintptr_t& pawn, int& team) const {
         // Calibrated object address first - no pointer chain to get wrong.
-        if (off_.localPawn) {
+        if (off_.localPawn && looks_like_entity(off_.localPawn)) {
             const PawnScalars s = read_pawn(off_.localPawn);
-            if (s.ok && (s.team == 2 || s.team == 3) && s.health > 0) {
+            if (s.ok && (s.team == 2 || s.team == 3)) {
                 pawn = off_.localPawn;
                 team = s.team;
                 return true;
@@ -352,11 +376,18 @@ public:
         }
 
         // A static slot that holds the local pawn outright.
+        //
+        // Health is deliberately NOT required. It used to be, which meant the ESP
+        // and the aim both went dark the moment you died - the pawn is still
+        // there, the death cam still has an eye and a team, and losing the whole
+        // overlay for the length of a respawn is not a feature.
+        std::uintptr_t via_static = 0;
         if (off_.dwLocalPlayerPawn) {
             const std::uintptr_t direct = p_.read<std::uintptr_t>(client_ + off_.dwLocalPlayerPawn);
-            if (direct) {
+            if (looks_like_entity(direct)) {
+                via_static = direct;
                 const PawnScalars s = read_pawn(direct);
-                if (s.ok && (s.team == 2 || s.team == 3) && s.health > 0) {
+                if (s.ok && (s.team == 2 || s.team == 3)) {
                     pawn = direct;
                     team = s.team;
                     return true;
@@ -364,15 +395,38 @@ public:
             }
         }
 
+        // Controller -> pawn handle, plus the controller as the team authority.
+        // m_iTeamNum lives at the same offset on the controller, and the
+        // controller's team is the one that survives death, spectator mode and a
+        // half-loaded round.
         const std::uintptr_t ctrl = p_.read<std::uintptr_t>(client_ + off_.dwLocalPlayerController);
         if (!ctrl) return false;
 
-        const std::uint32_t handle = p_.read<std::uint32_t>(ctrl + off_.m_hPlayerPawn);
-        pawn = entity(static_cast<int>(handle & 0x7FFF));
-        if (!pawn) return false;
+        const int ctrl_team = static_cast<int>(p_.read<std::uint8_t>(ctrl + off_.m_iTeamNum, 0));
 
-        team = team_of(pawn);
-        return team == 2 || team == 3;
+        const std::uint32_t handle = p_.read<std::uint32_t>(ctrl + off_.m_hPlayerPawn);
+        std::uintptr_t via_ctrl = entity(static_cast<int>(handle & 0x7FFF));
+        if (!looks_like_entity(via_ctrl)) via_ctrl = via_static;
+
+        if (looks_like_entity(via_ctrl)) {
+            int t = team_of(via_ctrl);
+            if (t != 2 && t != 3) t = ctrl_team;
+            if (t == 2 || t == 3) {
+                pawn = via_ctrl;
+                team = t;
+                return true;
+            }
+        }
+
+        // Pawn unresolvable but the controller knows the team: report the team and
+        // leave the pawn as whatever we last had. Callers that need an eye still
+        // fail cleanly, callers that only need "which side am I on" work.
+        if (ctrl_team == 2 || ctrl_team == 3) {
+            if (via_static) pawn = via_static;
+            team = ctrl_team;
+            return pawn != 0;
+        }
+        return false;
     }
 
     std::uintptr_t scene_node(std::uintptr_t pawn) const {

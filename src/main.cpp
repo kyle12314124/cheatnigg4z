@@ -502,6 +502,13 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdline, int) {
         return rc;
     }
 
+    if (cmdline && wcsstr(cmdline, L"--chunks")) {
+        attach_console();
+        const int rc = run_chunks(g_off);
+        std::fflush(stdout);
+        return rc;
+    }
+
     if (cmdline && wcsstr(cmdline, L"--diag")) {
         attach_console();
         const int rc = run_diag(g_off);
@@ -851,7 +858,30 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdline, int) {
         if (live) {
             std::uintptr_t pawn = 0;
             int team = 0;
-            if (game->local_player(pawn, team)) {
+            bool have = game->local_player(pawn, team);
+
+            // Carry the last resolution for a moment instead of going dark. The
+            // pawn pointer is stable across a respawn and the team never changes
+            // mid-match, so a single failed read (round transition, death,
+            // spectator switch) does not have to cost a frame of the whole
+            // overlay - which is what "the ESP stopped detecting players" looks
+            // like from inside the game.
+            static std::uintptr_t last_pawn = 0;
+            static int last_team = 0;
+            static std::uint64_t last_ok = 0;
+            const std::uint64_t now_ms = GetTickCount64();
+
+            if (have && pawn) {
+                last_pawn = pawn;
+                last_team = team;
+                last_ok = now_ms;
+            } else if (last_pawn && now_ms - last_ok < 2000) {
+                pawn = last_pawn;
+                team = last_team;
+                have = true;
+            }
+
+            if (have) {
                 const std::vector<Entity> ents = game->snapshot(team, pawn);
                 targets = static_cast<int>(ents.size());
                 for (const Entity& e : ents) {
