@@ -1,0 +1,500 @@
+#pragma once
+#include "game.hpp"
+#include <windows.h>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+
+struct AimCfg {
+    bool enabled = true;      // panel default on; still needs the aim key held
+    bool rcs = false;         // the camera already carries the punch (recoil_cam)
+    int  key = 0;             // 0 = either side button, else any virtual-key code
+    bool key_toggle = false;  // false = hold to aim, true = press to latch
+    int  bone = kHead;
+    float fov_px = 160.f;
+    float smooth = 3.f;
+    float sensitivity = 1.60f;  // fallback only: measured live once the key is held
+    float yaw = 0.022f;         // m_yaw
+    float rcs_scale = 2.0f;     // weapon_recoil_scale
+    float recoil_cam = 2.0f;    // punch * weapon_recoil_scale, same as the ESP
+    float jitter = 0.f;         // +- counts added per tick
+    int   tick_ms = 4;          // aim thread interval
+
+    bool  visible_only = false; // true = only aim at pawns the engine says you see
+    float max_dist_m = 200.f;   // 0 = unlimited
+
+    // Demo-shape shaping. None of this changes where the crosshair ends up, only
+    // how long it takes to get there - which is the part that is visible in a
+    // demo forever. 0 disables each one.
+    float reaction_ms = 0.f;      // wait before the first correction on a new target
+    float max_turn_dps = 0.f;     // ceiling on crosshair speed, degrees per second
+    int   trigger_variance_ms = 0; // random extra wait before each trigger click
+    bool  triggerbot = false;   // click when the crosshair is on the target
+    int   trigger_key = VK_XBUTTON2;  // triggerbot bind, same rule as key
+    bool  trigger_toggle = false;
+    float trigger_px = 6.f;     // how close to the bone counts as "on target"
+    int   trigger_delay_ms = 25;  // ms between shots
+    int   trigger_hold_ms = 35;   // how long the click stays down
+};
+
+// A bind without a table: any virtual key, including mouse buttons, because
+// GetAsyncKeyState covers VK_LBUTTON..VK_XBUTTON2 with the same call. 0 is kept
+// as "either side button" so an old config still means what it did.
+inline bool bind_down(int vk) {
+    if (vk == 0)
+        return (GetAsyncKeyState(VK_XBUTTON1) & 0x8000) || (GetAsyncKeyState(VK_XBUTTON2) & 0x8000);
+    return (GetAsyncKeyState(vk) & 0x8000) != 0;
+}
+
+// hold: active while the bind is down. toggle: every fresh press flips a latch.
+// Pure form so the state machine can be tested without a keyboard.
+inline bool bind_latch(bool down, bool toggle, bool& latched, bool& was_down) {
+    if (!toggle) {
+        was_down = down;
+        latched = down;
+        return down;
+    }
+    if (down && !was_down) latched = !latched;
+    was_down = down;
+    return latched;
+}
+
+inline bool bind_active(int vk, bool toggle, bool& latched, bool& was_down) {
+    return bind_latch(bind_down(vk), toggle, latched, was_down);
+}
+
+// Human name for a bind, for the panel. Written into a caller buffer so the
+// render loop does not allocate.
+inline void key_label(int vk, char* out, std::size_t n) {
+    if (!out || !n) return;
+    if (vk == 0) { std::snprintf(out, n, "either side button"); return; }
+
+    switch (vk) {
+        case VK_LBUTTON:  std::snprintf(out, n, "mouse1"); return;
+        case VK_RBUTTON:  std::snprintf(out, n, "mouse2"); return;
+        case VK_MBUTTON:  std::snprintf(out, n, "mouse3"); return;
+        case VK_XBUTTON1: std::snprintf(out, n, "mouse4"); return;
+        case VK_XBUTTON2: std::snprintf(out, n, "mouse5"); return;
+        case VK_SHIFT: case VK_LSHIFT: case VK_RSHIFT: std::snprintf(out, n, "shift"); return;
+        case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL: std::snprintf(out, n, "ctrl"); return;
+        case VK_MENU: case VK_LMENU: case VK_RMENU: std::snprintf(out, n, "alt"); return;
+        case VK_SPACE:   std::snprintf(out, n, "space"); return;
+        case VK_TAB:     std::snprintf(out, n, "tab"); return;
+        case VK_CAPITAL: std::snprintf(out, n, "caps"); return;
+        case VK_RETURN:  std::snprintf(out, n, "enter"); return;
+        case VK_ESCAPE:  std::snprintf(out, n, "esc"); return;
+        case VK_INSERT:  std::snprintf(out, n, "insert"); return;
+        case VK_DELETE:  std::snprintf(out, n, "delete"); return;
+        case VK_HOME:    std::snprintf(out, n, "home"); return;
+        case VK_END:     std::snprintf(out, n, "end"); return;
+        case VK_PRIOR:   std::snprintf(out, n, "page up"); return;
+        case VK_NEXT:    std::snprintf(out, n, "page down"); return;
+        case VK_UP:      std::snprintf(out, n, "up"); return;
+        case VK_DOWN:    std::snprintf(out, n, "down"); return;
+        case VK_LEFT:    std::snprintf(out, n, "left"); return;
+        case VK_RIGHT:   std::snprintf(out, n, "right"); return;
+        default: break;
+    }
+    if (vk >= VK_F1 && vk <= VK_F24) { std::snprintf(out, n, "f%d", vk - VK_F1 + 1); return; }
+    if (vk >= 'A' && vk <= 'Z') { std::snprintf(out, n, "%c", static_cast<char>(vk)); return; }
+    if (vk >= '0' && vk <= '9') { std::snprintf(out, n, "%c", static_cast<char>(vk)); return; }
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) {
+        std::snprintf(out, n, "num%d", vk - VK_NUMPAD0);
+        return;
+    }
+    std::snprintf(out, n, "vk 0x%02X", vk);
+}
+
+// First key or mouse button currently down, 0 for none. The panel uses it to
+// capture a bind; the two mouse buttons that armed the capture are ignored for
+// a moment so the click that opened it is not swallowed.
+inline int poll_any_key(std::uint64_t armed_at) {
+    const bool skip_click = GetTickCount64() - armed_at < 300;
+    for (int vk = 1; vk < 255; ++vk) {
+        if (skip_click && (vk == VK_LBUTTON || vk == VK_RBUTTON)) continue;
+        if (GetAsyncKeyState(vk) & 0x8000) return vk;
+    }
+    return 0;
+}
+
+// Everything the solver needs, with no process behind it. Lets the same maths
+// run against the demo scene and against the live game.
+struct AimInput {
+    Cam cam{};
+    Vec3 punch{};
+    std::vector<Entity> ents;
+};
+
+struct AimResult {
+    bool hit = false;
+    int dx = 0;
+    int dy = 0;
+    float fx = 0.f;   // unrounded counts - keep the remainder or small
+    float fy = 0.f;   // corrections under one count never move the mouse
+    float fov_dist = 0.f;
+    int index = -1;   // entity index chosen, for target stickiness
+};
+
+// Sub-count remainder carried between ticks. Without it, smooth=4 on a small
+// angle error rounds to zero every tick and the aimbot sits there holding the
+// key doing nothing.
+//
+// yaw_per_dx / pitch_per_dy are measured live: send a known count, read how far
+// the view actually turned. That kills two failure modes at once - a wrong sens
+// entry in the cfg, and not having to trust a sign convention that sends the
+// crosshair the wrong way.
+struct AimState {
+    float rx = 0.f;
+    float ry = 0.f;
+
+    float yaw_per_dx = 0.f;     // signed degrees of yaw per mouse count
+    float pitch_per_dy = 0.f;   // signed degrees of pitch per mouse count
+    float last_pitch = 0.f;
+    float last_yaw = 0.f;
+    int   accum_dx = 0;         // counts sent since the last angle change we saw
+    int   accum_dy = 0;
+    int   samples = 0;
+    bool  primed = false;
+
+    int   target_index = -1;    // sticky target
+
+    // Last solve, published for the panel so "is it working" is readable
+    // without a debugger.
+    float last_dx = 0.f;
+    float last_dy = 0.f;
+    float last_px = 0.f;
+    int   last_index = -1;
+
+    // Triggerbot click state.
+    bool  trig_down = false;
+    std::uint64_t trig_at = 0;
+
+    // Hold/toggle bookkeeping for the two binds.
+    bool aim_latched = false;
+    bool aim_was_down = false;
+    bool trig_latched = false;
+    bool trig_was_down = false;
+
+    std::uint64_t snap_at = 0;   // last time the aim solver rebuilt its entity list
+
+    // Acquisition and pacing state for the humaniser.
+    int   acquire_index = -1;
+    std::uint64_t acquire_at = 0;
+    std::uint64_t tick_at = 0;
+    int   trig_extra = 0;        // randomised add-on for the current click
+};
+
+namespace aimx {
+
+inline void move_mouse(int dx, int dy) {
+    INPUT in{};
+    in.type = INPUT_MOUSE;
+    in.mi.dx = dx;
+    in.mi.dy = dy;
+    in.mi.dwFlags = MOUSEEVENTF_MOVE;
+    SendInput(1, &in, sizeof in);
+}
+
+inline void click(bool down) {
+    INPUT in{};
+    in.type = INPUT_MOUSE;
+    in.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+    SendInput(1, &in, sizeof in);
+}
+
+inline int lcg(int& state) {
+    state = state * 1103515245 + 12345;
+    return (state >> 16) & 0x7FFF;
+}
+
+// Ceiling on how far the crosshair may travel in one tick, expressed in counts
+// because that is what gets sent to the mouse. A 180 flick in 8 ms is the single
+// most obvious thing in a demo; a cap of ~700 deg/s still beats every human
+// wrist while never looking like a teleport. max_deg <= 0 means no cap.
+inline float cap_turn(float counts, float deg_per_count, float max_deg) {
+    if (max_deg <= 0.f || counts == 0.f || deg_per_count == 0.f) return counts;
+    const float deg = counts * deg_per_count;
+    if (std::fabs(deg) <= max_deg) return counts;
+    return (deg > 0.f ? max_deg : -max_deg) / deg_per_count;
+}
+
+} // namespace aimx
+
+inline AimResult compute_move(const AimInput& in, const AimCfg& cfg, float w, float h,
+                              float yaw_per_dx = 0.f, float pitch_per_dy = 0.f,
+                              int prefer_index = -1) {
+    AimResult r;
+    const float cx = w * 0.5f;
+    const float cy = h * 0.5f;
+
+    const Entity* best = nullptr;
+    float best_d = cfg.fov_px;
+
+    // Stickiness: two enemies either side of the crosshair flip the choice every
+    // tick, which reads as a jitter between two heads. Keep the last target while
+    // it is still near, and only take a new one when it is clearly closer.
+    const Entity* keep = nullptr;
+    float keep_d = cfg.fov_px * 1.4f;
+    Vec3 keep_pt{};
+    Vec3 best_pt{};
+
+    for (const Entity& e : in.ents) {
+        if (cfg.bone < 0 || cfg.bone >= kBoneCount) continue;
+        if (cfg.visible_only && !e.visible) continue;
+        if (cfg.max_dist_m > 0.f && units_to_metres(dist_units(in.cam.eye, e.origin)) > cfg.max_dist_m) continue;
+
+        // Head aims at the derived top of the body, which is the actual hitbox
+        // rather than whatever the index table calls bone 6.
+        const bool use_head = (cfg.bone == kHead) && e.body_ok;
+        if (!use_head && !e.bone_ok[cfg.bone]) continue;
+        const Vec3 point = use_head ? e.head : e.bones[cfg.bone];
+
+        Vec2 px{};
+        if (!in.cam.project(point, px, w, h)) continue;
+        const float d = std::sqrt((px.x - cx) * (px.x - cx) + (px.y - cy) * (px.y - cy));
+        if (e.index == prefer_index && d < keep_d) { keep = &e; keep_d = d; keep_pt = point; }
+        if (d < best_d) { best_d = d; best = &e; best_pt = point; }
+    }
+
+    if (keep) { best = keep; best_pt = keep_pt; }
+    if (!best) return r;
+
+    const Vec3 want = angles_from_dir(best_pt - in.cam.eye);
+    float dpitch = normalize_deg(want.x - in.cam.angles.x);
+    float dyaw   = normalize_deg(want.y - in.cam.angles.y);
+
+    if (cfg.rcs) {
+        dpitch -= in.punch.x * cfg.rcs_scale;
+        dyaw   -= in.punch.y * cfg.rcs_scale;
+    }
+
+    // Signs matter as much as the magnitude. In Source, mouse right decreases
+    // yaw (yaw grows counter-clockwise) while mouse down increases pitch, so the
+    // two scales are opposite in sign. Getting this wrong sent the crosshair
+    // away from the target instead of onto it.
+    const float base = cfg.sensitivity * cfg.yaw;
+    const float kx = yaw_per_dx   != 0.f ? yaw_per_dx   : -base;
+    const float ky = pitch_per_dy != 0.f ? pitch_per_dy :  base;
+    if (std::fabs(kx) <= 0.0001f || std::fabs(ky) <= 0.0001f) return r;
+
+    const float smooth = cfg.smooth < 1.f ? 1.f : cfg.smooth;
+    float mx = dyaw / kx / smooth;
+    float my = dpitch / ky / smooth;
+
+    if (cfg.jitter > 0.f) {
+        static int s = 0x2545F491;
+        mx += (static_cast<float>(aimx::lcg(s) % 2001) - 1000.f) / 1000.f * cfg.jitter;
+        my += (static_cast<float>(aimx::lcg(s) % 2001) - 1000.f) / 1000.f * cfg.jitter;
+    }
+
+    r.hit = true;
+    r.fx = mx;
+    r.fy = my;
+    r.dx = static_cast<int>(std::lround(mx));
+    r.dy = static_cast<int>(std::lround(my));
+    r.fov_dist = (keep == best) ? keep_d : best_d;
+    r.index = best->index;
+    return r;
+}
+
+inline bool aim_tick(const Game& g, const AimCfg& cfg, float w, float h, AimState& st) {
+    const auto reset = [&] {
+        st.rx = st.ry = 0.f;
+        st.primed = false;
+        st.accum_dx = st.accum_dy = 0;
+        st.target_index = -1;
+        st.last_index = -1;
+        st.acquire_index = -1;
+        st.tick_at = 0;
+    };
+    const auto release_trigger = [&] {
+        if (st.trig_down) {
+            aimx::click(false);
+            st.trig_down = false;
+            st.trig_at = GetTickCount64();
+        }
+    };
+
+    if (!cfg.enabled) {
+        reset();
+        release_trigger();
+        st.aim_latched = false;
+        st.trig_latched = false;
+        return false;
+    }
+
+    // Aim and trigger are separate binds: the aim can be idle while the trigger
+    // still wants a solve, so the solve runs if either one is active. Each bind
+    // is hold or toggle on its own.
+    const bool aim_held = bind_active(cfg.key, cfg.key_toggle, st.aim_latched, st.aim_was_down);
+    const bool trig_held = cfg.triggerbot &&
+        bind_active(cfg.trigger_key, cfg.trigger_toggle, st.trig_latched, st.trig_was_down);
+    if (!aim_held && !trig_held) { reset(); release_trigger(); return false; }
+    if (!aim_held) { st.rx = st.ry = 0.f; st.target_index = -1; }
+
+    // Only aim while CS2 owns the foreground: otherwise the counts land in
+    // whatever window the user alt-tabbed to.
+    {
+        DWORD fg_pid = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), &fg_pid);
+        if (fg_pid != g.pid()) { reset(); release_trigger(); return false; }
+    }
+
+    std::uintptr_t pawn = 0;
+    int team = 0;
+    if (!g.local_player(pawn, team)) { reset(); release_trigger(); return false; }
+
+    AimInput in;
+    in.cam = g.camera(pawn, cfg.recoil_cam);
+    in.punch = in.cam.punch;   // the camera already read it; no second process read
+
+    // Measure the real degrees-per-count from what the game did with the counts
+    // we sent - signed, so direction is learned too. The counters accumulate
+    // rather than comparing tick-to-tick: the game applies mouse input at its own
+    // frame rate, so several of our 4 ms ticks can land in one of its frames. A
+    // per-tick ratio would then see one big turn against one small count and
+    // conclude the sensitivity is 4x what it is.
+    // Calibration must watch the raw mouse angle, not the camera: the camera now
+    // includes the recoil punch, which would look like a mouse turn mid-spray and
+    // poison the measured scale.
+    const Vec3 raw_angles = in.cam.raw_angles;   // same read the camera did
+    if (st.primed) {
+        const float obs_yaw   = normalize_deg(raw_angles.y - st.last_yaw);
+        const float obs_pitch = normalize_deg(raw_angles.x - st.last_pitch);
+
+        if ((std::fabs(obs_yaw) > 0.002f || std::fabs(obs_pitch) > 0.002f) &&
+            (std::abs(st.accum_dx) >= 8 || std::abs(st.accum_dy) >= 8)) {
+            const auto sample = [&](float observed, int sent) -> float {
+                if (std::abs(sent) < 8) return 0.f;
+                const float ratio = observed / static_cast<float>(sent);
+                const float mag = std::fabs(ratio);
+                if (mag < 0.001f || mag > 0.6f) return 0.f;
+                return ratio;
+            };
+            const float sy = sample(obs_yaw, st.accum_dx);
+            const float sp = sample(obs_pitch, st.accum_dy);
+
+            // After the first couple of samples only accept values near the
+            // running estimate - a hand drag during calibration otherwise drags
+            // the scale with it.
+            const auto gate = [&](float s, float current) -> float {
+                if (s == 0.f) return 0.f;
+                if (st.samples < 3 || current == 0.f) return s;
+                const float k = s / current;
+                return (k > 0.6f && k < 1.7f) ? s : 0.f;
+            };
+            const float gy = gate(sy, st.yaw_per_dx);
+            const float gp = gate(sp, st.pitch_per_dy);
+            if (gy != 0.f) st.yaw_per_dx   = st.yaw_per_dx   != 0.f ? st.yaw_per_dx   * 0.8f + gy * 0.2f : gy;
+            if (gp != 0.f) st.pitch_per_dy = st.pitch_per_dy != 0.f ? st.pitch_per_dy * 0.8f + gp * 0.2f : gp;
+            if (gy != 0.f || gp != 0.f) ++st.samples;
+
+            // Sanity fence: a scale outside anything a real sensitivity can
+            // produce means a bad sample slipped through, and a bad scale makes
+            // the solver emit nothing at all.
+            if (std::fabs(st.yaw_per_dx) > 0.4f || (st.yaw_per_dx != 0.f && std::fabs(st.yaw_per_dx) < 0.0004f))
+                st.yaw_per_dx = 0.f;
+            if (std::fabs(st.pitch_per_dy) > 0.4f || (st.pitch_per_dy != 0.f && std::fabs(st.pitch_per_dy) < 0.0004f))
+                st.pitch_per_dy = 0.f;
+
+            st.accum_dx = 0;
+            st.accum_dy = 0;
+        }
+    }
+    st.last_pitch = raw_angles.x;
+    st.last_yaw   = raw_angles.y;
+    st.primed     = true;
+
+    // Steering is cheap; the process reads are not. The server moves bodies at
+    // its own tick (~15.6 ms), so rebuilding the entity list 250 times a second
+    // buys nothing but doubles the reads. 12 ms keeps us inside one tick.
+    const std::uint64_t snap_now = GetTickCount64();
+    const bool fresh = snap_now - st.snap_at >= 12;
+    if (fresh) st.snap_at = snap_now;
+
+    // Sparse: the solver needs the pelvis..head spine, not feet, hands or the
+    // whole 32-bone array. Same walk, roughly a quarter of the bytes.
+    in.ents = g.snapshot(team, pawn, fresh, /*sparse=*/true);
+
+    AimResult r = compute_move(in, cfg, w, h, st.yaw_per_dx, st.pitch_per_dy, st.target_index);    st.last_px = r.fov_dist;
+    st.last_dx = r.fx;
+    st.last_dy = r.fy;
+    st.last_index = r.index;
+
+    // ---- demo-shape humaniser -------------------------------------------
+    // A demo of an aimbot that teleports 180 degrees in one tick is not evidence
+    // of anything subtle: it is evidence of exactly one program, forever. These
+    // two knobs cost a few frames and remove that signature. Neither changes the
+    // landing point, only the time taken to reach it.
+    const std::uint64_t now = GetTickCount64();
+
+    // Notice, then correct: a fresh target starts a reaction clock and nothing
+    // moves until it expires. Same target across ticks does not restart it.
+    if (r.index != st.acquire_index) {
+        st.acquire_index = r.index;
+        st.acquire_at = now;
+    }
+    const bool settling = cfg.reaction_ms > 0.f && r.hit &&
+        static_cast<float>(now - st.acquire_at) < cfg.reaction_ms;
+
+    if (r.hit && cfg.max_turn_dps > 0.f) {
+        const float dt = st.tick_at ? static_cast<float>(now - st.tick_at) / 1000.f
+                                    : static_cast<float>(cfg.tick_ms) / 1000.f;
+        const float step = cfg.max_turn_dps * (dt > 0.f ? dt : 0.004f);
+        const float kx = st.yaw_per_dx   != 0.f ? st.yaw_per_dx   : -(cfg.sensitivity * cfg.yaw);
+        const float ky = st.pitch_per_dy != 0.f ? st.pitch_per_dy :  (cfg.sensitivity * cfg.yaw);
+        r.fx = aimx::cap_turn(r.fx, kx, step);
+        r.fy = aimx::cap_turn(r.fy, ky, step);
+        st.last_dx = r.fx;
+        st.last_dy = r.fy;
+    }
+    st.tick_at = now;
+
+    // Triggerbot: fire only when the crosshair is genuinely on the chosen bone,
+    // on a fixed click/release cadence so it cannot hold the trigger down and
+    // empty the magazine into a wall. `variance` randomises the wait per click,
+    // because a machine-perfect 25.0 ms cadence is a signature of its own.
+    if (trig_held) {
+        const bool on_target = r.hit && !settling && r.fov_dist <= cfg.trigger_px;
+        if (st.trig_down) {
+            if (now - st.trig_at >= static_cast<std::uint64_t>(cfg.trigger_hold_ms)) {
+                aimx::click(false);
+                st.trig_down = false;
+                st.trig_at = now;
+            }
+        } else if (on_target &&
+                   now - st.trig_at >= static_cast<std::uint64_t>(cfg.trigger_delay_ms + st.trig_extra)) {
+            aimx::click(true);
+            st.trig_down = true;
+            st.trig_at = now;
+            if (cfg.trigger_variance_ms > 0) {
+                static int s = 0x3F2A1B77;
+                st.trig_extra = aimx::lcg(s) % (cfg.trigger_variance_ms + 1);
+            }
+        }
+    } else {
+        release_trigger();
+    }
+
+    if (!r.hit || !aim_held) { st.rx = st.ry = 0.f; st.target_index = -1; return false; }
+    if (settling) { st.rx = st.ry = 0.f; return false; }   // still reacting
+    st.target_index = r.index;
+
+    st.rx += r.fx;
+    st.ry += r.fy;
+
+    const int dx = static_cast<int>(std::lround(st.rx));
+    const int dy = static_cast<int>(std::lround(st.ry));
+    st.rx -= static_cast<float>(dx);
+    st.ry -= static_cast<float>(dy);
+
+    st.accum_dx += dx;
+    st.accum_dy += dy;
+
+    if (!dx && !dy) return false;
+
+    aimx::move_mouse(dx, dy);
+    return true;
+}

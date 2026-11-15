@@ -1,0 +1,513 @@
+# plate — CS2 external ESP + aimbot (Source 2, x64)
+
+Read-only external: `ReadProcessMemory` on `cs2.exe`, click-through D3D11 overlay
+for drawing, `SendInput` relative mouse for the aim. No DLL, no injection — nothing
+of ours is ever loaded into the game process.
+
+## Build
+
+Needs VS2022 with the C++ workload. ImGui is vendored in `third_party/imgui`.
+
+```
+build.bat
+```
+
+or
+
+```
+cmake -B build -A x64
+cmake --build build --config Release
+```
+
+Output: `plate.exe` next to `offsets.cfg`.
+
+For a build you can hand to someone else:
+
+```
+make_dist.bat
+```
+
+Static CRT (`/MT`), so no Visual C++ redistributable on their machine:
+
+```
+dist\plate\plate.exe    self-contained
+dist\plate\offsets.cfg  same build's offsets, plain text
+dist\plate\run.bat      double-click launcher
+dist\plate\README.txt   what to do when it draws nothing
+dist\plate.zip          the whole folder, ~570 KB
+```
+
+The only thing a friend needs on their side is CS2 with the same build these
+offsets came from, and the game in **Fullscreen Windowed** — a colour-keyed
+layered window cannot draw over exclusive fullscreen. After a CS2 patch the
+offsets are stale and the ESP draws zero bodies; refresh `offsets.cfg` from a
+new dump, or `plate.exe --redump` while in a round.
+
+Two things that catch people:
+
+- **Unsigned exe reading another process looks like a cheat to Defender,
+  because it is one.** The folder usually needs an exclusion. Nothing in the
+  binary writes to the game, but no heuristic can tell that.
+- **Architecture matters both ways.** If CS2 runs elevated, `plate.exe` must too,
+  or the handle open fails and the panel says `no cs2`.
+
+## Repository
+
+Everything a friend needs to *read* is the source; everything they need to
+*run* is the zip. Both are worth publishing, separately.
+
+```
+git init
+git add .
+git commit -m "plate: read-only external ESP + aim overlay for CS2"
+git branch -M main
+git remote add origin https://github.com/<you>/plate.git
+git push -u origin main
+```
+
+`.gitignore` keeps the repo at roughly 400 KB: no `plate.exe`, no `*.out`
+captures, no screenshots, no `plate.cfg`, no `third_party/imgui`. ImGui is a
+dependency, not source you own — clone it at the pinned tag instead of
+committing 4 MB of it:
+
+```
+git clone --depth 1 --branch v1.91.5 https://github.com/ocornut/imgui third_party/imgui
+```
+
+or pin it properly:
+
+```
+git submodule add https://github.com/ocornut/imgui third_party/imgui
+git -C third_party/imgui checkout v1.91.5
+git add .gitmodules third_party/imgui && git commit -m "pin imgui 1.91.5"
+```
+
+**Private vs public, and what actually differs.** The code is a read-handle
+overlay; publishing it is not the risk people assume. The real differences:
+
+- **Public** means someone else has your source on a clock. Offsets get read,
+  mirrored, and the whole thing gets rebuilt with a signature your build does not
+  carry — that is good for nobody except the people selling it. It also means
+  any future patch you ship is public on day one.
+- **Private** with your friends as **collaborators** (repo → Settings →
+  Collaborators → add their GitHub username) gets you the same convenience
+  without the megaphone.
+- The part that costs you an account is not the repository, it is running the
+  thing on an account you care about. Nothing about hosting changes that.
+
+**Ship the binary separately as a Release.** Build artifacts do not belong in
+git — but a Release asset is exactly the right place for one, and it gives your
+friends a download that needs no VS2022:
+
+```
+make_dist.bat
+gh release create v0.1 dist\plate.zip --title "plate 0.1" --notes "offsets: build 2000943, 2026-11-11"
+```
+
+or drag `dist\plate.zip` into GitHub → Releases → Draft a new release. Name the
+tag after the offsets stamp (the header of `offsets.cfg`), because the one thing
+that will confuse your friends is a build that silently draws nothing after a
+CS2 patch.
+
+Note: on a **private** repo, Release assets need the friend signed in as a
+collaborator too. If you want a no-account download, a public repo with only
+the built zip attached (source stays private) is the usual compromise — git has
+one repo, but the thing people actually run does not have to live in it.
+
+## Run
+
+```
+plate.exe              # overlay opens immediately, attaches to cs2.exe when it appears
+plate.exe --verify     # live audit of the whole chain: entities, player, projection, bones
+plate.exe --redump     # re-derive dwEntityList + dwViewMatrix from a live pawn
+plate.exe --layout 21BD9A0   # try chunk bases x entry strides, report what reads as entities
+plate.exe --bones 0x4456E5D4800   # scene-node field dump + skeleton score per pointer
+plate.exe --fields 0x4452C100800 300 400   # int/float view of an object window
+plate.exe --demo       # fake scene through the real renderer, cs2 not needed
+plate.exe --demoaim    # aim solver on a moving target, prints counts, sends nothing
+plate.exe --selftest   # maths, projection, draw path - no overlay, no game needed
+plate.exe --sweep 21BD9A0    # walk every entity index and name what it finds
+plate.exe --list       # every entity in the list with the reason it is kept/dropped
+plate.exe --bonemap 0x4456CC78000   # bone index -> height above origin, head/feet by position
+plate.exe --watch      # poll anchors live until the local player resolves
+plate.exe --punch 12   # spray a mag: punch field, its per-sample step, eye angles
+plate.exe --bench 5    # microseconds per call for every hot path, against the live process
+plate.exe --vis        # controller index, our observer bit, per-enemy mask + our verdict
+plate.exe --playerslot # low entity indices: which controller is local, with names
+plate.exe --bitcheck 30 # score every mask bit against where you were looking (live)
+plate.exe --fovprobe 20 # scope fov: raw sensitivity factor vs derived degrees, live
+plate.exe --slots      # where the local controller actually sits in the entity list
+plate.exe --uibench    # microseconds per frame for the ESP draw path, no game needed
+plate.exe --espshot esp.raw  # render the demo scene to raw BGRA - see the skeleton offline
+```
+
+`--espshot` writes `W*H*4` BGRA; one PowerShell call turns it into a PNG:
+
+```powershell
+$b=[IO.File]::ReadAllBytes("$env:TEMP\esp.raw")
+$bmp=New-Object Drawing.Bitmap 1000,640,([Drawing.Imaging.PixelFormat]::Format32bppArgb)
+$d=$bmp.LockBits((New-Object Drawing.Rectangle 0,0,1000,640),[Drawing.Imaging.ImageLockMode]::WriteOnly,$bmp.PixelFormat)
+[Runtime.InteropServices.Marshal]::Copy($b,0,$d.Scan0,$b.Length); $bmp.UnlockBits($d)
+$bmp.Save("$env:TEMP\esp_shot.png",[Drawing.Imaging.ImageFormat]::Png)
+```
+
+- **`F1`** opens the panel (also `INSERT` if your board has it). It takes focus
+  from the game and frees the cursor, because CS2 clips the pointer to its own
+  window while focused — that is why the panel used to be visible but unclickable.
+- **`x`** in the panel header, or **`ESC`**, closes it again — panel gone, ESP stays,
+  focus handed back to the game.
+- **`F2`** exits (also `END`). 75% and TKL boards have neither Insert nor End, so
+  the function keys are the ones that always exist.
+- **Settings persist.** Every panel control is written to `plate.cfg` on `F2` and
+  read back on the next launch — `#` comments allowed, delete the file for
+  defaults. Forty controls re-tuned every launch is how a build gets abandoned.
+- Panel tabs: **esp**, **aim**, **trigger**, **colors**, **info**. The info tab prints
+  the live solve (locked target, pixel distance, counts emitted, measured degrees
+  per count) so "is it working" is readable without a debugger.
+- Aimbot is enabled in the panel by default and only moves the mouse while its
+  bind is active and CS2 owns the foreground window.
+- **Aim and trigger binds take any key or mouse button.** Click the bind button,
+  then press the key you want - letters, digits, F1-F24, arrows, numpad,
+  mouse1-mouse5, anything Windows reports as a virtual key. `ESC` cancels a
+  capture instead of binding escape. Each bind has its own `hold / toggle` mode:
+  hold aims while the key is down, toggle latches on the first press and releases
+  on the next. `0` still means "either side button" so an old default keeps
+  working.
+- **Triggerbot** (its own tab) clicks the left button on its own delay/hold cadence
+  when the crosshair is inside `on target` pixels of the chosen bone. It has its
+  own bind and its own hold/toggle mode, so it can run without the aim bind.
+- **Wall check** (`esp` and `aim` tabs) reads `m_entitySpottedState`:
+  `m_bSpottedByMask` is a 64-bit mask with one bit per observer that currently has
+  line of sight, cleared the moment they lose it. The bits are *player slots*
+  (0-63), and our own slot is derived from the local controller's entity index:
+  controllers occupy chunk slots 1..64, so `slot = (index & 0x1FF) - 1`. Only that
+  bit is read, so a body a teammate is watching through a wall is **not** visible
+  to you. `--vis` prints the controller index, the derived bit and the mask;
+  `--bitcheck 30` scores every bit against where you were actually looking to
+  confirm the derivation live.
+  If the controller is not in the entity list (menu, connecting) the slot cannot be
+  resolved and the check falls back to `m_bSpotted`. Unseen targets fade (`fade`
+  slider) rather than vanish. The aimbot's wall check defaults **off** - it locks
+  through walls unless you turn it on.
+- The ESP camera compensates for recoil punch (`recoil cam`, 0-2). `m_angEyeAngles`
+  is the angle the mouse controls; the engine adds the spray punch on top of it for
+  the rendered view. Without the correction every box slides upward as you spray.
+  Set the slider to `0` to see the uncorrected drift, `2` if it still rides up
+  (the engine's scale factor varies with `weapon_recoil_scale`).
+- **The boxes used to shake on every shot, and both causes were about *when* the
+  correction was allowed to move:**
+  - The resting punch baseline was re-anchored on any single read of
+    `m_iShotsFired == 0`. That happens between two taps and on the last tick of a
+    spray while the punch is still up, so the correction collapsed to zero for one
+    frame and came back on the next — a box that steps down and back up once per
+    shot. It only ever appeared while firing, which is exactly how it was reported.
+  - The raw punch was applied instantly, while the engine ramps the rendered view
+    into a new punch over a few ticks, so the correction led the view by one
+    impulse per shot.
+  - Now the baseline only follows after 400 ms of rest *and* a punch under 2°, and
+    it follows slowly (2 s tau) rather than being set. The applied correction is
+    smoothed over ~32 ms in the same direction the engine smooths it, with a 12°
+    hard jump allowed so a respawn or weapon switch is not smeared into a slide.
+    A 0.02° deadband stops sub-degree twitch entirely.
+  - `--punch 12` now prints a `step.x / step.y` column: the change in the punch
+    field since the last sample. While spraying, an *angle* ramps smoothly and
+    decays; a *velocity* flips sign every sample. If the field ever turns out to
+    be velocity, that column says so immediately instead of being guessed at.
+- **Zoom follows the scope.** Projection is `tan(fov/2)`, so the fov has to be the
+  one the game is rendering with or a scoped body keeps its unscoped size - that
+  was the "box is tiny when zoomed" bug. The client schema has no fov number, so it
+  comes from `m_flFOVSensitivityAdjust` (`0x149C`) with `m_bIsScoped` (`0x1ED0`)
+  deciding when to use it. That field is *not* in degrees: it read `0.6667`
+  unscoped on this build (fov 90), so the degrees-per-unit scale is learned from
+  that anchor while standing and applied while scoped - AWP first zoom lands near
+  40 degrees, second near 10. `--fovprobe 20` prints the raw factor, the derived
+  fov and any neighbouring fov-shaped floats, unscoped then scoped. The panel's
+  `info` tab shows the live `fov` value.
+  Set the slider to `0` to see the uncorrected drift, `2` if it still rides up
+  (the engine's scale factor varies with `weapon_recoil_scale`).
+- The aim scale calibrates itself: the first few ticks send counts, read back how
+  far the view turned, and use that ratio (signed, so direction too) instead of
+  the `sens` slider. The slider is only a fallback for the very first move.
+- Overlay window is `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST`; black is
+  the colour key, so never draw in pure black.
+- Run CS2 in **borderless fullscreen** — the overlay cannot draw over an
+  exclusive-fullscreen swapchain.
+- `--diag` is the fastest "why is nothing on screen" check: it prints each enemy's
+  head/feet pixel, how many land on screen, and how many are at *distinct*
+  positions. One shared pixel for every enemy means the projection is degenerate,
+  not the entity walk.
+
+## ESP
+
+**The skeleton is five polylines, not seventeen segments.** The chain table is
+spine (pelvis→spine1→spine2→spine3→neck→head), two arms and two legs. Drawing
+each chain as one `AddPolyline` instead of N independent `AddLine` calls fixes
+three things at once: ImGui joins the vertices so there is no notch at a knee,
+the anti-aliased outline is built once per chain instead of once per segment,
+and the rim can be drawn as a second pass of the same shape at +1.5 px.
+
+- **Joints** are dots on every bone. At 80 m a 1 px line has no shape left; the
+  dots keep the body readable when the stroke is at its floor.
+- **Stroke width follows the body.** `stroke_for()` clamps
+  `body_px * 0.010` to `[0.85, 2.30]` px, so distance stops changing what the
+  skeleton looks like — a fixed 1.4 px line is a hair up close and a blob far
+  away. `skeleton width` multiplies the whole thing.
+- **A joint that projects absurdly is dropped, not drawn.** A bone behind the
+  near plane flips through the projection and lands thousands of pixels away;
+  one such point used to put a line across the monitor. Points more than
+  `0.4 w / 0.6 h` outside the frame are rejected, and any segment longer than
+  `2.5 x body height` is treated as the same artefact. Chains split into
+  contiguous runs rather than bridging the gap.
+- **The box width comes from the shoulders, in world space.** `|shoulderL -
+  shoulderR|` (about 17 units on a CS2 body) times the pixels-per-unit the body
+  itself is giving us, clamped to `[0.26, 0.78] x height`. The first version used
+  the *screen-space* distance between the two shoulder joints, which is not a body
+  width — it is a body width times the cosine of how far the target is turned, so
+  turning, strafing or animating arms swung the box edges sideways. That read as
+  shaking too. The centre is the projected world midpoint of the shoulders for the
+  same reason.
+- **Health ramps** green → yellow → red by fraction (`hp ramp`), and the bar
+  width scales with the body, so it is neither invisible at 60 m nor 3 px wide
+  at 5 m.
+- **Edge arrows** (`edge arrows`, off by default) point at targets that are
+  behind the camera or fully off screen. Direction comes from the view basis,
+  not from the projection, because the projection mirrors anything behind the
+  near plane.
+- Unseen bodies fade to `fade` alpha instead of disappearing, so a wrong wall
+  check looks wrong instead of erasing someone.
+- Bodies are drawn far to near, so a box belonging to someone behind cannot land
+  on top of the body in front of him.
+
+Measured with `--uibench` (3 bodies, close range, 1366x768):
+
+```
+draw_esp full          63.8 us/frame   (was 84.6 before smoothing, 35.7 before joints)
+draw_esp no skeleton   20.9 us/frame
+draw_esp nothing on     0.7 us/frame
+```
+
+Heavier than the old line-per-segment path, and still 0.5% of a 16.6 ms frame.
+The joint dots are most of the difference: 18 filled circles per body, each 12
+segments.
+
+## Smoothing — why the boxes shook, and what actually stops it
+
+Nothing was wrong with the projection. Screen coordinates were computed from a
+camera read this millisecond and world positions the server last moved up to a
+tick ago, with animation (idle sway, weapon bob, an arm crossing the shoulder
+span) on top. Two independently noisy inputs, compared every frame.
+
+**The recoil part was real and was a timing bug**, fixed in `Game::camera()`:
+
+- The resting punch baseline was re-anchored on any single read of
+  `m_iShotsFired == 0`. That reads zero between two taps and on the last tick of
+  a spray while the punch is still up, so the correction collapsed to zero for one
+  frame and came back the next: a box that stepped down and back up once per
+  shot, only while firing. The baseline now only follows after 400 ms of rest
+  *and* a punch under 2°, and then follows with a 2 s tau instead of being set.
+- The raw punch was applied instantly while the engine ramps the rendered view in
+  over a few ticks. The applied correction is now smoothed over ~32 ms in the
+  same direction, with a 12° hard jump allowed so a respawn is not smeared.
+
+**The rest is jitter, and jitter is what `smooth` is for.** Per body, in world
+space, one EMA over the head, the feet and all 18 bones — so the skeleton cannot
+average into a different pose than the box:
+
+```cpp
+const float tau = espx::tau_for(sm.speed, cfg.smooth_ms);   // 45 ms standing, 5 ms sprinting
+const float k   = espx::blend_alpha(dt, tau);               // dt / (tau + dt)
+sm.head = snap ? raw_head : sm.head + (raw_head - sm.head) * k;
+```
+
+`dt / (tau + dt)` means one tau behaves the same at 30 fps and at 240 fps; a
+fixed per-frame lerp does not. `smooth` is a 0–200 ms tau, default 45, `0` is
+exactly the raw read.
+
+**And the tau is not constant, because a fixed one is a bad trade in both
+directions.** 60 ms is calm on a standing target and a visible lag on a moving
+one: 60 ms × 6 m/s is 36 cm of error, most of a shoulder. So the tau collapses
+as speed rises —
+
+```cpp
+inline float tau_for(float speed_units, float tau_max) {
+    if (tau_max <= 0.f) return 0.f;
+    const float moving = std::clamp(speed_units / kSprintUnits, 0.f, 1.f);  // 320 u/s
+    return std::max(4.f, tau_max * (1.f - 0.88f * moving));
+}
+```
+
+standing gets the whole filter (45 ms), a sprint gets 12% of it (5.4 ms — under
+one frame at 60 fps, so it is not visible as lag at all), and speed comes from
+the *raw* reads, because filtering a velocity and then filtering position with it
+is how a filter talks itself into lag. Steady-state error is `speed × tau`, which
+simulated at 320 u/s is 1.7 units for the adaptive filter against 19.2 units for
+a fixed 60 ms — that is the assert `adaptive filter tracks a sprint without lag`.
+
+Anything further than 150 units in one frame is not walking — respawn, teleport,
+slot reuse — and snaps instead of sliding.
+
+The panel prints what it is doing, so the setting can be judged instead of
+guessed:
+
+```
+box motion 2.31 px/frame raw, 0.48 drawn
+```
+
+That is `|delta|` of the box's head position, EMA'd, raw versus drawn. The
+selftest pins the same property numerically: i.i.d. per-frame noise in, the
+output moves **under half** as far per frame (`smoothing halves frame-to-frame
+motion`), converges without overshoot, and the state is per entity index.
+
+## Performance
+
+Measured, not guessed:
+
+```
+--bench 5     local_player 1.6 us | camera 7.2 us | snapshot cached 0.2 us
+              scan_slice 272 us (was 10.4 ms, then 484 us) | snapshot cold 34 us
+              snapshot cold+sparse 32 us   <- the aim thread's path
+--uibench     draw_esp full 64 us/frame | no skeleton 21 us | idle 0.7 us
+```
+
+- The entity walk runs on the aim thread in 256-slot slices every 200 ms; the
+  render thread never walks the list, so a frame cannot stall behind it.
+- `module_size()` is cached at construction - it used to enumerate every loaded
+  module per scan (`GetModuleBaseNameW` x ~200) and cost **10.4 ms per slice**.
+- **The entity list root is cached** for a second. It only moves on map load, and
+  it was being re-read once per entity - 256 syscalls per slice, the single
+  biggest remaining cost in the scan.
+- **One batched read per pawn.** Scene node, max health, health, life state and
+  team all sit inside `0xC0` bytes at `0x330`; reading them separately was four
+  `ReadProcessMemory` syscalls per body per pass. Snapshot went 59 us -> 34 us.
+- **The aim solver takes a sparse snapshot**: pelvis..head (7 bones, one `0xE0`
+  read) instead of all 32 (one `0x400` read), because it never draws. It also
+  rebuilds at most every 12 ms - the server moves bodies at ~15.6 ms per tick, so
+  250 rebuilds a second were paying for numbers that had not changed.
+- `snapshot()` is shared for 8 ms between the render and aim threads, and the
+  cache is keyed on sparse/full so the ESP never receives a bones-less list.
+- The skeleton projects each bone once per body instead of once per segment.
+- The panel is only built while the menu is open; closed means no ImGui work.
+- The header's `ms` is the overlay's own work per frame - it stops the clock
+  *before* `Present`/`DwmFlush`, which wait for the compositor. Measured live with
+  five enemies on screen: **0.22 ms/frame at 74 fps**, i.e. ~1.3% of a 16.6 ms
+  frame. (It used to read ~13 ms because it timed the compositor wait.)
+- With nothing to draw (menu, between rounds) the overlay drops to one probe
+  frame every 80 ms instead of compositing a full-screen layered surface at
+  refresh rate. The panel shows `fps` and `ms` per frame in the header.
+
+## Ban surface
+
+What this program actually is, in the terms that decide detection: **a separate
+process with a read-only handle on `cs2.exe`, no injected code, no writes, no
+driver, no hooks, and a window that never touches the game.** `OpenProcess` asks
+for `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ` only - never `VM_WRITE`,
+never `ALL_ACCESS`. Nothing is ever written into the game, so in-process code
+scans (module list, `.text` hashes, vtable integrity) have nothing of ours to
+find.
+
+The vectors that do exist, ranked by how much they actually matter:
+
+| vector | who sees it | real risk |
+|---|---|---|
+| **aimbot behaviour in a demo** | server, forever (GOTV) | **the whole risk.** Instant acquisition, sub-frame 180s, perfect pre-aim, machine cadence |
+| report -> manual review | players + reviewers | high if the demo is obviously machine-driven |
+| handle enumeration to `cs2.exe` | client-side anti-cheat | low, and it comes and goes in waves |
+| window class / title | any process | trivial, and now randomised per run |
+| `SendInput` synthetic input | local input stack | inherent - cannot be removed in user mode, only hidden by shape |
+
+**ESP cannot be seen server-side, at all.** It draws in our own overlay process
+from data the game already sent to that client. Nothing about a box on your
+screen leaves your machine.
+
+**Aim can always be seen.** Every shot you take is in the demo, and the demo
+keeps the crosshair path. That is the file a reviewer watches. So the honest
+answer to "what are the odds": they are almost entirely a function of how the
+aim looks, not of the software being detected.
+
+Shipped to shape it (`aim` tab, `human (demo shape)`):
+
+- **`reaction`** - a fresh target starts a clock and nothing moves until it
+  expires. 150-250 ms is a wrist; 0 ms is a program. Same target does not
+  restart it, so tracking stays smooth.
+- **`max turn`** - caps crosshair speed in **degrees per second**, converted
+  through the same measured degrees-per-count the solver uses, so it is a real
+  angular ceiling and not a mouse-count hack. ~700 deg/s beats any human wrist
+  and kills the "180 degrees between two frames" signature.
+- **trigger `jitter`** - random extra wait per click. A machine-perfect 25.0 ms
+  cadence is as readable as an instant snap.
+
+And the settings, not the code, that decide your odds:
+
+- `wall check` **on** for aim from `filters` - it aims only at bodies your own
+  observer bit sees. Off is the strongest behavioural tell there is: killing
+  through a wall is undeniable in a demo.
+- big `smooth`, small `fov`, `max turn` around 600-800, `reaction` 180-220.
+- This is an external that talks to a game over a read handle. Do not run it on
+  an account you would miss.
+
+## Offsets
+
+`offsets.cfg`, hex without `0x`. Patch-bound to the client.dll build it was dumped
+from — after any CS2 update, re-dump and edit the text file. No rebuild.
+
+Two things are **not** taken from the dump any more, because the live process and
+the published dump disagreed on this build:
+
+1. **Entity stride.** This build is `entStride 70`, not the usual `78`. A wrong
+   stride reads shifted slots: you get a handful of "players" with health 0 and
+   no bones, which is worse than an obvious failure. `--layout <anchor>` prints a
+   grid of chunk-base × stride with how many entries have a client.dll vtable and
+   sane hp/team — the right stride is the row that spikes.
+2. **The skeleton.** `snBoneArray` stays `0` and is resolved per pawn at runtime:
+   pointer at scene node `+0x1C0`, `stride 0x20`, position at `+0x0` on this
+   build (other builds put the position at `0xC`/`0x10`, so all three are tried
+   and scored geometrically — pelvis on the origin, head 40–120 units above it).
+
+`dwViewMatrix` is optional. The overlay projects from the pawn's own eye + eye
+angles (`project_euler`) unless the matrix validates by putting the camera's eye
+at screen centre. That means a stale `dwViewMatrix` no longer blanks the ESP.
+
+Order to re-derive after a patch:
+
+1. `--verify` — says which link broke.
+2. `--redump` — re-derives `dwEntityList` and `dwViewMatrix` from a live pawn.
+3. `--layout <anchor>` — if entities appear without health, the stride moved.
+4. `--bones <pawn>` — if health is right but there is no skeleton, the bone
+   pointer moved; it prints a score for every field so the winner is obvious.
+5. `--fields <addr> <lo> <hi>` — for a single netvar that reads wrong.
+
+## Layout
+
+```
+src/offsets.hpp   all volatile numbers, hot-reloadable from offsets.cfg
+src/mem.hpp       process attach, module base, bounds-checked rpm
+src/math.hpp      vec/mat, world-to-screen, world-to-angle
+src/game.hpp      entity walk, local player, snapshot with bones
+src/esp.hpp       box / skeleton / health / distance, temporal smoothing
+src/aim.hpp       target pick by screen fov, rcs, smoothing, SendInput
+src/cfgfile.hpp   settings round-trip: plate.cfg in, plate.cfg out
+src/overlay.hpp   D3D11 + ImGui transparent window
+src/main.cpp      attach loop, threads, panel
+src/selftest.hpp  maths + projection + draw-path assertions, live chain probe
+src/verify.hpp    live audit of every offset in the chain
+src/redump.hpp    re-derive dwEntityList / dwViewMatrix from a live pawn
+src/layout.hpp    chunk-base x entity-stride grid
+src/bones.hpp     scene-node field dump with a skeleton score per pointer
+src/fields.hpp    int/float window scanner for one object
+build.bat         dev build, /MD, plate.exe in the project root
+make_dist.bat     self-contained /MT release + zip into dist\plate.zip
+dist_readme.txt   becomes README.txt inside the zip
+dist_run.bat      becomes run.bat inside the zip
+```
+
+## Not done
+
+- Nothing draws until CS2 is in a match with enemies alive.
+- The wall check is your own observer bit of the engine spotted mask, so it is
+  "do *I* have line of sight", not the team union. It cannot see through smoke
+  any more than you can, and it needs the controller in the entity list to derive
+  the bit - in menu the check falls back to `m_bSpotted`.
+- Weapon name is not wired; player name reads the local controller only.
+- Aim is mouse-delta, not a write to view angles: it inherits whatever the OS
+  does to `SendInput` under raw input, so `sens` in the panel has to match the
+  game or the correction lands short (under 2x) or past (over 2x).

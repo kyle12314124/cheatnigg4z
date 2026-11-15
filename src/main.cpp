@@ -1,0 +1,877 @@
+#include <windows.h>
+#include <shellapi.h>
+#include <thread>
+#include <atomic>
+#include <mutex>
+#include <memory>
+#include <cstdio>
+#include <cstring>
+
+#include "mem.hpp"
+#include "offsets.hpp"
+#include "game.hpp"
+#include "esp.hpp"
+#include "aim.hpp"
+#include "cfgfile.hpp"
+#include "overlay.hpp"
+#include "selftest.hpp"
+#include "demo.hpp"
+#include "probe.hpp"
+#include "schema.hpp"
+#include "resolve.hpp"
+#include "findpawn.hpp"
+#include "inspect.hpp"
+#include "xrefs.hpp"
+#include "scan2.hpp"
+#include "watch.hpp"
+#include "pawnprobe.hpp"
+#include "sweep.hpp"
+#include "huntlist.hpp"
+#include "findplayer.hpp"
+#include "findlife.hpp"
+#include "finds.hpp"
+#include "dump16.hpp"
+#include "auto.hpp"
+#include "verify.hpp"
+#include "redump.hpp"
+#include "layout.hpp"
+#include "fields.hpp"
+#include "bones.hpp"
+#include "diag.hpp"
+
+static Offsets g_off;
+static EspCfg  g_esp;
+static AimCfg  g_aim;
+static AimState g_aim_state;
+static std::atomic<bool> g_run{ true };
+
+static std::mutex g_mu;
+static std::shared_ptr<Game> g_game;
+static Process g_proc;
+static bool g_demo = false;
+static std::atomic<bool> g_menu_open{ false };
+
+// WIN32 subsystem has no console; borrow the parent's when launched from a shell.
+static bool attach_console() {
+    const HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (out && out != INVALID_HANDLE_VALUE) return true;   // inherited shell handle, redirect works
+    if (!AttachConsole(ATTACH_PARENT_PROCESS) && !AllocConsole()) return false;
+    FILE* f = nullptr;
+    freopen_s(&f, "CONOUT$", "w", stdout);
+    freopen_s(&f, "CONOUT$", "w", stderr);
+    return true;
+}
+
+// Overlay opens first, game attaches whenever it appears. Restart-safe.
+static void ensure_session() {
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (g_game && g_game->ok()) return;
+
+    if (g_proc.ok() && g_proc.module(L"client.dll") == 0) g_proc.detach();
+    if (!g_proc.ok() && !g_proc.attach(L"cs2.exe")) { g_game.reset(); return; }
+
+    g_game = std::make_shared<Game>(g_proc, g_off);
+}
+
+static std::shared_ptr<Game> current_game() {
+    std::lock_guard<std::mutex> lk(g_mu);
+    return g_game;
+}
+
+// Two checkboxes on one row so the panel stays short without hiding options.
+static void cb_pair(const char* l1, bool* v1, const char* l2, bool* v2) {
+    const float half = ImGui::GetContentRegionAvail().x * 0.5f;
+    ImGui::Checkbox(l1, v1);
+    if (l2) { ImGui::SameLine(half); ImGui::Checkbox(l2, v2); }
+}
+
+static void group(const char* label) {
+    ImGui::Spacing();
+    ImGui::TextDisabled("%s", label);
+    ImGui::Separator();
+    ImGui::Spacing();
+}
+
+// Which bind the panel is currently listening for. 0 = not listening; otherwise
+// it is a pointer to the int the next key or mouse button is written into.
+enum BindTarget { kBindNone = 0, kBindAim = 1, kBindTrigger = 2 };
+static int g_bind_capture = kBindNone;
+static std::uint64_t g_bind_armed_at = 0;
+
+// "aim key   [mouse4 v]  style row: shows the current bind, and turns into a
+// capture prompt on click. Any virtual key or mouse button is accepted - the
+// next thing you press becomes the bind, ESC cancels.
+static bool bind_row(const char* label, int& vk, int target) {
+    char name[32];
+    key_label(vk, name, sizeof name);
+
+    const bool listening = (g_bind_capture == target);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(label);
+    ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - 130.f);
+
+    char shown[48];
+    if (listening) std::snprintf(shown, sizeof shown, "press any key##%d", target);
+    else           std::snprintf(shown, sizeof shown, "%s##%d", name, target);
+
+    if (listening) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.55f, 0.40f, 1.f));
+    const bool clicked = ImGui::Button(shown, ImVec2(130.f, 0.f));
+    if (listening) ImGui::PopStyleColor();
+
+    if (clicked) {
+        g_bind_capture = listening ? kBindNone : target;
+        g_bind_armed_at = GetTickCount64();
+    }
+    if (ImGui::IsItemHovered() && !listening)
+        ImGui::SetTooltip("click, then press any key or mouse button");
+    return clicked;
+}
+
+// Returns true when the user asked to close the panel with the x button.
+static bool draw_panel(const Overlay& overlay, bool live, int targets, int with_bones,
+                       int drawn, int visible_n, int observer_bit, int derived_bit,
+                       int controller_idx, float fov_deg) {
+    bool want_close = false;
+
+    ImGui::SetNextWindowSize(ImVec2(360.f, 648.f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowPos(ImVec2(24.f, 24.f), ImGuiCond_FirstUseEver);
+    ImGui::PushItemWidth(-96.f);
+
+    if (ImGui::Begin("plate", nullptr, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings)) {
+        // --- status line -----------------------------------------------------
+        {
+            const ImVec4 dot = live ? ImVec4(0.16f, 0.88f, 0.48f, 1.f)
+                                    : ImVec4(1.00f, 0.66f, 0.22f, 1.f);
+            ImGui::ColorButton("##state", dot, ImGuiColorEditFlags_NoTooltip |
+                                                ImGuiColorEditFlags_NoBorder, ImVec2(9.f, 9.f));
+            ImGui::SameLine();
+            ImGui::Text("%s", live ? "cs2 attached" : "waiting for cs2");
+
+            char right[64];
+            std::snprintf(right, sizeof right, "%.0f fps  %.2f ms",
+                          static_cast<double>(overlay.fps()),
+                          static_cast<double>(overlay.frame_ms()));
+            const float close_w = 24.f;
+            const float rw = ImGui::CalcTextSize(right).x + close_w + 16.f;
+
+            ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - rw);
+            ImGui::TextDisabled("%s", right);
+            ImGui::SameLine();
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.13f, 0.15f, 1.f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.55f, 0.16f, 0.20f, 1.f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.70f, 0.20f, 0.26f, 1.f));
+            if (ImGui::Button("x", ImVec2(close_w, 0.f))) want_close = true;
+            ImGui::PopStyleColor(3);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("close menu - f1 brings it back");
+        }
+
+        // --- tabs ------------------------------------------------------------
+        if (ImGui::BeginTabBar("##tabs", ImGuiTabBarFlags_None)) {
+            if (ImGui::BeginTabItem("esp")) {
+                group("elements");
+                cb_pair("box", &g_esp.box, "corner", &g_esp.box_corner);
+                cb_pair("fill", &g_esp.box_fill, "outline", &g_esp.outline);
+                cb_pair("skeleton", &g_esp.skeleton, "head dot", &g_esp.head_dot);
+                cb_pair("health", &g_esp.health, "hp text", &g_esp.hp_text);
+                cb_pair("distance", &g_esp.distance, "snapline", &g_esp.snapline);
+                cb_pair("joints", &g_esp.skel_joints, "depth stroke", &g_esp.skel_thick);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("joints: a dot on every bone.\n"
+                                      "depth stroke: line width follows how big the body is.");
+                cb_pair("hp ramp", &g_esp.hp_ramp, "edge arrows", &g_esp.offscreen);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("hp ramp: green -> yellow -> red by health.\n"
+                                      "edge arrows: a pointer at the screen border for\n"
+                                      "targets behind you or off screen.");
+                ImGui::SliderFloat("skeleton width", &g_esp.skel_width, 0.5f, 2.5f, "%.2f x");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("multiplier on the whole skeleton's stroke.");
+                ImGui::SliderFloat("smooth", &g_esp.smooth_ms, 0.f, 200.f, "%.0f ms");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("max filter time, applied while the body is still.\n"
+                                      "it drops to ~12% as speed rises, so a running\n"
+                                      "player is never lagged: 60 ms at rest, ~7 ms on a sprint.\n"
+                                      "0 = every frame exactly as read.");
+                {
+                    const espx::EspSmooth& ss = espx::smooth_state();
+                    if (ss.jitter_raw_px > 0.02f || ss.jitter_px > 0.02f) {
+                        const double raw = static_cast<double>(ss.jitter_raw_px);
+                        const double now = static_cast<double>(ss.jitter_px);
+                        ImGui::TextDisabled("box motion %.2f px/frame raw, %.2f drawn", raw, now);
+                    }
+                }
+
+                group("filter");
+                ImGui::Checkbox("wall check - my eyes only", &g_esp.visible_only);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("hide boxes for pawns YOU cannot see.\n"
+                                      "uses your own bit of the spotted mask, not the team's.");
+                ImGui::Checkbox("fade hidden instead of hiding", &g_esp.dim_hidden);
+
+                group("range and camera");
+                ImGui::SliderFloat("max dist", &g_esp.max_dist_m, 0.f, 500.f, "%.0f m");
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("0 = unlimited");
+                ImGui::SliderFloat("recoil cam", &g_esp.recoil_cam, 0.f, 4.f, "%.2f");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("punch x weapon_recoil_scale (2.0 on this build).\n"
+                                      "0 = raw eye angles, boxes climb with the spray.");
+                ImGui::SliderFloat("aim fov", &g_esp.fov_circle, 0.f, 600.f, "%.0f px");
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("0 hides the circle");
+                ImGui::SliderFloat("fade", &g_esp.hidden_alpha, 0.05f, 1.f, "%.2f");
+                ImGui::EndTabItem();
+            }
+
+            if (ImGui::BeginTabItem("aim")) {
+                group("target");
+                ImGui::Checkbox("aimbot enabled", &g_aim.enabled);
+
+                bind_row("aim bind", g_aim.key, kBindAim);
+                {
+                    char cur[32];
+                    key_label(g_aim.key, cur, sizeof cur);
+                    int mode = g_aim.key_toggle ? 1 : 0;
+                    if (ImGui::Combo("mode", &mode, "hold\0toggle\0"))
+                        g_aim.key_toggle = (mode == 1);
+                }
+
+                static const char* kBones[] = { "head", "neck", "chest", "pelvis" };
+                static const int kValues[] = { kHead, kNeck, kSpine3, kPelvis };
+                int bone_idx = 0;
+                for (int i = 0; i < 4; ++i) if (kValues[i] == g_aim.bone) bone_idx = i;
+                if (ImGui::Combo("bone", &bone_idx, kBones, 4)) g_aim.bone = kValues[bone_idx];
+
+                group("feel");
+                ImGui::SliderFloat("fov", &g_aim.fov_px, 10.f, 600.f, "%.0f px");
+                ImGui::SliderFloat("smooth", &g_aim.smooth, 1.f, 30.f, "%.1f");
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("1 = instant snap, higher = slower pull");
+                ImGui::SliderFloat("jitter", &g_aim.jitter, 0.f, 4.f, "%.2f");
+                ImGui::SliderFloat("max dist", &g_aim.max_dist_m, 0.f, 400.f, "%.0f m");
+
+                group("human (demo shape)");
+                ImGui::SliderFloat("reaction", &g_aim.reaction_ms, 0.f, 400.f, "%.0f ms");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("0 = off. A human notices before it corrects;\n"
+                                      "150-250 ms is the range that looks like a wrist.");
+                ImGui::SliderFloat("max turn", &g_aim.max_turn_dps, 0.f, 2000.f, "%.0f deg/s");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("0 = off. Caps crosshair speed. A human flick peaks\n"
+                                      "near 700 deg/s; 180 in one tick is a demo signature.");
+
+                group("filters");
+                cb_pair("wall check", &g_aim.visible_only, nullptr, nullptr);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("off (default): aim locks through walls and smoke.\n"
+                                      "on: only pawns you can actually see.");
+                ImGui::Checkbox("rcs (double compensation - leave off)", &g_aim.rcs);
+                ImGui::EndTabItem();
+            }
+
+            if (ImGui::BeginTabItem("trigger")) {
+                group("triggerbot");
+                ImGui::Checkbox("enabled", &g_aim.triggerbot);
+                bind_row("trigger bind", g_aim.trigger_key, kBindTrigger);
+                {
+                    int mode = g_aim.trigger_toggle ? 1 : 0;
+                    if (ImGui::Combo("mode", &mode, "hold\0toggle\0"))
+                        g_aim.trigger_toggle = (mode == 1);
+                }
+                ImGui::SliderFloat("on target", &g_aim.trigger_px, 1.f, 40.f, "%.0f px");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("how close the crosshair must be to the chosen bone");
+                ImGui::SliderInt("delay", &g_aim.trigger_delay_ms, 0, 300, "%d ms");
+                ImGui::SliderInt("jitter", &g_aim.trigger_variance_ms, 0, 200, "%d ms");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("random extra wait per click. A perfect fixed\n"
+                                      "cadence is as readable as an instant snap.");
+                ImGui::SliderInt("hold", &g_aim.trigger_hold_ms, 5, 200, "%d ms");
+
+                group("truth");
+                ImGui::TextWrapped("Triggerbot clicks the left button through SendInput "
+                                   "on its own cadence - it needs the same key held, and "
+                                   "only fires while CS2 has focus.");
+                ImGui::EndTabItem();
+            }
+
+            if (ImGui::BeginTabItem("colors")) {
+                group("palette");
+                ImGui::ColorEdit4("box", g_esp.box_color, ImGuiColorEditFlags_NoInputs);
+                ImGui::ColorEdit4("target", g_esp.target_color, ImGuiColorEditFlags_NoInputs);
+                ImGui::ColorEdit4("skeleton", g_esp.skel_color, ImGuiColorEditFlags_NoInputs);
+                ImGui::ColorEdit4("health", g_esp.health_color, ImGuiColorEditFlags_NoInputs);
+
+                group("presets");
+                if (ImGui::Button("mint", ImVec2(-1.f, 0.f))) {
+                    const float c[4] = { 0.16f, 0.95f, 0.45f, 1.f };
+                    std::memcpy(g_esp.box_color, c, sizeof c);
+                }
+                if (ImGui::Button("cyan", ImVec2(-1.f, 0.f))) {
+                    const float c[4] = { 0.25f, 0.80f, 1.00f, 1.f };
+                    std::memcpy(g_esp.box_color, c, sizeof c);
+                }
+                if (ImGui::Button("violet", ImVec2(-1.f, 0.f))) {
+                    const float c[4] = { 0.66f, 0.45f, 1.00f, 1.f };
+                    std::memcpy(g_esp.box_color, c, sizeof c);
+                }
+                ImGui::EndTabItem();
+            }
+
+            if (ImGui::BeginTabItem("info")) {
+                group("aim solve");
+                ImGui::Text("target %s   dist %.0f px",
+                            g_aim_state.last_index >= 0 ? "locked" : "-",
+                            static_cast<double>(g_aim_state.last_px));
+                ImGui::Text("move %.1f, %.1f count", static_cast<double>(g_aim_state.last_dx),
+                            static_cast<double>(g_aim_state.last_dy));
+                ImGui::TextDisabled("scale %.4f yaw / %.4f pitch per count (%d samples)",
+                                    static_cast<double>(g_aim_state.yaw_per_dx),
+                                    static_cast<double>(g_aim_state.pitch_per_dy),
+                                    g_aim_state.samples);
+
+                group("this frame");
+                ImGui::Text("%d target(s), %d with bones", targets, with_bones);
+                ImGui::Text("%d box(es) drawn, %d visible", drawn, visible_n);
+                ImGui::TextDisabled("observer bit %d (derived %d, controller idx %d)",
+                                    observer_bit, derived_bit, controller_idx);
+                ImGui::TextDisabled("fov %.0f deg - projection follows the scope", fov_deg);
+                if (live && drawn == 0 && targets > 0)
+                    ImGui::TextColored(ImVec4(1.f, 0.66f, 0.22f, 1.f),
+                                       "none on screen - targets are behind you");
+                if (live && targets > 0 && visible_n == 0)
+                    ImGui::TextColored(ImVec4(1.f, 0.66f, 0.22f, 1.f),
+                                       "none in my line of sight - --vis to check");
+
+                group("keys");
+                ImGui::BulletText("f1 / insert - menu");
+                ImGui::BulletText("f2 / end - exit");
+                ImGui::BulletText("mouse4/5 - aim (while enabled)");
+                ImGui::BulletText("aim and trigger only work with cs2 focused");
+
+                group("notes");
+                ImGui::TextWrapped("recoil cam 2.0 matches weapon_recoil_scale. If boxes "
+                                   "still climb while spraying, run --punch and send the rows.");
+                ImGui::EndTabItem();
+            }
+            ImGui::EndTabBar();
+        }
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::TextDisabled("%s   |   %s", overlay.interactive() ? "menu ON - mouse free"
+                                                               : "click-through - f1 for menu",
+                            live ? "tracking" : "idle");
+        ImGui::TextDisabled("f1 menu   esc close   f2 exit");
+    }
+    ImGui::End();
+    ImGui::PopItemWidth();
+    return want_close;
+}
+
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdline, int) {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    g_off = Offsets::load("offsets.cfg");
+    cfgfile::load("plate.cfg", g_esp, g_aim);
+    g_demo = cmdline && wcsstr(cmdline, L"--demo") != nullptr;
+
+    if (cmdline && (wcsstr(cmdline, L"--selftest") || wcsstr(cmdline, L"-t"))) {
+        attach_console();
+        const int rc = run_selftest(g_off, "offsets.cfg");
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--demoaim")) {
+        attach_console();
+        const int rc = run_demoaim(g_aim);
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--probe")) {
+        attach_console();
+        const int rc = run_probe(g_off);
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--bench")) {
+        attach_console();
+        const wchar_t* v = wcsstr(cmdline, L"--bench") + 7;
+        while (*v == L' ') ++v;
+        const int secs = *v >= L'0' && *v <= L'9' ? _wtoi(v) : 5;
+        const int rc = run_bench(g_off, secs);
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--punch")) {
+        attach_console();
+        const wchar_t* v = wcsstr(cmdline, L"--punch") + 7;
+        while (*v == L' ') ++v;
+        const int secs = *v >= L'0' && *v <= L'9' ? _wtoi(v) : 12;
+        const int rc = run_punch(g_off, secs);
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--bitcheck")) {
+        attach_console();
+        const wchar_t* v = wcsstr(cmdline, L"--bitcheck") + 10;
+        while (*v == L' ') ++v;
+        const int secs = (*v >= L'0' && *v <= L'9') ? _wtoi(v) : 30;
+        const int rc = run_bitcheck(g_off, secs);
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--fovprobe")) {
+        attach_console();
+        const wchar_t* v = wcsstr(cmdline, L"--fovprobe") + 10;
+        while (*v == L' ') ++v;
+        const int secs = (*v >= L'0' && *v <= L'9') ? _wtoi(v) : 20;
+        const int rc = run_fovprobe(g_off, secs);
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--playerslot")) {
+        attach_console();
+        const int rc = run_playerslot(g_off);
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--uibench")) {
+        attach_console();
+        const int rc = run_uibench(g_off);
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--espshot")) {
+        attach_console();
+        char path[MAX_PATH] = "esp.raw";
+        if (const wchar_t* q = wcsstr(cmdline, L"--espshot")) {
+            q += 9;
+            while (*q == L' ') ++q;
+            if (*q) WideCharToMultiByte(CP_ACP, 0, q, -1, path, sizeof path - 1, nullptr, nullptr);
+        }
+        const int rc = run_espshot(g_off, path);
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--slots")) {
+        attach_console();
+        const int rc = run_slots(g_off);
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--vis")) {
+        attach_console();
+        const int rc = run_vis(g_off);
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--list")) {
+        attach_console();
+        const int rc = run_list(g_off);
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--diag")) {
+        attach_console();
+        const int rc = run_diag(g_off);
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--verify")) {
+        attach_console();
+        const int rc = run_verify(g_off, "offsets.cfg");
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--redump")) {
+        attach_console();
+        const int rc = run_redump(g_off, "offsets.cfg");
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--bonemap")) {
+        attach_console();
+        const wchar_t* v = wcsstr(cmdline, L"--bonemap") + 10;
+        while (*v == L' ') ++v;
+        char addr[64] = {};
+        WideCharToMultiByte(CP_ACP, 0, v, -1, addr, 63, nullptr, nullptr);
+        const int rc = run_bonemap(g_off, addr);
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--bones")) {
+        attach_console();
+        const wchar_t* v = wcsstr(cmdline, L"--bones") + 7;
+        while (*v == L' ') ++v;
+        char addr[64] = {};
+        WideCharToMultiByte(CP_ACP, 0, v, -1, addr, 63, nullptr, nullptr);
+        const int rc = run_bones(g_off, addr);
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--fields")) {
+        attach_console();
+        const wchar_t* v = wcsstr(cmdline, L"--fields") + 8;
+        while (*v == L' ') ++v;
+        wchar_t win[256] = {};
+        wcsncpy_s(win, v, _TRUNCATE);
+        wchar_t* ctx = nullptr;
+        const wchar_t* a = wcstok_s(win, L" ", &ctx);
+        const wchar_t* b = wcstok_s(nullptr, L" ", &ctx);
+        const wchar_t* c = wcstok_s(nullptr, L" ", &ctx);
+        char addr[64] = {};
+        if (a) WideCharToMultiByte(CP_ACP, 0, a, -1, addr, 63, nullptr, nullptr);
+        const std::uint64_t lo = b ? static_cast<std::uint64_t>(_wcstoui64(b, nullptr, 16)) : 0x300ull;
+        const std::uint64_t hi = c ? static_cast<std::uint64_t>(_wcstoui64(c, nullptr, 16)) : 0x400ull;
+        const int rc = run_fields(addr, lo, hi);
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--layout")) {
+        attach_console();
+        const wchar_t* v = wcsstr(cmdline, L"--layout") + 8;
+        while (*v == L' ') ++v;
+        std::uintptr_t lo = static_cast<std::uintptr_t>(_wcstoui64(v, nullptr, 16));
+        if (!lo) lo = g_off.dwEntityList;
+        const int rc = run_layout(g_off, lo);
+        std::fflush(stdout);
+        return rc;
+    }
+
+
+    if (cmdline && wcsstr(cmdline, L"--entdump")) {
+        attach_console();
+        const wchar_t* v = wcsstr(cmdline, L"--entdump") + 9;
+        while (*v == L' ') ++v;
+        const std::uintptr_t listOff = static_cast<std::uintptr_t>(_wcstoui64(v, nullptr, 16));
+        const int rc = run_entdump(g_off, listOff);
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--calibrate")) {
+        attach_console();
+        Process cp;
+        if (!cp.attach(L"cs2.exe")) { std::printf("calibrate: cs2.exe not running\n"); std::fflush(stdout); return 1; }
+        const bool ok = autocalibrate(cp, g_off, true);
+        std::printf("calibrate: %s\n", ok ? "resolved" : "failed");
+        std::fflush(stdout);
+        return ok ? 0 : 2;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--names")) {
+        attach_console();
+        const int rc = run_names(g_off);
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--dump16")) {
+        attach_console();
+        const wchar_t* v = wcsstr(cmdline, L"--dump16") + 8;
+        while (*v == L' ') ++v;
+        const std::uintptr_t lo = static_cast<std::uintptr_t>(_wcstoui64(v, nullptr, 16));
+        const wchar_t* comma = wcschr(v, L',');
+        const int cs = comma ? static_cast<int>(_wcstoui64(comma + 1, nullptr, 10)) : 16;
+        const wchar_t* comma2 = comma ? wcschr(comma + 1, L',') : nullptr;
+        const int lim = comma2 ? static_cast<int>(_wcstoui64(comma2 + 1, nullptr, 10)) : 60;
+        const int rc = run_dump16(g_off, lo, cs, lim);
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--finds")) {
+        attach_console();
+        const wchar_t* v = wcsstr(cmdline, L"--finds") + 7;
+        while (*v == L' ') ++v;
+        char want[64] = "player";
+        if (*v) WideCharToMultiByte(CP_UTF8, 0, v, -1, want, 63, nullptr, nullptr);
+        for (int i = static_cast<int>(std::strlen(want)) - 1; i >= 0; --i) {
+            if (want[i] == ' ' || want[i] == '\t') want[i] = 0; else break;
+        }
+        const int rc = run_finds(g_off, want);
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--findlife")) {
+        attach_console();
+        const wchar_t* v = wcsstr(cmdline, L"--findlife") + 10;
+        while (*v == L' ') ++v;
+        int hp = 100, team = 2;
+        if (*v) { hp = static_cast<int>(_wcstoui64(v, nullptr, 10)); }
+        const wchar_t* w = wcschr(v, L',');
+        if (w) team = static_cast<int>(_wcstoui64(w + 1, nullptr, 10));
+        const int rc = run_findlife(g_off, hp, team);
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--findplayer")) {
+        attach_console();
+        const int rc = run_findplayer(g_off);
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--huntdata")) {
+        attach_console();
+        const int rc = run_huntlist(g_off, true);
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--hunt")) {
+        attach_console();
+        const int rc = run_huntlist(g_off, false);
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--sweep")) {
+        attach_console();
+        const wchar_t* v = wcsstr(cmdline, L"--sweep") + 7;
+        while (*v == L' ') ++v;
+        std::uintptr_t lo = static_cast<std::uintptr_t>(_wcstoui64(v, nullptr, 16));
+        if (!lo) lo = g_off.dwEntityList;
+        const int rc = run_sweep(g_off, lo);
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--pawnprobe")) {
+        attach_console();
+        const wchar_t* v = wcsstr(cmdline, L"--pawnprobe") + 11;
+        while (*v == L' ') ++v;
+        std::uintptr_t lo = static_cast<std::uintptr_t>(_wcstoui64(v, nullptr, 16));
+        if (!lo) lo = g_off.dwEntityList;
+        const int rc = run_pawnprobe(g_off, lo);
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--watch")) {
+        attach_console();
+        const wchar_t* v = wcsstr(cmdline, L"--watch") + 7;
+        while (*v == L' ') ++v;
+        std::uintptr_t lo = static_cast<std::uintptr_t>(_wcstoui64(v, nullptr, 16));
+        if (!lo) lo = g_off.dwEntityList;
+        int seconds = 900;
+        if (const wchar_t* comma = wcschr(v, L',')) seconds = static_cast<int>(_wcstoui64(comma + 1, nullptr, 10));
+        const int rc = run_watch(g_off, lo, seconds);
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--scan2")) {
+        attach_console();
+        const wchar_t* v = wcsstr(cmdline, L"--scan2") + 7;
+        while (*v == L' ') ++v;
+        const int rc = run_scan2(g_off, static_cast<std::uintptr_t>(_wcstoui64(v, nullptr, 16)));
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--xrefs")) {
+        attach_console();
+        const int rc = run_xrefs(g_off);
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--ents")) {
+        attach_console();
+        const wchar_t* v = wcsstr(cmdline, L"--ents") + 6;
+        while (*v == L' ') ++v;
+        const int rc = run_ents(g_off, static_cast<std::uintptr_t>(_wcstoui64(v, nullptr, 16)));
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--inspect")) {
+        attach_console();
+        const wchar_t* v = wcsstr(cmdline, L"--inspect") + 9;
+        while (*v == L' ') ++v;
+        const int rc = run_inspect(g_off, _wcstoui64(v, nullptr, 16));
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--findpawn")) {
+        attach_console();
+        const int rc = run_findpawn(g_off);
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--resolve")) {
+        attach_console();
+        const int rc = run_resolve(g_off);
+        std::fflush(stdout);
+        return rc;
+    }
+
+    if (cmdline && wcsstr(cmdline, L"--schema")) {
+        attach_console();
+        std::string path;
+        if (const wchar_t* q = wcsstr(cmdline, L"--dll")) {
+            int argc = 0;
+            LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+            for (int i = 0; argv && i + 1 < argc; ++i) {
+                if (_wcsicmp(argv[i], L"--dll") == 0) {
+                    char buf[MAX_PATH * 2]{};
+                    WideCharToMultiByte(CP_ACP, 0, argv[i + 1], -1, buf, sizeof buf - 1, nullptr, nullptr);
+                    path = buf;
+                }
+            }
+            if (argv) LocalFree(argv);
+            (void)q;
+        }
+        const int rc = run_schema(path.empty() ? nullptr : path.c_str());
+        std::fflush(stdout);
+        return rc;
+    }
+
+    const int sw = GetSystemMetrics(SM_CXSCREEN);
+    const int sh = GetSystemMetrics(SM_CYSCREEN);
+
+    Overlay overlay;
+    if (!overlay.create(sw, sh, L"")) {
+        attach_console();
+        std::printf("overlay create failed\n");
+        std::fflush(stdout);
+        return 1;
+    }
+
+    ensure_session();
+
+    std::thread aim_thread([&] {
+        int ticks = 0;
+        std::uint64_t last_scan = 0;
+        while (g_run.load()) {
+            if (++ticks % 1000 == 0) ensure_session();
+            if (auto g = current_game()) {
+                if (g->ok()) {
+                    // The entity walk lives here, not on the render thread. It is
+                    // a few thousand reads and doing it inline is exactly what
+                    // made the ESP hitch and lose bodies for a beat. 200 ms is
+                    // plenty: spawns and deaths are visible well inside that.
+                    const std::uint64_t now = GetTickCount64();
+                    if (now - last_scan > 200) {
+                        last_scan = now;
+                        g->scan_slice();
+                    }
+                    if (!g_menu_open.load()) {
+                        aim_tick(*g, g_aim,
+                                 static_cast<float>(GetSystemMetrics(SM_CXSCREEN)),
+                                 static_cast<float>(GetSystemMetrics(SM_CYSCREEN)),
+                                 g_aim_state);
+                    }
+                }
+            }
+            // The solve is cheap; the mouse is not. 4ms is ~250 Hz, past the
+            // point where Windows coalesces the moves and well past human
+            // smoothing at smooth >= 2.
+            Sleep(static_cast<DWORD>(g_aim.tick_ms < 1 ? 1 : g_aim.tick_ms));
+        }
+    });
+
+    overlay.run([&](ImDrawList* dl, float w, float h) {
+        const std::shared_ptr<Game> game = current_game();
+        const bool live = game && game->ok();
+        g_menu_open = overlay.interactive();
+
+        int targets = 0;
+        int with_bones = 0;
+        int visible_n = 0;
+        int drawn = 0;
+        int observer_bit = -1;
+        int derived_bit = -1;
+        int controller_idx = 0;
+        float fov_deg = 90.f;
+
+        if (live) {
+            std::uintptr_t pawn = 0;
+            int team = 0;
+            if (game->local_player(pawn, team)) {
+                const std::vector<Entity> ents = game->snapshot(team, pawn);
+                targets = static_cast<int>(ents.size());
+                for (const Entity& e : ents) {
+                    if (e.bone_ok[kHead]) ++with_bones;
+                    if (e.visible) ++visible_n;
+                }
+                observer_bit = game->player_slot();
+                derived_bit = game->derived_slot();
+                controller_idx = game->viewer_slot();
+
+                Cam cam = game->camera(pawn, g_esp.recoil_cam);
+                fov_deg = cam.fov;
+                cam.use_matrix = false;   // eye-angle projection; see matrix_validates
+                drawn = draw_esp(dl, ents, cam, g_esp, w, h, g_aim_state.target_index);
+            }
+        } else if (g_demo) {
+            std::vector<Entity> ents;
+            Mat4 vm{};
+            Vec3 eye{};
+            make_demo_scene(ents, vm, eye, w / h);
+            Cam cam;
+            cam.eye = eye;
+            cam.vm = vm;
+            cam.use_matrix = true;
+            drawn = draw_esp(dl, ents, cam, g_esp, w, h, -1);
+        }
+
+        // A capture only makes sense while the panel is up: closing it must not
+        // leave the overlay waiting to eat the next key pressed in game.
+        if (!overlay.interactive()) g_bind_capture = kBindNone;
+
+        // Bind capture lives on the render thread: the panel only asks which
+        // binding is armed, the next key or button pressed fills it in. ESC
+        // abandons the capture instead of assigning escape.
+        if (g_bind_capture != kBindNone) {
+            const int vk = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) ? VK_ESCAPE
+                                                                  : poll_any_key(g_bind_armed_at);
+            if (vk == VK_ESCAPE) {
+                g_bind_capture = kBindNone;
+            } else if (vk) {
+                if (g_bind_capture == kBindAim) g_aim.key = vk;
+                else if (g_bind_capture == kBindTrigger) g_aim.trigger_key = vk;
+                g_bind_capture = kBindNone;
+            }
+        }
+
+        // The panel only exists while the menu is open. Closed means gone: no
+        // window, no ImGui work, just the ESP - which is also the cheapest frame
+        // this overlay can draw.
+        if (overlay.interactive()) {
+            if (draw_panel(overlay, live, targets, with_bones, drawn, visible_n,
+                           observer_bit, derived_bit, controller_idx, fov_deg))
+                overlay.set_interactive(false);
+        }
+
+        // Nothing painted and no menu: let the overlay drop to a probe rate.
+        overlay.set_idle(drawn == 0 && !g_demo && !overlay.interactive());
+    });
+
+    g_run = false;
+    if (aim_thread.joinable()) aim_thread.join();
+    cfgfile::save("plate.cfg", g_esp, g_aim);
+    return 0;
+}

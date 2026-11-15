@@ -1,0 +1,655 @@
+#pragma once
+#include "offsets.hpp"
+#include "mem.hpp"
+#include "math.hpp"
+#include "game.hpp"
+#include "aim.hpp"
+#include "esp.hpp"
+#include "cfgfile.hpp"
+#include "demo.hpp"
+#include <cstdio>
+#include <cmath>
+#include <vector>
+#include <windows.h>
+
+// Runs without touching the game. Proves the maths and, if cs2.exe is up,
+// proves the offset chain end to end.
+inline int run_selftest(const Offsets& off, const char* cfg_path) {
+    // Unbuffered: a crash halfway through must still show which assert it died
+    // on. Buffered stdout loses the whole run when the process faults.
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    int fails = 0;
+    auto check = [&](bool ok, const char* name, const char* detail) {
+        std::printf("  [%s] %-36s %s\n", ok ? "PASS" : "FAIL", name, detail ? detail : "");
+        if (!ok) ++fails;
+    };
+    auto close_enough = [](float a, float b, float tol) { return std::fabs(a - b) <= tol; };
+
+    std::printf("plate selftest\n");
+    std::printf("  cfg: %s\n\n", cfg_path);
+
+    // ---- projection ----
+    {
+        Mat4 vm{};
+        vm.m[0][0] = 1.f; vm.m[1][1] = 1.f; vm.m[2][2] = 1.f; vm.m[3][3] = 1.f;
+        Vec2 out{};
+        check(world_to_screen(vm, { 0.f, 0.f, 1.f }, out, 1920.f, 1080.f)
+              && close_enough(out.x, 960.f, 0.5f) && close_enough(out.y, 540.f, 0.5f), "world_to_screen centre", "");
+    }
+    {
+        Vec2 out{};
+        Mat4 behind{};
+        behind.m[0][0] = 1.f;
+        behind.m[1][1] = 1.f;
+        behind.m[3][2] = 1.f;   // w = z
+        check(!world_to_screen(behind, { 0.f, 0.f, -1.f }, out, 1920.f, 1080.f), "world_to_screen rejects behind", "");
+    }
+    {
+        Mat4 vm = demo_view(16.f / 9.f);
+        Vec2 out{};
+        check(world_to_screen(vm, { 250.f, 0.f, 0.f }, out, 1920.f, 1080.f)
+              && close_enough(out.x, 960.f, 1.f) && close_enough(out.y, 540.f, 1.f), "demo camera centres forward", "");
+    }
+
+    // ---- angles ----
+    check(close_enough(angles_from_dir({ 1.f, 0.f, 0.f }).x, 0.f, 0.01f), "angles_from_dir +X pitch 0", "");
+    check(close_enough(angles_from_dir({ 0.f, 1.f, 0.f }).y, 90.f, 0.01f), "angles_from_dir +Y = 90 yaw", "");
+    check(angles_from_dir({ 0.f, 0.f, 1.f }).x < -89.9f, "angles_from_dir up = negative pitch", "");
+    check(close_enough(normalize_deg(190.f), -170.f, 0.01f), "normalize_deg wraps", "");
+    check(close_enough(units_to_metres(100.f), 1.905f, 0.001f), "units_to_metres", "");
+
+    // ---- aim solver, exact geometry ----
+    // deg_per_count = sens 1.6 * m_yaw 0.022 = 0.0352
+    const auto demo_cam = [] {
+        Cam c;
+        c.vm = demo_view(16.f / 9.f);
+        c.use_matrix = true;
+        c.eye = { 0.f, 0.f, 0.f };
+        c.angles = { 0.f, 0.f, 0.f };
+        return c;
+    };
+    {
+        AimCfg cfg;
+        cfg.sensitivity = 1.6f;
+        cfg.yaw = 0.022f;
+        cfg.smooth = 1.f;
+        cfg.rcs = false;
+        cfg.fov_px = 2000.f;
+
+        AimInput in;
+        in.cam = demo_cam();
+
+        Entity e;
+        e.bone_ok[kHead] = true;
+        e.bones[kHead] = { 220.f, 0.f, 50.f };
+        in.ents.push_back(e);
+
+        const AimResult r = compute_move(in, cfg, 1920.f, 1080.f);
+        // pitch = -atan2(50,220) = -12.8047 deg -> -364 counts, yaw 0 -> 0
+        check(r.hit && r.dx == 0 && r.dy >= -365 && r.dy <= -363, "aim solve pitch-only", "expect dy -364, dx 0");
+    }
+    {
+        AimCfg cfg;
+        cfg.sensitivity = 1.6f;
+        cfg.yaw = 0.022f;
+        cfg.smooth = 1.f;
+        cfg.rcs = false;
+        cfg.fov_px = 2000.f;
+
+        AimInput in;
+        in.cam = demo_cam();
+
+        Entity e;
+        e.bone_ok[kHead] = true;
+        e.bones[kHead] = { 220.f, 220.f, 0.f };
+        in.ents.push_back(e);
+
+        const AimResult r = compute_move(in, cfg, 1920.f, 1080.f);
+        // Target at +45 yaw sits to the LEFT (yaw grows counter-clockwise), and
+        // mouse right decreases yaw, so the counts are negative.
+        check(r.hit && r.dx >= -1279 && r.dx <= -1277 && r.dy == 0, "aim solve yaw-only", "expect dx -1278, dy 0");
+    }
+    {
+        AimCfg cfg;
+        cfg.fov_px = 2000.f;
+        cfg.smooth = 1.f;
+        cfg.rcs = false;
+
+        AimInput in;
+        in.cam = demo_cam();
+
+        Entity e;
+        e.bone_ok[kHead] = true;
+        e.bones[kHead] = { 220.f, 220.f, 0.f };
+        in.ents.push_back(e);
+
+        // A measured scale overrides the cfg entirely. 0.05 deg/count with a
+        // positive relation means this game turned the other way from the
+        // default convention, and the solver has to follow the measurement.
+        const AimResult r = compute_move(in, cfg, 1920.f, 1080.f, 0.05f, 0.05f);
+        check(r.hit && r.dx >= 899 && r.dx <= 901, "aim follows measured scale", "expect dx 900");
+    }
+    {
+        AimCfg cfg;
+        cfg.sensitivity = 1.6f;
+        cfg.yaw = 0.022f;
+        cfg.smooth = 1.f;
+        cfg.rcs = true;
+        cfg.rcs_scale = 2.f;
+        cfg.fov_px = 2000.f;
+
+        AimInput plain;
+        plain.cam = demo_cam();
+        Entity e;
+        e.bone_ok[kHead] = true;
+        e.bones[kHead] = { 220.f, 0.f, 50.f };
+        plain.ents.push_back(e);
+
+        AimInput punched = plain;
+        punched.punch = { 1.f, 0.f, 0.f };   // 1 deg pitch -> 2 deg compensation
+
+        const int base = compute_move(plain, cfg, 1920.f, 1080.f).dy;
+        const int comp = compute_move(punched, cfg, 1920.f, 1080.f).dy;
+        // 2 deg / 0.0352 = 56.8 counts, aiming further up
+        check(comp - base >= -58 && comp - base <= -56, "aim rcs compensation", "expect ~-57 counts");
+    }
+    {
+        AimCfg cfg;
+        cfg.fov_px = 40.f;
+        AimInput in;
+        in.cam = demo_cam();
+
+        Entity e;
+        e.bone_ok[kHead] = true;
+        e.bones[kHead] = { -220.f, 0.f, 50.f };   // behind the camera
+        in.ents.push_back(e);
+
+        check(!compute_move(in, cfg, 1920.f, 1080.f).hit, "aim ignores targets behind", "");
+    }
+
+    // ---- humaniser: turn ceiling ----
+    {
+        // 1000 counts at 0.022 deg/count is 22 degrees. A 5 degree budget must
+        // cut it to the counts that buy exactly 5 degrees, keep the sign, and
+        // leave anything already inside the budget untouched.
+        const float big = aimx::cap_turn(1000.f, 0.022f, 5.f);
+        const float rev = aimx::cap_turn(-1000.f, 0.022f, 5.f);
+        const float tiny = aimx::cap_turn(100.f, 0.022f, 5.f);
+        check(close_enough(big, 227.2727f, 0.5f) && close_enough(rev, -227.2727f, 0.5f) &&
+              close_enough(tiny, 100.f, 0.001f),
+              "turn cap limits degrees, not counts", "");
+
+        check(close_enough(aimx::cap_turn(1000.f, 0.022f, 0.f), 1000.f, 0.001f),
+              "turn cap disabled by zero budget", "");
+    }
+
+    // ---- bind hold / toggle ----
+    // The panel lets any key or mouse button be the aim bind, in hold or toggle
+    // mode. Hold must follow the key; toggle must flip once per press, and a key
+    // held down must not keep flipping.
+    {
+        bool latched = false, was_down = false;
+        const bool h0 = bind_latch(false, false, latched, was_down);
+        const bool h1 = bind_latch(true, false, latched, was_down);
+        const bool h2 = bind_latch(false, false, latched, was_down);
+        check(!h0 && h1 && !h2, "bind hold follows the key", "");
+
+        latched = false; was_down = false;
+        const bool t0 = bind_latch(true, true, latched, was_down);    // press -> on
+        const bool t1 = bind_latch(true, true, latched, was_down);    // held -> still on
+        const bool t2 = bind_latch(false, true, latched, was_down);   // release -> stays on
+        const bool t3 = bind_latch(true, true, latched, was_down);    // press -> off
+        const bool t4 = bind_latch(true, true, latched, was_down);    // held
+        const bool t5 = bind_latch(false, true, latched, was_down);   // release -> stays off
+        check(t0 && t1 && t2 && !t3 && !t4 && !t5, "bind toggle flips on press only", "");
+    }
+
+    // ---- box width: body proportions, not a screen-space coincidence ----
+    {
+        // 17 units of shoulder span at 2 px/unit on a 180 px body -> 66.3 px,
+        // comfortably inside [0.26, 0.78] x height.
+        const float mid = espx::box_width(17.f, 2.f, 180.f);
+        check(close_enough(mid, 66.3f, 0.5f), "box width tracks the shoulders", "");
+
+        // Same span, same scale, twice as tall: the ratio stays, because both
+        // inputs come from the body rather than from where it happens to be.
+        const float tall = espx::box_width(17.f, 4.f, 360.f);
+        check(close_enough(tall, 132.6f, 0.5f), "box width scales with the body", "");
+
+        // Clamp and fallback: a nonsense span must not produce a nonsense box.
+        check(close_enough(espx::box_width(0.f, 2.f, 180.f), 82.8f, 0.5f),
+              "box width falls back without shoulders", "");
+        check(close_enough(espx::box_width(200.f, 2.f, 180.f), 82.8f, 0.5f),
+              "box width rejects a nonsense span", "");
+        check(close_enough(espx::box_width(17.f, 20.f, 180.f), 140.4f, 0.5f),
+              "box width clamps wide", "");
+    }
+
+    // ---- temporal smoothing ----
+    {
+        // dt/(tau+dt): frame-rate independent, so one tau behaves the same at
+        // 30 fps and at 240 instead of depending on how fast the panel redraws.
+        check(close_enough(espx::blend_alpha(16, 60), 16.f / 76.f, 1e-4f),
+              "smoothing weight is frame-rate independent", "16 ms into a 60 ms tau");
+        check(close_enough(espx::blend_alpha(0, 60), 0.f, 1e-6f),
+              "smoothing ignores a zero frame gap", "");
+        check(close_enough(espx::blend_alpha(16, 0), 0.f, 1e-6f),
+              "smoothing off means no weight", "");
+
+        // A step input must converge without ever overshooting: an EMA that
+        // overshoots would read as the box bouncing past a player who stopped.
+        float v = 0.f;
+        const float k = espx::blend_alpha(16, 60);
+        bool sane = true;
+        for (int i = 0; i < 60; ++i) {
+            v += (100.f - v) * k;
+            if (v < -0.001f || v > 100.001f) sane = false;
+        }
+        check(sane && v > 99.f, "smoothing converges without overshoot", "");
+
+        // Where the tau lands: full strength standing, a fraction of it moving.
+        check(close_enough(espx::tau_for(0.f, 60.f), 60.f, 1e-3f),
+              "still body keeps the full filter", "");
+        check(close_enough(espx::tau_for(espx::kSprintUnits, 60.f), 7.2f, 1e-2f),
+              "sprint collapses the filter to ~12%", "");
+        check(close_enough(espx::tau_for(5000.f, 60.f), 7.2f, 1e-2f),
+              "filter does not go negative on a snap", "");
+        check(close_enough(espx::tau_for(0.f, 0.f), 0.f, 1e-6f),
+              "smooth 0 means no filtering at all", "");
+
+        // The lag claim, simulated: a body crossing at 320 units/s, sampled at
+        // 60 fps, filtered at 60 ms fixed versus the adaptive tau. Steady-state
+        // error is `speed * tau`, so this is the whole argument in two numbers.
+        {
+            const float spd = espx::kSprintUnits;
+            const float dtms = 16.f;
+            auto lag = [&](float tau) {
+                float target = 0.f, drawn = 0.f;
+                const float k = espx::blend_alpha(static_cast<std::uint64_t>(dtms), tau);
+                for (int i = 0; i < 400; ++i) {
+                    target += spd * dtms / 1000.f;
+                    drawn += (target - drawn) * k;
+                }
+                return target - drawn;
+            };
+            const float adaptive = lag(espx::tau_for(spd, 60.f));
+            const float fixed = lag(60.f);
+            // 320 u/s x 7.2 ms = 2.3 units (about 4 cm). Fixed 60 ms = 19.2 units.
+            check(adaptive < 4.f && adaptive < fixed * 0.25f,
+                  "adaptive filter tracks a sprint without lag", "");
+        }
+
+        // A slot is per entity index: two bodies 50 slots apart must not share state.
+        espx::EspSmooth st;
+        st.get(7).head = Vec3{ 1.f, 2.f, 3.f };
+        st.get(57).head = Vec3{ 9.f, 9.f, 9.f };
+        check(st.get(7).head.x == 1.f && st.get(57).head.x == 9.f,
+              "smoothing state is per body", "");
+
+        // Indices that collide mod 64 must not share a slot either, or one body
+        // resets the other's state every frame and neither ever smooths.
+        espx::EspSmooth col;
+        col.get(7).head = Vec3{ 1.f, 0.f, 0.f };
+        col.get(71).head = Vec3{ 2.f, 0.f, 0.f };
+        check(col.get(7).head.x == 1.f && col.get(71).head.x == 2.f,
+              "colliding indices get separate slots", "");
+
+        // What "much smoother" means as a number: feed a standing body i.i.d.
+        // per-frame noise (the netcode jitter + idle animation a still player
+        // actually produces) and compare frame-to-frame motion at the output.
+        // Deterministic LCG, so the number is the same every run.
+        {
+            std::uint32_t seed = 12345u;
+            const auto rnd = [&]() {
+                seed = seed * 1664525u + 1013904223u;
+                return static_cast<float>((seed >> 8) & 0xFFFFu) / 65535.f - 0.5f;
+            };
+            const float kk = espx::blend_alpha(16, EspCfg{}.smooth_ms);
+            float prev_raw = 0.f, prev_sm = 0.f;
+            float raw_sum = 0.f, sm_sum = 0.f;
+            for (int i = 0; i < 400; ++i) {
+                const float n = rnd() * 2.f;            // +-1 unit, one frame
+                const float sm = prev_sm + (n - prev_sm) * kk;
+                if (i > 0) {
+                    raw_sum += std::fabs(n - prev_raw);
+                    sm_sum += std::fabs(sm - prev_sm);
+                }
+                prev_raw = n;
+                prev_sm = sm;
+            }
+            const float ratio = sm_sum / raw_sum;
+            check(ratio > 0.f && ratio < 0.5f, "smoothing halves frame-to-frame motion",
+                  "output/input motion ratio");
+        }
+    }
+
+    // ---- eye-angle projection (no view matrix needed) ----
+    {
+        Vec2 out{};
+        const bool centre = project_euler({ 0.f, 0.f, 0.f }, { 0.f, 0.f, 0.f },
+                                          { 500.f, 0.f, 0.f }, out, 1920.f, 1080.f);
+        check(centre && close_enough(out.x, 960.f, 0.5f) && close_enough(out.y, 540.f, 0.5f),
+              "euler projection centres forward", "");
+
+        Vec2 right{};
+        const bool sided = project_euler({ 0.f, 0.f, 0.f }, { 0.f, 0.f, 0.f },
+                                         { 500.f, -100.f, 0.f }, right, 1920.f, 1080.f);
+        check(sided && right.x > 960.f && close_enough(right.y, 540.f, 0.5f),
+              "euler projection puts -Y on the right", "");
+
+        Vec2 left{};
+        const bool lefted = project_euler({ 0.f, 0.f, 0.f }, { 0.f, 0.f, 0.f },
+                                          { 500.f, 100.f, 0.f }, left, 1920.f, 1080.f);
+        check(lefted && left.x < 960.f, "euler projection puts +Y on the left", "");
+
+        Vec2 above{};
+        const bool lifted = project_euler({ 0.f, 0.f, 0.f }, { 0.f, 0.f, 0.f },
+                                          { 500.f, 0.f, 100.f }, above, 1920.f, 1080.f);
+        check(lifted && above.y < 540.f && close_enough(above.x, 960.f, 0.5f),
+              "euler projection puts +Z above", "");
+
+        Vec2 behind{};
+        check(!project_euler({ 0.f, 0.f, 0.f }, { 0.f, 0.f, 0.f },
+                             { -500.f, 0.f, 0.f }, behind, 1920.f, 1080.f),
+              "euler projection rejects behind", "");
+
+        // yaw 90 must put a target on -X straight ahead
+        Vec2 turned{};
+        const bool yawed = project_euler({ 0.f, 0.f, 0.f }, { 0.f, 90.f, 0.f },
+                                         { 0.f, 500.f, 0.f }, turned, 1920.f, 1080.f);
+        check(yawed && close_enough(turned.x, 960.f, 0.5f) && close_enough(turned.y, 540.f, 0.5f),
+              "euler projection follows yaw", "");
+
+        // Scoping narrows the field of view, so the same body must occupy more
+        // pixels. 90 -> 40 degrees is 1/tan(20 deg) = 2.747x wider; anything on
+        // screen that does not scale like this is a projection that ignores zoom.
+        Vec2 wide{}, narrow{};
+        const Vec3 limb{ 500.f, -100.f, 100.f };
+        const bool w_ok = project_euler({ 0.f, 0.f, 0.f }, { 0.f, 0.f, 0.f },
+                                        limb, wide, 1920.f, 1080.f, 90.f);
+        const bool n_ok = project_euler({ 0.f, 0.f, 0.f }, { 0.f, 0.f, 0.f },
+                                        limb, narrow, 1920.f, 1080.f, 40.f);
+        const float want = std::tan(45.f * kDeg2Rad) / std::tan(20.f * kDeg2Rad);
+        const float got = (narrow.x - 960.f) / (wide.x - 960.f);
+        check(w_ok && n_ok && close_enough(got, want, 0.02f),
+              "euler projection scales with fov (zoom)", "");
+
+        // A bad fov read must not blow the screen up: it falls back to 90.
+        Vec2 sane{}, junk{};
+        project_euler({ 0.f, 0.f, 0.f }, { 0.f, 0.f, 0.f }, limb, sane, 1920.f, 1080.f, 90.f);
+        const bool j_ok = project_euler({ 0.f, 0.f, 0.f }, { 0.f, 0.f, 0.f },
+                                        limb, junk, 1920.f, 1080.f, 0.0001f);
+        check(j_ok && close_enough(junk.x, sane.x, 0.01f),
+              "euler projection clamps a bad fov", "");
+    }
+
+    // ---- view-matrix validation ----
+    // The all-zero 4x4 maps every point to the screen centre, so the old
+    // eye-at-centre test accepted it and every box landed on one pixel.
+    {
+        const Mat4 zero{};
+        check(!matrix_validates(zero, { 0.f, 0.f, 0.f }, { 0.f, 0.f, 0.f }, 1920.f, 1080.f),
+              "degenerate matrix rejected", "all-zero must not validate");
+
+        const Mat4 good = demo_view(16.f / 9.f);
+        check(matrix_validates(good, { 0.f, 0.f, 0.f }, { 0.f, 0.f, 0.f }, 1920.f, 1080.f),
+              "real view matrix accepted", "demo camera at origin, yaw 0");
+
+        // Same matrix, but a point 60 units right must not land on the same pixel.
+        Vec2 a{}, b{};
+        const bool ok = world_to_screen(good, { 100.f, 0.f, 0.f }, a, 1920.f, 1080.f) &&
+                        world_to_screen(good, { 100.f, -60.f, 0.f }, b, 1920.f, 1080.f);
+        check(ok && std::fabs(b.x - a.x) > 100.f, "matrix spreads sideways points", "");
+    }
+
+    // ---- draw path (no window, no backend) ----
+    // Proves the ESP actually emits geometry for a body it can see, which is
+    // the half of "does it work" that maths assertions miss.
+    {
+        ImGuiContext* ctx = ImGui::CreateContext();
+        ImGuiIO& io = ImGui::GetIO();
+        io.DisplaySize = ImVec2(1920.f, 1080.f);
+        io.DeltaTime = 1.f / 60.f;
+        io.Fonts->AddFontDefault();
+        io.Fonts->Build();
+        ImGui::NewFrame();
+
+        int verts = 0;
+        int euler_verts = 0;
+        {
+            std::vector<Entity> ents;
+            Mat4 vm{};
+            Vec3 eye{};
+            make_demo_scene(ents, vm, eye, 16.f / 9.f);
+
+            EspCfg cfg;
+            Cam cam;
+            cam.eye = eye;
+            cam.vm = vm;
+            cam.use_matrix = true;
+            ImDrawList* dl = ImGui::GetBackgroundDrawList();
+            draw_esp(dl, ents, cam, cfg, 1920.f, 1080.f);
+            verts = dl->VtxBuffer.Size;
+
+            // Same scene through the eye-angle projector: if the matrix anchor
+            // ever goes stale this path carries the ESP, so it must emit too.
+            Cam euler;
+            euler.eye = eye;
+            euler.angles = { 0.f, 0.f, 0.f };
+            ImDrawList* dl2 = ImGui::GetBackgroundDrawList();
+            const int before = dl2->VtxBuffer.Size;
+            draw_esp(dl2, ents, euler, cfg, 1920.f, 1080.f);
+            euler_verts = dl2->VtxBuffer.Size - before;
+        }
+
+        // Everything below draws, so it has to run while the ImGui context is
+        // still alive: GetBackgroundDrawList() after DestroyContext hands back a
+        // dangling list, and the first version of these tests faulted on it.
+        char buf[64];
+
+        // ---- skeleton correctness ----
+        // A chain drawn as one polyline must produce far fewer vertices than the
+        // same chain as N rimmed segments, because ImGui's AA path only builds
+        // the outline once per polyline instead of once per line.
+        {
+            std::vector<Entity> ents;
+            Mat4 vm{};
+            Vec3 eye{};
+            make_demo_scene(ents, vm, eye, 16.f / 9.f);
+
+            Cam cam;
+            cam.eye = eye;
+            cam.angles = { 0.f, 0.f, 0.f };
+            cam.use_matrix = false;   // eye-angle path, the one that ships
+
+            EspCfg skel;
+            skel.box = false;
+            skel.health = false;
+            skel.hp_text = false;
+            skel.distance = false;
+            skel.head_dot = false;
+            skel.skeleton = true;
+            skel.skel_joints = false;
+            skel.offscreen = false;
+
+            ImDrawList* dl = ImGui::GetBackgroundDrawList();
+            const int before = dl->VtxBuffer.Size;
+            const int drawn = draw_esp(dl, ents, cam, skel, 1920.f, 1080.f);
+            const int skel_verts = dl->VtxBuffer.Size - before;
+
+            std::snprintf(buf, sizeof buf, "%d bodies, %d vertices", drawn, skel_verts);
+            check(drawn == 3 && skel_verts > 0, "skeleton draws every body", buf);
+
+            // No vertex may land absurdly outside the frame. One joint flipped by
+            // the near plane used to produce a line across the whole monitor.
+            float worst = 0.f;
+            for (int i = before; i < dl->VtxBuffer.Size; ++i) {
+                const ImVec2& p = dl->VtxBuffer[i].pos;
+                worst = std::max(worst, std::max(-p.x, p.x - 1920.f));
+                worst = std::max(worst, std::max(-p.y, p.y - 1080.f));
+            }
+            std::snprintf(buf, sizeof buf, "worst %.0f px outside", worst);
+            check(worst < 900.f, "skeleton never spikes off screen", buf);
+        }
+
+        // ---- off-screen indicator ----
+        // Camera turned away from the body: no box is possible, and the edge
+        // arrow is the only thing that should emit.
+        {
+            std::vector<Entity> ents;
+            Mat4 vm{};
+            Vec3 eye{};
+            make_demo_scene(ents, vm, eye, 16.f / 9.f);
+
+            Cam back;
+            back.eye = eye;
+            back.angles = { 0.f, 180.f, 0.f };
+
+            EspCfg no_arrow;
+            no_arrow.offscreen = false;
+            EspCfg with_arrow = no_arrow;
+            with_arrow.offscreen = true;
+
+            ImDrawList* dl = ImGui::GetBackgroundDrawList();
+            const int b0 = dl->VtxBuffer.Size;
+            const int d0 = draw_esp(dl, ents, back, no_arrow, 1920.f, 1080.f);
+            const int v0 = dl->VtxBuffer.Size - b0;
+
+            const int b1 = dl->VtxBuffer.Size;
+            const int d1 = draw_esp(dl, ents, back, with_arrow, 1920.f, 1080.f);
+            const int v1 = dl->VtxBuffer.Size - b1;
+
+            std::snprintf(buf, sizeof buf, "%d arrows, %d vertices", d1, v1);
+            check(d0 == 0 && v0 == 0 && v1 > 0, "off-screen arrows for unseen bodies", buf);
+
+            // And nothing is drawn behind the player when the option is off, so
+            // the flag is the whole difference.
+            check(v1 > 3, "arrow emits geometry", "");
+        }
+
+        ImGui::Render();
+        ImGui::DestroyContext(ctx);
+
+        std::snprintf(buf, sizeof buf, "%d vertices", verts);
+        check(verts > 0, "esp emits geometry", buf);
+        std::snprintf(buf, sizeof buf, "%d vertices", euler_verts);
+        check(euler_verts > 0, "esp draws without view matrix", buf);
+    }
+
+    // ---- live chain ----
+    std::printf("\n  cs2.exe:\n");
+    Process proc;
+    if (!proc.attach(L"cs2.exe")) {
+        std::printf("  [SKIP] not running - start CS2 and run selftest again\n");
+    } else {
+        const std::uintptr_t client = proc.module(L"client.dll");
+        char buf[128];
+        std::snprintf(buf, sizeof buf, "base 0x%llX  pid %lu",
+                      static_cast<unsigned long long>(client), proc.pid());
+        check(client != 0, "client.dll located", buf);
+
+        if (client) {
+            Game g(proc, off);
+            check(g.ok(), "game handle", "");
+
+            const std::uintptr_t list = proc.read<std::uintptr_t>(client + off.dwEntityList);
+            std::snprintf(buf, sizeof buf, "0x%llX", static_cast<unsigned long long>(list));
+            check(list != 0, "entity list pointer", buf);
+
+            std::uintptr_t pawn = 0;
+            int team = 0;
+            const bool local = g.local_player(pawn, team);
+            std::snprintf(buf, sizeof buf, "pawn 0x%llX team %d", static_cast<unsigned long long>(pawn), team);
+            check(local, "local player resolved", buf);
+
+            if (local) {
+                const Vec3 eye = g.eye_position(pawn);
+                std::snprintf(buf, sizeof buf, "%.0f %.0f %.0f", eye.x, eye.y, eye.z);
+                check(eye.x != 0.f || eye.y != 0.f, "eye position", buf);
+
+                const Mat4 vm = g.view_matrix();
+                std::snprintf(buf, sizeof buf, "m00 %.2f m33 %.2f", vm.m[0][0], vm.m[3][3]);
+                check(vm.m[3][3] != 0.f || vm.m[0][0] != 0.f, "view matrix", buf);
+
+                const std::vector<Entity> ents = g.snapshot(team, pawn);
+                std::snprintf(buf, sizeof buf, "%zu enemies with bones", ents.size());
+                check(true, "snapshot walked", buf);
+            }
+        }
+    }
+
+    // ---- settings round-trip ----
+    {
+        wchar_t dir[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, dir);
+        char base[MAX_PATH] = {};
+        WideCharToMultiByte(CP_ACP, 0, dir, -1, base, static_cast<int>(sizeof base) - 1, nullptr, nullptr);
+        const std::string p = std::string(base) + "plate_cfgtest.cfg";
+
+        EspCfg e;
+        AimCfg a;
+        e.smooth_ms = 137.f;
+        e.skel_width = 1.75f;
+        e.offscreen = true;
+        e.box_color[0] = 0.5f;
+        a.max_turn_dps = 640.f;
+        a.key = 0x43;
+        a.triggerbot = true;
+        const bool wrote = cfgfile::save(p.c_str(), e, a);
+
+        EspCfg e2;
+        AimCfg a2;
+        cfgfile::load(p.c_str(), e2, a2);
+        const bool ok = wrote &&
+            close_enough(e2.smooth_ms, 137.f, 0.01f) &&
+            close_enough(e2.skel_width, 1.75f, 0.001f) &&
+            e2.offscreen &&
+            close_enough(e2.box_color[0], 0.5f, 0.001f) &&
+            close_enough(a2.max_turn_dps, 640.f, 0.01f) &&
+            a2.key == 0x43 && a2.triggerbot;
+        std::remove(p.c_str());
+        check(ok, "settings survive a save and load", "");
+    }
+
+    std::printf("\n  %s (%d failed)\n", fails == 0 ? "OK" : "PROBLEMS", fails);
+    return fails;
+}
+
+// Moving target through the real solver, printing the counts it would send.
+// Never calls SendInput — safe with the mouse in your hand.
+inline int run_demoaim(const AimCfg& base_cfg) {
+    AimCfg cfg = base_cfg;
+    cfg.enabled = true;
+    cfg.smooth = 1.f;
+    cfg.rcs = false;
+    cfg.jitter = 0.f;
+    cfg.fov_px = 2000.f;   // demo target is allowed to roam the whole screen
+
+    std::printf("demoaim - no mouse input is sent\n");
+    std::printf("  sens %.2f  m_yaw %.3f  deg/count %.4f\n\n",
+                cfg.sensitivity, cfg.yaw, cfg.sensitivity * cfg.yaw);
+    std::printf("  tick   head x      y      z    |  dx   dy   fovpx\n");
+
+    AimInput in;
+    in.cam.eye = { 0.f, 0.f, 0.f };
+    in.cam.angles = { 0.f, 0.f, 0.f };
+
+    for (int i = 0; i < 20; ++i) {
+        const float t = i * 0.4f;
+        const Vec3 head{ 240.f + 40.f * std::sin(t), 90.f * std::sin(t * 0.7f), 50.f + 20.f * std::cos(t) };
+
+        Entity e;
+        e.bone_ok[kHead] = true;
+        e.bones[kHead] = head;
+        in.ents.clear();
+        in.ents.push_back(e);
+
+        const AimResult r = compute_move(in, cfg, 1920.f, 1080.f);
+        std::printf("  %4d  %7.1f %6.1f %6.1f |  %4d %4d  %6.1f\n",
+                    i, head.x, head.y, head.z, r.dx, r.dy, r.fov_dist);
+        Sleep(40);
+    }
+
+    std::printf("\n  counts are mouse deltas at the cfg above; drop sens and they scale up.\n");
+    return 0;
+}
