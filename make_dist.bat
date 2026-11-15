@@ -31,7 +31,7 @@ cl /nologo /std:c++20 /EHsc /O2 /MT /W4 /permissive- ^
    third_party\imgui\backends\imgui_impl_dx11.cpp ^
    third_party\imgui\backends\imgui_impl_win32.cpp ^
    /Fe:"%OUT%\plate.exe" ^
-   /link /SUBSYSTEM:WINDOWS d3d11.lib dxgi.lib dwmapi.lib psapi.lib user32.lib shell32.lib ole32.lib
+   /link /SUBSYSTEM:WINDOWS d3d11.lib dxgi.lib dwmapi.lib psapi.lib user32.lib shell32.lib ole32.lib winmm.lib
 if errorlevel 1 (
     echo build failed
     exit /b 1

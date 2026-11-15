@@ -17,6 +17,6 @@ add_library(imgui STATIC
 target_include_directories(imgui PUBLIC ${IMGUI_DIR} ${IMGUI_DIR}/backends)
 
 add_executable(plate WIN32 src/main.cpp)
-target_link_libraries(plate PRIVATE imgui d3d11 dxgi dwmapi psapi user32 shell32 ole32)
+target_link_libraries(plate PRIVATE imgui d3d11 dxgi dwmapi psapi user32 shell32 ole32 winmm)
 target_compile_options(plate PRIVATE /W4 /permissive-)
 target_compile_definitions(plate PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)

@@ -426,17 +426,75 @@ inline int run_selftest(const Offsets& off, const char* cfg_path) {
 
             int arrive = -1;
             float worst = 0.f;
+            int buzz = 0;      // counts sent after it has arrived
             for (int i = 0; i < 60; ++i) {
                 const AimResult r = compute_move(in, cfg, 1920.f, 1080.f, kx, kx);
                 if (!r.hit) break;
                 in.cam.angles.y += r.fx * kx;
                 in.cam.angles.x += r.fy * kx;
                 worst = std::max(worst, r.fov_dist);
-                if (arrive < 0 && r.fov_dist <= 1.0f) arrive = i;
+                if (arrive < 0 && r.fov_dist <= cfg.settle_px) arrive = i;
+                if (arrive >= 0 && (r.dx != 0 || r.dy != 0)) ++buzz;
             }
             check(arrive >= 0 && arrive <= 32, "original step law still converges", "");
             check(worst < 400.f, "original step law does not overshoot", "");
+            // Once settled, nothing keeps firing. Without the settle radius this
+            // counts ~1-count corrections every third tick, forever - the buzz.
+            check(buzz == 0, "original step law stops buzzing once on target", "");
         }
+    }
+
+    // ---- settle radius: a lock, not a buzz ----
+    {
+        AimCfg cfg;
+        cfg.sensitivity = 1.6f;
+        cfg.yaw = 0.022f;
+        cfg.smooth = 3.f;      // the shipped law, deliberately the buzzy one
+        cfg.rcs = false;
+        cfg.fov_px = 2000.f;
+
+        AimInput in;
+        in.cam = demo_cam();
+        Entity e;
+        e.bone_ok[kHead] = true;
+        e.bones[kHead] = { 220.f, 0.f, 0.f };   // dead ahead: zero pixel error
+        in.ents.push_back(e);
+
+        const AimResult r = compute_move(in, cfg, 1920.f, 1080.f);
+        check(r.hit && r.rest, "sitting on the bone means rest", "");
+        check(r.dx == 0 && r.dy == 0 && r.fx == 0.f && r.fy == 0.f,
+              "rest sends no counts at all", "");
+
+        // Two degrees off is ~36 px - far outside the radius, so it must move.
+        in.ents[0].bones[kHead] = { 220.f, 0.f, 50.f };
+        const AimResult away = compute_move(in, cfg, 1920.f, 1080.f);
+        check(away.hit && !away.rest && away.dy != 0, "outside the radius still corrects", "");
+    }
+
+    {
+        // Unchanged view, still inside the wait: the batch is in flight, do not
+        // send another. This is the fix for the overshoot-return jitter.
+        check(!aimx::input_consumed(0.5f, 0.2f, 0.5f, 0.2f, 4),
+              "aim waits while its batch is unapplied", "");
+        // The view moved: the game consumed it, send again.
+        check(aimx::input_consumed(0.52f, 0.2f, 0.5f, 0.2f, 4),
+              "aim sends once the game applies it", "");
+        // Timeout: a game that clamps tiny counts must not deadlock the aim, and
+        // the wait is bounded by two game frames rather than six.
+        check(aimx::input_consumed(0.5f, 0.2f, 0.5f, 0.2f, 40),
+              "aim has a wait timeout", "");
+        check(aimx::input_consumed(0.5f, 0.2f, 0.5f, 0.2f, 8),
+              "the wait ends within two frames", "");
+        check(!aimx::input_consumed(0.5f, 0.2f, 0.5f, 0.2f, 7),
+              "and not before then", "");
+    }
+
+    // ---- the aim clock must not be the 15.6 ms system tick ----
+    {
+        const std::uint64_t a = aimx::now_ms();
+        const std::uint64_t b = aimx::now_ms();
+        check(b >= a, "aim clock never goes backwards", "");
+        check(aimx::now_ms() - a < 1000, "aim clock is in milliseconds", "");
     }
 
     // ---- eye-angle projection (no view matrix needed) ----

@@ -15,7 +15,7 @@ struct AimCfg {
     int  bone = kHead;
     float fov_px = 160.f;
     float smooth = 3.f;          // ease time constant in ticks; 1 = no easing at all
-    float settle_px = 1.0f;      // inside this of the bone: send nothing, hold
+    float settle_px = 0.6f;      // inside this of the bone: send nothing, hold
     bool realtime_ease = false;  // new step law; off = the original error/smooth
     float sensitivity = 1.60f;  // fallback only: measured live once the key is held
     float yaw = 0.022f;         // m_yaw
@@ -132,6 +132,7 @@ struct AimInput {
 
 struct AimResult {
     bool hit = false;
+    bool rest = false;  // already inside the settle radius: hold, send nothing
     int dx = 0;
     int dy = 0;
     float fx = 0.f;   // unrounded counts - keep the remainder or small
@@ -187,6 +188,14 @@ struct AimState {
     std::uint64_t acquire_at = 0;
     std::uint64_t tick_at = 0;
     int   trig_extra = 0;        // randomised add-on for the current click
+
+    // The angles as they were when we last sent counts, and when. Used to tell
+    // "the game has applied my input" from "it has not yet", so a second
+    // correction is not stacked on top of an unapplied one.
+    float sent_yaw = 0.f;
+    float sent_pitch = 0.f;
+    std::uint64_t sent_at = 0;
+    bool  sent_ok = false;
 };
 
 namespace aimx {
@@ -205,6 +214,24 @@ inline void click(bool down) {
     in.type = INPUT_MOUSE;
     in.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
     SendInput(1, &in, sizeof in);
+}
+
+// Millisecond clock with real resolution.
+//
+// GetTickCount64 advances in ~15.6 ms steps. Every timing decision in the aim
+// loop - the input-consumed gate, max_turn_dps, the reaction delay, the snapshot
+// refresh - was reading that clock, so a 4 ms loop saw the same timestamp for
+// three or four ticks and then a 16 ms jump. Corrections arrived in clumps
+// separated by dead ticks: that is the stutter, and it is self-inflicted.
+//
+// The performance counter is a free read and is monotonic; the division is once
+// per tick.
+inline std::uint64_t now_ms() {
+    static LARGE_INTEGER freq{};
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER c{};
+    QueryPerformanceCounter(&c);
+    return static_cast<std::uint64_t>(c.QuadPart * 1000 / freq.QuadPart);
 }
 
 inline int lcg(int& state) {
@@ -263,6 +290,24 @@ inline Vec2 shape_step(float ex, float ey, float gain, float fov_px, float settl
         y *= s;
     }
     return Vec2{ x, y };
+}
+
+// Has the game applied the batch we sent last time?
+//
+// The game consumes mouse input on its own frame (~7-16 ms). Our loop runs at
+// 4 ms, so without this gate three or four corrections land inside one game
+// frame, each computed from angles that do not yet include the ones already
+// sent. The solver then sees the same error again, corrects again, and the view
+// overshoots and comes back - which is the jitter.
+//
+// "Consumed" is observable: the view angle moved from what it was when we sent.
+// The timeout is the escape hatch for a game that clamps tiny inputs to zero, so
+// waiting forever is not possible.
+inline bool input_consumed(float yaw, float pitch, float sent_yaw, float sent_pitch,
+                           std::uint64_t since_ms, float eps = 0.0008f,
+                           std::uint64_t timeout_ms = 8) {
+    if (since_ms >= timeout_ms) return true;
+    return std::fabs(yaw - sent_yaw) > eps || std::fabs(pitch - sent_pitch) > eps;
 }
 
 } // namespace aimx
@@ -333,6 +378,25 @@ inline AimResult compute_move(const AimInput& in, const AimCfg& cfg, float w, fl
     //           floor so the last pixel lands and a still target is not buzzed.
     float mx = 0.f;
     float my = 0.f;
+    const float settle = cfg.settle_px < 0.f ? 0.f : cfg.settle_px;
+
+    // Already on the bone. Both laws share this, because it is not a shaping law:
+    // it is the difference between a lock and a buzz.
+    //
+    // With the plain divisor, a 2 px error sends 1 count (0.6 px), which leaves
+    // 1.4 px, which rounds to 0, so the carried sub-count remainder builds until
+    // it crosses another count and fires again - a ~1-count pulse several times a
+    // frame. On a still target that is the vibration, and on a moving one it is
+    // the overshoot-and-return that reads as jitter. Inside the radius the answer
+    // is zero counts and the remainder is dropped, so nothing accumulates.
+    if (settle > 0.f && best_d <= settle) {
+        r.hit = true;
+        r.rest = true;
+        r.fov_dist = (keep == best) ? keep_d : best_d;
+        r.index = best->index;
+        return r;
+    }
+
     if (cfg.realtime_ease) {
         const float nominal = cfg.tick_ms > 0 ? static_cast<float>(cfg.tick_ms) : 4.f;
         const float dt = in.dt_ms > 0.f ? in.dt_ms : nominal;
@@ -374,12 +438,14 @@ inline bool aim_tick(const Game& g, const AimCfg& cfg, float w, float h, AimStat
         st.last_index = -1;
         st.acquire_index = -1;
         st.tick_at = 0;
+        st.sent_ok = false;
+        st.sent_at = 0;
     };
     const auto release_trigger = [&] {
         if (st.trig_down) {
             aimx::click(false);
             st.trig_down = false;
-            st.trig_at = GetTickCount64();
+            st.trig_at = aimx::now_ms();
         }
     };
 
@@ -473,13 +539,27 @@ inline bool aim_tick(const Game& g, const AimCfg& cfg, float w, float h, AimStat
     st.last_yaw   = raw_angles.y;
     st.primed     = true;
 
-    // Steering is cheap; the process reads are not. The server moves bodies at
-    // its own tick (~15.6 ms), so rebuilding the entity list 250 times a second
-    // buys nothing but doubles the reads. 8 ms keeps the bone point inside half a
-    // server tick, which removed the visible "aim is a beat behind the body" lag
-    // that 12 ms left in.
-    const std::uint64_t snap_now = GetTickCount64();
-    const bool fresh = snap_now - st.snap_at >= 12;
+    // Do not stack corrections inside one game frame. While the batch we sent is
+    // still unapplied, the angles we read do not contain it, so a second solve
+    // would ask for the same movement again - the classic overshoot-and-return
+    // jitter. Waiting costs at most one game frame and the loop keeps its 4 ms
+    // cadence for everything else.
+    if (st.sent_ok) {
+        const std::uint64_t since = aimx::now_ms() - st.sent_at;
+        if (!aimx::input_consumed(raw_angles.y, raw_angles.x, st.sent_yaw, st.sent_pitch, since)) {
+            return false;
+        }
+        st.sent_ok = false;
+    }
+
+    // Steering is cheap; the process reads are not. A sparse snapshot is ~75 us
+    // on this box, so at 250 Hz it costs about 2% of one core - cheap enough to
+    // refresh every tick. Anything slower leaves the bone point stale for several
+    // corrections, and a correction aimed at where the body *was* is a correction
+    // the next tick has to undo: that oscillation is the jitter on a strafing
+    // target.
+    const std::uint64_t snap_now = aimx::now_ms();
+    const bool fresh = snap_now - st.snap_at >= 4;
     if (fresh) st.snap_at = snap_now;
 
     // Sparse: the solver needs the pelvis..head spine, not feet, hands or the
@@ -511,7 +591,7 @@ inline bool aim_tick(const Game& g, const AimCfg& cfg, float w, float h, AimStat
     // of anything subtle: it is evidence of exactly one program, forever. These
     // two knobs cost a few frames and remove that signature. Neither changes the
     // landing point, only the time taken to reach it.
-    const std::uint64_t now = GetTickCount64();
+    const std::uint64_t now = aimx::now_ms();
 
     // Notice, then correct: a fresh target starts a reaction clock and nothing
     // moves until it expires. Same target across ticks does not restart it.
@@ -565,6 +645,12 @@ inline bool aim_tick(const Game& g, const AimCfg& cfg, float w, float h, AimStat
     if (settling) { st.rx = st.ry = 0.f; return false; }   // still reacting
     st.target_index = r.index;
 
+    // Inside the settle radius: hold, and drop the carried remainder. Keeping it
+    // would let it accumulate over a dozen idle ticks and then fire a count that
+    // the solver had already decided was not needed - the buzz comes back with
+    // interest.
+    if (r.rest) { st.rx = st.ry = 0.f; return false; }
+
     st.rx += r.fx;
     st.ry += r.fy;
 
@@ -579,5 +665,12 @@ inline bool aim_tick(const Game& g, const AimCfg& cfg, float w, float h, AimStat
     if (!dx && !dy) return false;
 
     aimx::move_mouse(dx, dy);
+
+    // Remember where the view was when this batch left, so the next tick can ask
+    // "has the game applied it yet" instead of assuming.
+    st.sent_yaw = raw_angles.y;
+    st.sent_pitch = raw_angles.x;
+    st.sent_at = aimx::now_ms();
+    st.sent_ok = true;
     return true;
 }

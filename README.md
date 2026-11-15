@@ -360,6 +360,85 @@ after   14 candidates, 14 unique pawns, range 0..8191
 `--list` now prints the deduplicated set with a verdict per pawn, which is how
 both of these were found.
 
+## Aim — smooth and responsive, the second pass: it was the clock
+
+The first pass changed the step law and made it worse. Reverted, still jittery. The
+law was never the problem — **the clock was**.
+
+### 1. `GetTickCount64` has a 15.6 ms tick; the aim loop runs at 4 ms
+
+Every timing decision in the loop read that clock: the input-consumed gate,
+`max_turn_dps`, the reaction delay, the snapshot refresh. So three ticks out of
+four read the *same* timestamp and the fourth jumped 16 ms. Corrections arrived in
+clumps separated by dead ticks. That is stutter, self-inflicted, and it moved into
+any law built on top of it.
+
+```cpp
+inline std::uint64_t now_ms();   // QueryPerformanceCounter -> ms
+```
+
+Free read, monotonic, real resolution. All aim timing uses it now.
+
+### 2. Corrections were stacked inside one game frame
+
+The game consumes mouse input on **its** frame (~7–16 ms). The solver ran at 4 ms.
+Three corrections could land in one game frame, each computed from angles that did
+not yet contain the previous ones — so it repeatedly asked for the same movement.
+`input_consumed` gates the next batch until the view angle actually moves, with an
+**8 ms** timeout so a game that clamps tiny counts cannot deadlock the aim.
+
+### 3. The tail buzzed — and that buzz *was* the jitter
+
+With `error / smooth`, a 2 px error sends 1 count (0.6 px), which leaves 1.4 px,
+which rounds to 0 — but the sub-count remainder carries, so it crosses another
+count every third tick and fires again. On a still target that is a vibration; on a
+moving one it is overshoot-and-return. Both read as "jitter".
+
+`settle_px` (default **0.6**) is now applied to **both** laws: inside the radius the
+answer is zero counts *and the carried remainder is dropped*, so nothing
+accumulates. It is 0.6 px, not 1.0 — a fifth of a head at 40 m is a miss, and a
+lock that stops 1 px short is worse than the buzz.
+
+### 4. Deadline pacing instead of "work, then sleep"
+
+```cpp
+deadline += tick;
+const std::uint64_t t = now_ms();
+if (deadline <= t) deadline = t + 1;    // overran: restart from now
+if (deadline - t > 1) Sleep(deadline - t - 1);
+```
+
+A fixed `Sleep(4)` on top of variable work made the tick period wander with whatever
+the process reads cost that round, and overruns accumulated as debt. The deadline
+absorbs the work. `timeBeginPeriod(1)` makes `Sleep` mean what it says; the aim
+thread runs at `THREAD_PRIORITY_HIGHEST` so a render hiccup is not an aim hiccup.
+
+### 5. The bone was stale for two corrections out of three
+
+The sparse snapshot refreshed every 12 ms while the loop ran at 4 ms. A correction
+aimed at where the body *was* is a correction the next tick has to undo — that is
+oscillation on a strafing target. A sparse snapshot is ~75 µs, so it is refreshed
+**every tick** now: about 2% of one core at 250 Hz.
+
+```
+snapshot (cold, sparse)      75 us   -> paid every tick, 2% of one core
+scan_chunk (57 KB bulk)      69 us
+scan_world (16 chunks)     1161 us   -> never paid in one go
+```
+
+### proven
+
+```
+[PASS] aim clock never goes backwards
+[PASS] sitting on the bone means rest
+[PASS] rest sends no counts at all
+[PASS] outside the radius still corrects
+[PASS] original step law stops buzzing once on target
+[PASS] aim waits while its batch is unapplied
+[PASS] the wait ends within two frames
+[PASS] original step law still converges
+```
+
 ## Smoothing — why the boxes shook, and what actually stops it
 
 Nothing was wrong with the projection. Screen coordinates were computed from a

@@ -26,7 +26,7 @@ cl /nologo /std:c++20 /EHsc /O2 /W4 /permissive- /MD ^
    third_party\imgui\backends\imgui_impl_dx11.cpp ^
    third_party\imgui\backends\imgui_impl_win32.cpp ^
    /Fe:plate.exe ^
-   /link /SUBSYSTEM:WINDOWS d3d11.lib dxgi.lib dwmapi.lib psapi.lib user32.lib shell32.lib ole32.lib
+   /link /SUBSYSTEM:WINDOWS d3d11.lib dxgi.lib dwmapi.lib psapi.lib user32.lib shell32.lib ole32.lib winmm.lib
 if errorlevel 1 exit /b 1
 
 del *.obj >nul 2>nul

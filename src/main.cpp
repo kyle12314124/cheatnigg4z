@@ -13,6 +13,7 @@
 #include "esp.hpp"
 #include "aim.hpp"
 #include "cfgfile.hpp"
+#include <timeapi.h>
 #include "overlay.hpp"
 #include "selftest.hpp"
 #include "demo.hpp"
@@ -380,6 +381,13 @@ static bool draw_panel(const Overlay& overlay, bool live, int targets, int with_
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdline, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    // 1 ms timer resolution, per process since Win10 2004. Without it Sleep(4)
+    // in the aim loop actually sleeps 15.6 ms, so the solver runs at ~64 Hz with
+    // a random 0-16 ms wobble in every tick - which is felt as the aim stuttering
+    // and as uneven corrections. Costs nothing on battery that a game does not
+    // already cost.
+    timeBeginPeriod(1);
 
     g_off = Offsets::load("offsets.cfg");
     cfgfile::load("plate.cfg", g_esp, g_aim);
@@ -775,8 +783,15 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdline, int) {
     ensure_session();
 
     std::thread aim_thread([&] {
+        // Above normal: the aim thread shares the box with the render thread and
+        // the game itself. At default priority a scheduling hiccup delays a tick,
+        // and a delayed tick is a late correction - the aim feels like it hitches
+        // even though the solver is fine.
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+
         int ticks = 0;
         std::uint64_t last_scan = 0;
+        std::uint64_t deadline = aimx::now_ms();
         while (g_run.load()) {
             if (++ticks % 1000 == 0) ensure_session();
             if (auto g = current_game()) {
@@ -804,10 +819,18 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdline, int) {
                     }
                 }
             }
-            // The solve is cheap; the mouse is not. 4ms is ~250 Hz, past the
-            // point where Windows coalesces the moves and well past human
-            // smoothing at smooth >= 2.
-            Sleep(static_cast<DWORD>(g_aim.tick_ms < 1 ? 1 : g_aim.tick_ms));
+            // Deadline pacing, not "work then sleep". Sleeping a fixed amount on
+            // top of variable work gives a tick period that drifts with whatever
+            // the process reads cost that round, and an aim loop whose period
+            // wanders is an aim that stutters. The deadline absorbs the work
+            // instead: the period stays at tick_ms and overruns are not carried
+            // forward as accumulated debt.
+            const std::uint64_t tick = static_cast<std::uint64_t>(g_aim.tick_ms < 1 ? 1 : g_aim.tick_ms);
+            deadline += tick;
+            const std::uint64_t t = aimx::now_ms();
+            if (deadline <= t) deadline = t + 1;      // overran: start again from now
+            const std::uint64_t wait = deadline - t;
+            if (wait > 1) Sleep(static_cast<DWORD>(wait - 1));
         }
     });
 
@@ -891,5 +914,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdline, int) {
     g_run = false;
     if (aim_thread.joinable()) aim_thread.join();
     cfgfile::save("plate.cfg", g_esp, g_aim);
+    timeEndPeriod(1);
     return 0;
 }
