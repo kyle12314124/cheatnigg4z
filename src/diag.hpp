@@ -1146,6 +1146,69 @@ inline int run_why(const Offsets& off) {
 
     g.scan_all();
 
+    // What the scan actually saw, before anything is filtered.
+    //
+    // "0 candidate(s)" has two completely different causes - the entity list is
+    // not there (stale dwEntityList, or a build where the chunk table moved) or
+    // it is there and every slot was rejected. Printing the chunks settles it in
+    // one look instead of another round of guessing.
+    {
+        const std::uintptr_t list = proc.read<std::uintptr_t>(g.client() + off.dwEntityList);
+        const std::uintptr_t lo = g.client();
+        const std::uintptr_t hi = lo + g.client_size();
+        const int shift = static_cast<int>(off.entChunkShift);
+        const int span = static_cast<int>(off.entChunkMask) + 1;
+        const std::size_t stride = static_cast<std::size_t>(off.entStride);
+
+        std::uintptr_t ref_vt = 0;
+        {
+            std::uintptr_t lp = 0;
+            int lt = 0;
+            if (g.local_player(lp, lt)) ref_vt = proc.read<std::uintptr_t>(lp);
+        }
+
+        std::printf("scan: client 0x%llX  entlist 0x%llX  stride 0x%zX  chunks %d\n",
+                    static_cast<unsigned long long>(lo),
+                    static_cast<unsigned long long>(list), stride, Game::kChunkCount);
+        std::printf("      our own pawn class (vtable) 0x%llX\n",
+                    static_cast<unsigned long long>(ref_vt));
+        if (!list) {
+            std::printf("      entity list pointer is NULL - dwEntityList is wrong for this build\n");
+        } else {
+            int used = 0, total = 0;
+            for (int i = 0; i < Game::kChunkCount; ++i) {
+                const std::uintptr_t chunk = proc.read<std::uintptr_t>(
+                    list + off.entChunkBase +
+                    off.entChunkStride * static_cast<std::uintptr_t>(i));
+                if (!Game::real_chunk(chunk)) continue;
+                std::vector<unsigned char> buf(stride * static_cast<std::size_t>(span));
+                if (!proc.read_raw(chunk, buf.data(), buf.size())) continue;
+                int hits = 0, same = 0;
+                for (int slot = 0; slot < span; ++slot) {
+                    std::uintptr_t e = 0;
+                    std::memcpy(&e, buf.data() + static_cast<std::size_t>(slot) * stride, sizeof e);
+                    if (!e) continue;
+                    const std::uintptr_t vt = proc.read<std::uintptr_t>(e);
+                    if (vt >= lo && vt < hi) ++hits;
+                    if (ref_vt && vt == ref_vt) ++same;
+                }
+                if (!hits) continue;
+                ++used;
+                total += hits;
+                const int base = i << shift;
+                std::printf("      chunk %2d  %5d..%-5d  ptr 0x%llX  %d client-class slot(s), "
+                            "%d same class as us\n",
+                            i, base, base + span - 1,
+                            static_cast<unsigned long long>(chunk), hits, same);
+            }
+            std::printf("      %d chunk(s) with entities, %d client-class slot(s)\n", used, total);
+            if (!used)
+                std::printf("      every chunk was empty or unreadable - stride 0x%zX or\n"
+                            "      entChunkBase/entChunkStride is wrong for this build\n", stride);
+        }
+        std::printf("\n");
+    }
+
     std::uintptr_t pawn = 0;
     int team = 0;
     if (!g.local_player(pawn, team)) {
@@ -1158,8 +1221,9 @@ inline int run_why(const Offsets& off) {
                                  /*include_team=*/true);
 
     const auto cands = g.cand_snapshot();
-    std::printf("local pawn 0x%llX team %d   %zu candidate(s), %zu drawn\n\n",
-                static_cast<unsigned long long>(pawn), team, cands.size(), ents.size());
+    std::printf("local pawn 0x%llX team %d hp %d   %zu candidate(s), %zu drawn\n\n",
+                static_cast<unsigned long long>(pawn), team, g.health_of(pawn),
+                cands.size(), ents.size());
 
     // The question everyone actually asks is "how many should there be". Count
     // the server against itself: live enemies, live teammates, and how many of
