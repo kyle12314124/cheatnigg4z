@@ -246,11 +246,26 @@ struct BodySmooth {
     Vec2 px_raw{};
     Vec2 px_smooth{};
     bool px_init = false;
+
+    // Last box actually drawn, and on which call. A body that is missing from
+    // the snapshot for a single frame - one failed scalar read, one failed bone
+    // read, a slot that is mid-recycle - used to blink out completely for that
+    // frame, which reads as flicker rather than as a dropout. Keeping the last
+    // corners lets the draw bridge a short gap with a faded box instead.
+    ImVec2 lo{};
+    ImVec2 hi{};
+    bool   have_box = false;
+    std::uint64_t box_at = 0;
+    std::uint64_t box_frame = 0;
+    float  box_alpha = 1.f;
+    float  box_col[4] = { 1.f, 1.f, 1.f, 1.f };
+    std::uint64_t first_at = 0;      // first frame this body was drawn, for the fade in
 };
 
 struct EspSmooth {
-    static constexpr int kSlots = 64;
+    static constexpr int kSlots = 128;
     BodySmooth slot[kSlots];
+    std::uint64_t frame = 0;
 
     // EMA of how far the *raw* body was from the smoothed one, in pixels: the
     // number that answers "is it still shaking" without a debugger. Read by the
@@ -333,6 +348,10 @@ inline int draw_esp(ImDrawList* dl, const std::vector<Entity>& ents, const Cam& 
     // Far to near, so a body that is in front is never covered by a box belonging
     // to someone behind it. Ten bodies sort in a few hundred nanoseconds and the
     // overlap only shows up exactly when it matters - two enemies in a doorway.
+    espx::EspSmooth& ss = espx::smooth_state();
+    const std::uint64_t now_frame = GetTickCount64();
+    ++ss.frame;
+
     std::vector<const Entity*> order;
     order.reserve(ents.size());
     for (const Entity& e : ents) order.push_back(&e);
@@ -348,16 +367,31 @@ inline int draw_esp(ImDrawList* dl, const std::vector<Entity>& ents, const Cam& 
         const float metres = units_to_metres(dist_units(cam.eye, e.origin));
         if (cfg.max_dist_m > 0.f && metres > cfg.max_dist_m) continue;
 
+        // Per-body state is needed before the colour, so a box that has just
+        // appeared can fade in instead of popping. A body that pops into view at
+        // full alpha reads as the cheat reacting; 90 ms of ramp reads as the body
+        // arriving.
+        espx::BodySmooth& sm = ss.get(e.index);
+        const std::uint64_t now = now_frame;
+        if (!sm.first_at) sm.first_at = now;
+        const float appear = std::min(1.f, static_cast<float>(now - sm.first_at) / 90.f);
+
         // Mode 0 never looks at the mask, so a wrong observer bit cannot change
         // what is drawn - only mode 1 fades, only mode 2 hides.
-        const float alpha = (cfg.vis_mode >= 1 && !e.visible) ? cfg.hidden_alpha : 1.f;
+        const float alpha =
+            ((cfg.vis_mode >= 1 && !e.visible) ? cfg.hidden_alpha : 1.f) * appear;
         const bool locked = (e.index == aim_index);
         const float* main_col = locked ? cfg.target_color
                                        : (e.friendly ? cfg.team_color : cfg.box_color);
         const ImU32 main = espx::col(main_col, alpha);
 
         const Vec3 raw_head = e.body_ok ? e.head : (e.origin + Vec3{ 0.f, 0.f, 72.f });
-        const Vec3 raw_feet = e.body_ok ? e.foot : e.origin;
+        // The feet are the origin, not the foot bones. Two reasons: origin is the
+        // ground position the server moves, so it does not bob with the walk
+        // animation, and it is always present. Using the lowest foot bone made the
+        // bottom edge of the box rise and fall with the stride, which is most of
+        // what "the box jitters" actually was.
+        const Vec3 raw_feet = e.origin;
 
         // ---- temporal smoothing ----
         //
@@ -365,9 +399,6 @@ inline int draw_esp(ImDrawList* dl, const std::vector<Entity>& ents, const Cam& 
         // bone. Doing it in world space rather than in pixels means the two
         // cannot disagree: a pixel-space filter on the box plus a separate one on
         // the skeleton would drift apart the moment a body turned.
-        espx::EspSmooth& ss = espx::smooth_state();
-        espx::BodySmooth& sm = ss.get(e.index);
-        const std::uint64_t now = GetTickCount64();
         const std::uint64_t dt = sm.at ? std::min<std::uint64_t>(120, now - sm.at) : 0;
         sm.at = now;
 
@@ -460,28 +491,17 @@ inline int draw_esp(ImDrawList* dl, const std::vector<Entity>& ents, const Cam& 
             sm.px_init = true;
         }
 
-        // Width from the shoulders, measured in *world space* and scaled by the
-        // pixels-per-unit the body itself is giving us. The previous version used
-        // the screen-space distance between the two shoulder joints, which is not
-        // a body width: it is a width times the cosine of how far the body is
-        // turned, so every twitch of the arms or the torso swung the box edges
-        // sideways. World span x scale is stable, and it is still the body's real
-        // proportions instead of a fixed fraction of its height.
-        float box_w = height * 0.46f;
-        float cx = (head.x + feet.x) * 0.5f;
-        const float world_h = std::fabs(head_pos.z - feet_pos.z);
-        if (world_h > 20.f && b_ok[kLShldr] && b_ok[kRShldr]) {
-            const Vec3 sd = bp[kLShldr] - bp[kRShldr];
-            const float span_world = std::sqrt(sd.x * sd.x + sd.y * sd.y);
-            box_w = espx::box_width(span_world, height / world_h, height);
-
-            // Centre on the shoulders too, but in world space: project the
-            // midpoint once. Screen-space averaging of two joints inherits the
-            // same rotation noise the width had.
-            const Vec3 mid = (bp[kLShldr] + bp[kRShldr]) * 0.5f;
-            Vec2 mp{};
-            if (cam.project(mid, mp, w, h) && espx::sane_point(mp, w, h)) cx = mp.x;
-        }
+        // Width from height, at a fixed human proportion, and centred on the
+        // projected body axis.
+        //
+        // It used to come from the world-space shoulder span. That span is a real
+        // measurement, but it is a measurement of a body that *turns*: shoulders
+        // are a lateral extent, so they shrink as a player faces away and the box
+        // edges swung in and out with every mouse movement the enemy made. A fixed
+        // fraction of the body's own height cannot do that, and the height is
+        // already the most reliable number on screen.
+        const float box_w = std::clamp(height * 0.46f, 6.f, w * 0.6f);
+        const float cx = (head.x + feet.x) * 0.5f;
         const ImVec2 lo(cx - box_w * 0.5f, head.y);
         const ImVec2 hi(cx + box_w * 0.5f, feet.y);
 
@@ -606,6 +626,32 @@ inline int draw_esp(ImDrawList* dl, const std::vector<Entity>& ents, const Cam& 
         }
 
         ++drawn;
+
+        // Remember what was just drawn, so the next frame can bridge a gap.
+        sm.have_box = true;
+        sm.lo = lo;
+        sm.hi = hi;
+        sm.box_at = now;
+        sm.box_frame = ss.frame;
+        sm.box_alpha = alpha;
+        for (int i = 0; i < 4; ++i) sm.box_col[i] = main_col[i];
+    }
+
+    // Bridge short dropouts. A body that was drawn last frame and is missing from
+    // this one - one failed read, a slot mid-recycle, a snapshot that arrived
+    // between two updates - is usually back within a frame or two. Vanishing for
+    // that gap is what flicker looks like; holding the last box at reduced alpha
+    // for up to 120 ms is invisible when the body is really gone and stops the
+    // blink when it isn't.
+    if (cfg.box) {
+        for (espx::BodySmooth& s : ss.slot) {
+            if (!s.have_box || s.box_frame + 1 != ss.frame) continue;
+            const std::uint64_t age = now_frame - s.box_at;
+            if (age > 120) continue;
+            const float fade = 1.f - static_cast<float>(age) / 120.f;
+            dl->AddRect(s.lo, s.hi, espx::col(s.box_col, s.box_alpha * (0.20f + 0.45f * fade)),
+                        0.f, 0, 1.4f);
+        }
     }
     return drawn;
 }

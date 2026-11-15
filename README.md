@@ -603,7 +603,76 @@ scan_world (16 chunks)   1161 us   -> 4x a second = 0.5% of one core
 An incremental rotation mutating a shared cache is a class of bug that only exists
 while it is running; a periodic full sweep has no state to corrupt. If the list is
 wrong now, it is wrong at the source, and `--why` will say so.
-## Universal ESP — the draw no longer depends on your eyes
+## ESP — rebuilt for a steady box
+
+The draw path was not wrong, it was **unstable**, and instability is what makes an
+ESP feel cheap: a box that breathes, edges that swing, a body that blinks.
+
+### the bottom edge was following the stride
+
+```cpp
+const Vec3 raw_feet = e.body_ok ? e.foot : e.origin;   // old
+const Vec3 raw_feet = e.origin;                        // now
+```
+
+`e.foot` is the lowest **bone**, and a foot bone leaves the ground every step. The
+bottom edge rose and fell with the walk cycle, and the box height - which drives
+the width, the health bar and the stroke weight - breathed with it. The origin is
+the ground position the server actually moves, and it is always present.
+
+### the width was measuring how the body was turned
+
+Shoulders are a lateral extent, so their world span **shrinks as a player faces
+away from you**. Every mouse movement the enemy made swung both box edges inward.
+
+```cpp
+const float box_w = std::clamp(height * 0.46f, 6.f, w * 0.6f);
+```
+
+A fixed fraction of the body's own height. Height is already the most reliable
+number on screen, and it cannot be rotated away from you.
+
+### a body that missed one read blinked out
+
+A single failed scalar read, one bone that did not resolve, a slot caught
+mid-recycle - and the box vanished for a frame. That is flicker, and it is not the
+body leaving.
+
+```cpp
+// body drawn on frame N-1 but not N, and within 120 ms
+dl->AddRect(s.lo, s.hi, col(s.box_col, s.box_alpha * (0.20f + 0.45f * fade)), 0.f, 0, 1.4f);
+```
+
+The last corners are kept per body and bridged for up to 120 ms at reduced alpha.
+Invisible when the body is really gone, and it stops the blink when it isn't.
+
+### and boxes no longer pop in
+
+A box arriving at full alpha reads as the cheat reacting. It now ramps over 90 ms:
+
+```cpp
+const float appear = std::min(1.f, (now - sm.first_at) / 90.f);
+```
+
+### what is unchanged, deliberately
+
+- **world-space smoothing**, `smooth_ms` 45 default, `tau_for(speed)` so a sprinting
+  body loses the filter and a standing one keeps it. Bone and box are filtered in
+  the same pass, so they cannot drift apart.
+- **universal draw** - `vis_mode 0` reads no observer bit at all.
+- teammates in their own colour, aim target in `target_color`.
+- skeleton as five polylines with joints, not 20 segments; stroke scales with the
+  body's screen height.
+- health bar with a black backing, distance under the box, head dot, optional
+  snapline, optional off-screen arrows.
+
+Verified headless, so the draw path is exercised without a game:
+
+```
+espshot: ...esp.bin  1000x640 BGRA  3 bodies, 1526 triangles
+```
+
+
 
 The ESP used to consult `m_entitySpottedState` for every pawn before deciding
 whether to draw it. That is one bit, indexed by your own observer slot, and when it
@@ -628,6 +697,32 @@ only seen     the old wall check
   through walls is a different risk from drawing through them.
 
 Selftest, with three bodies all marked **not visible**:
+
+```
+[PASS] ESP is universal unless a wall check is asked for
+       all 3, faded 3, seen-only 0 (3 bodies, none visible)
+```
+
+## Universal ESP — the draw no longer depends on your eyes
+
+Every pawn used to be checked against `m_entitySpottedState` before it got a box.
+That is one bit, indexed by *your* slot, so a map where the bit never lights, a
+slot derivation that drifts, or spectating after a death all blanked the screen
+with no explanation.
+
+It is a choice now, and the default does not read the mask at all:
+
+```
+all pawns     every pawn the entity list offers, full alpha, no mask read   <- default
+fade unseen   every pawn; unseen ones drawn at `hidden_alpha`
+only seen     the old wall check
+```
+
+Persisted as `esp.vis_mode`. The legacy `esp.visible_only` / `esp.dim_hidden` keys
+are **ignored on load** rather than migrated: they could silently re-arm the wall
+check, which is the single setting that can make the ESP look blind. The aimbot
+keeps its own `visible_only` - aiming through walls is a different decision from
+drawing through them.
 
 ```
 [PASS] ESP is universal unless a wall check is asked for
