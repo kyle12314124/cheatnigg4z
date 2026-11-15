@@ -1542,6 +1542,34 @@ def run_selftest() -> int:
     except OSError:
         pass
 
+    # Every call to one of our own module-level functions must match its
+    # definition. This is the bug class that hides in the live path only: the
+    # overlay entry point can be changed for --demo and left broken for a real
+    # game, and nothing that runs without CS2 will notice.
+    bad = []
+    try:
+        import ast
+        with open(os.path.abspath(__file__), encoding="utf-8") as handle:
+            tree = ast.parse(handle.read())
+        arity = {}
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef):
+                params = len(node.args.args)
+                arity[node.name] = (params - len(node.args.defaults), params)
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
+                continue
+            if node.func.id not in arity:
+                continue
+            low, high = arity[node.func.id]
+            got = len(node.args) + len(node.keywords)
+            if not low <= got <= high:
+                bad.append(f"{node.func.id}() line {node.lineno}: {got} args, "
+                           f"wants {low}-{high}")
+    except SyntaxError as exc:
+        bad.append(f"source will not parse: {exc}")
+    check(not bad, "every internal call matches its def", "; ".join(bad) or "")
+
     print(f"\n  {'OK' if fails == 0 else 'PROBLEMS'} ({fails} failed)")
     return 0 if fails == 0 else 1
 
@@ -1557,8 +1585,9 @@ def run_verify(game: Game):
         eye = game.eye_position(me)
         print(f"  team {team}   eye "
               f"{' '.join(f'{v:.0f}' for v in eye) if eye else 'unreadable'}")
+        game.probe_pitch()     # verify reports the pitch, so it has to detect it
         print(f"  pitch 0x{game.pitch_in_use:X}"
-              f"{'' if game.pitch else ' (not detected)'}")
+              f"{'' if game.pitch else ' (not detected - check dwEntityList)'}")
     return 0 if ok else 1
 
 
@@ -1638,7 +1667,6 @@ def main(argv):
         return 1
     print(f"plate: cs2.exe pid {proc.pid}  client.dll 0x{proc.client:X} "
           f"({proc.client_size / 1048576:.1f} MB)")
-    cfg = Config(os.path.join(here, "plate.ini"))
     game = Game(proc, off)
     try:
         if "--verify" in argv:
@@ -1647,7 +1675,7 @@ def main(argv):
             return run_scan(game)
         if "--why" in argv:
             return run_why(game)
-        return run_overlay(proc, off, cfg)
+        return run_overlay(cfg, game)
     finally:
         proc.close()
 
