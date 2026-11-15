@@ -645,6 +645,8 @@ inline bool aim_tick(const Game& g, const AimCfg& cfg, float w, float h, AimStat
         st.sent_ok = false;
         st.sent_at = 0;
         st.lead = {};
+        st.last_px = 0.f;      // a stale pixel error next to a -1 index reads as a lie
+        st.ents_n = 0;
     };
     const auto release_trigger = [&] {
         if (st.trig_down) {
