@@ -103,6 +103,34 @@ three were found the hard way:
   closing the menu — or holding an aim/trigger bind while something else has
   focus — hands focus back to CS2 (`aim.refocus 0` disables that).
 
+## Menu
+
+F1 opens the panel: five tabs, dark to match the overlay, everything on one
+screen at 408×530.
+
+| tab | holds |
+|---|---|
+| ESP | overlay, boxes, skeleton, health bar, labels, teammates, max distance, ghost ms |
+| AIM | aimbot, hold-to-aim bind, fov, smooth, settle, max step, lead |
+| TRIGGER | triggerbot, bind, on-target px, minimum gap |
+| MISC | game sens, m_yaw, flip yaw, flip pitch, grab focus |
+| STATUS | live fps, reads, pitch, candidates, target, error, dx, dpp, moves |
+
+- A **bind row** captures by itself: click it, press the key or mouse button.
+  It polls `GetAsyncKeyState`, so it works while the panel is not focused, and it
+  ignores the click that started it.
+- **sliders** are canvas widgets, not `tk.Scale`. `tk.Scale` draws its thumb in
+  the widget background colour, so on a dark panel the knob is invisible and
+  there is nothing to grab.
+- **save** writes `plate.ini`, **defaults** reloads the built-in values into the
+  panel without touching the file, **exit** is the same as F2.
+- The window title bar is dark via `DwmSetWindowAttribute`; without that, a black
+  panel floats inside a bright Windows frame.
+
+ttk is deliberately not used anywhere: its native Windows theme ignores custom
+colours, so a themed panel ends up half grey and looks like a 2009 installer.
+Every control is a plain tk widget with its colours set.
+
 ## Aim
 
 The solver aims the **raw eye angle** (no recoil filter, so it does not chase a

@@ -903,18 +903,9 @@ class Overlay:
         self._click_through()
 
     def _top_hwnd(self) -> int:
-        """The real top-level window handle.
-
-        Tk wraps a toplevel: `winfo_id()` is the child that does the drawing, and
-        the wrapper above it is what owns the extended styles, the layered colour
-        key and the incoming WM_NCHITTEST. Everything is applied to the wrapper -
-        touching the child's styles instead kills painting and fixes nothing."""
-        u32.GetParent.argtypes = [wt.HWND]
-        u32.GetParent.restype = wt.HWND
+        """The wrapper above the Tk toplevel - see top_hwnd()."""
         self.root.update_idletasks()
-        child = wt.HWND(int(self.root.winfo_id()))
-        parent = u32.GetParent(child)
-        return int(parent or child)
+        return top_hwnd(self.root)
 
     def _no_activate(self):
         """Never take focus, and stay out of alt-tab.
@@ -1361,7 +1352,7 @@ trigger.px 6
 trigger.delay_ms 25
 """
 
-VK_F1, VK_F2, VK_X = 0x70, 0x71, 0x58
+VK_F1, VK_F2, VK_X, VK_ESC = 0x70, 0x71, 0x58, 0x1B
 
 BOOL_FIELDS = {"esp_on": "esp.on", "box": "esp.box", "skeleton": "esp.skeleton",
                "health": "esp.health", "names": "esp.names",
@@ -1445,69 +1436,483 @@ class Config:
 
 # ---------------------------------------------------------------------- menu
 
+UI = {
+    "bg": "#14161a",
+    "panel": "#1c2027",
+    "line": "#2a2f38",
+    "text": "#e7eaf0",
+    "dim": "#8b93a1",
+    "accent": "#29f373",
+    "accent2": "#73b8ff",
+    "warn": "#ff4859",
+    "font": ("Segoe UI", 9),
+    "small": ("Segoe UI", 8),
+    "mono": ("Consolas", 9),
+}
+
+KEY_NAMES = {
+    0x01: "LMB", 0x02: "RMB", 0x04: "MMB", 0x05: "M4", 0x06: "M5",
+    0x09: "TAB", 0x0D: "ENTER", 0x10: "SHIFT", 0x11: "CTRL", 0x12: "ALT",
+    0x14: "CAPS", 0x1B: "ESC", 0x20: "SPACE", 0x25: "LEFT", 0x26: "UP",
+    0x27: "RIGHT", 0x28: "DOWN", 0xA0: "LSHIFT", 0xA2: "LCTRL", 0xA4: "LALT",
+}
+
+
+def key_name(vk: int) -> str:
+    if vk in KEY_NAMES:
+        return KEY_NAMES[vk]
+    if 0x30 <= vk <= 0x39 or 0x41 <= vk <= 0x5A:
+        return chr(vk)
+    if 0x60 <= vk <= 0x69:
+        return f"NUM{vk - 0x60}"
+    if 0x70 <= vk <= 0x7B:
+        return f"F{vk - 0x6F}"
+    return f"0x{vk:02X}"
+
+
+def top_hwnd(widget) -> int:
+    """The real top-level handle for a Tk widget.
+
+    Tk wraps a toplevel: `winfo_id()` is the child that paints, the wrapper above
+    it owns the extended styles, the layered colour key and WM_NCHITTEST."""
+    u32.GetParent.argtypes = [wt.HWND]
+    u32.GetParent.restype = wt.HWND
+    child = wt.HWND(int(widget.winfo_id()))
+    parent = u32.GetParent(child)
+    return int(parent or child)
+
+
+def dark_titlebar(widget) -> None:
+    """Ask DWM for a dark title bar so the panel's frame matches its body."""
+    try:
+        dwm = ctypes.WinDLL("dwmapi")
+        hwnd = wt.HWND(top_hwnd(widget))
+        on = ctypes.c_int(1)
+        for attribute in (20, 19):
+            if dwm.DwmSetWindowAttribute(hwnd, attribute, ctypes.byref(on),
+                                         ctypes.sizeof(on)) == 0:
+                break
+    except Exception:
+        pass
+
+
+class Slider:
+    """A canvas slider.
+
+    `tk.Scale` cannot be themed: its thumb is drawn in the widget's background
+    colour, so on a dark panel the knob is invisible and there is nothing to
+    grab. Four canvas items cost less than fighting that."""
+
+    PAD = 7
+
+    def __init__(self, tk, parent, lo: float, hi: float, step: float,
+                 value: float, fmt: str, on_change):
+        self.tk = tk
+        self.lo, self.hi = float(lo), float(hi)
+        self.step = step if step else 1e-9
+        self.fmt = fmt
+        self.on_change = on_change
+        self.value = float(value)
+        self.dragging = False
+        self.canvas = tk.Canvas(parent, height=20, bg=UI["bg"],
+                                highlightthickness=0, bd=0, cursor="hand2")
+        self.canvas.pack(fill="x", pady=(0, 1))
+        self.canvas.bind("<Configure>", lambda _e: self.redraw())
+        self.canvas.bind("<Button-1>", self._down)
+        self.canvas.bind("<B1-Motion>", self._move)
+        self.canvas.bind("<ButtonRelease-1>", self._up)
+        self.redraw()
+
+    def _x_range(self):
+        width = self.canvas.winfo_width() or 1
+        return self.PAD, max(self.PAD + 1, width - self.PAD)
+
+    def redraw(self):
+        c = self.canvas
+        c.delete("all")
+        height = self.canvas.winfo_height() or 20
+        x0, x1 = self._x_range()
+        y = height // 2
+        span = self.hi - self.lo
+        frac = 0.0 if span <= 0 else (self.value - self.lo) / span
+        frac = max(0.0, min(1.0, frac))
+        knob = x0 + frac * (x1 - x0)
+        c.create_line(x0, y, x1, y, fill=UI["line"], width=4)
+        if knob > x0:
+            c.create_line(x0, y, knob, y, fill=UI["accent2"], width=4)
+        c.create_oval(knob - 5, y - 5, knob + 5, y + 5,
+                      fill=UI["text"] if not self.dragging else UI["accent"],
+                      outline="")
+
+    def _from_event(self, event):
+        x0, x1 = self._x_range()
+        frac = (event.x - x0) / max(1, (x1 - x0))
+        frac = max(0.0, min(1.0, frac))
+        value = self.lo + frac * (self.hi - self.lo)
+        value = round(value / self.step) * self.step
+        return min(self.hi, max(self.lo, value))
+
+    def _down(self, event):
+        self.dragging = True
+        self._apply(self._from_event(event))
+
+    def _move(self, event):
+        if self.dragging:
+            self._apply(self._from_event(event))
+
+    def _up(self, _event):
+        self.dragging = False
+        self.redraw()
+
+    def _apply(self, value):
+        if abs(value - self.value) < 1e-12:
+            return
+        self.value = value
+        self.redraw()
+        self.on_change(value)
+
+    def set_value(self, value):
+        value = float(value)
+        if abs(value - self.value) > 1e-12:
+            self.value = value
+            self.redraw()
+
+
 class Menu:
+    """The panel: dark, tabbed, plain tk widgets.
+
+    ttk is avoided on purpose - its native Windows theme ignores custom colours,
+    so a themed panel ends up half grey and looks like a 2009 installer. Every
+    control here is a tk widget with its colours set, which is the only way to
+    get the overlay's palette into the menu.
+    """
+
     def __init__(self, tk, cfg: Config, aim: Aim, game: Game):
         self.tk = tk
         self.cfg = cfg
         self.aim = aim
         self.game = game
         self.vars = {}
+        self.sliders = {}
+        self.bind_labels = {}
+        self.pages = {}
+        self.tabs = {}
+        self.current = "esp"
+        self.capture = None
         self.visible = False           # starts hidden: focus belongs to the game
         self.on_hide = None
+        self.on_exit = None
+        self.renderer = None
+
         self.win = tk.Toplevel()
         self.win.title("plate")
         self.win.attributes("-topmost", True)
-        self.win.geometry("320x470+24+24")
+        self.win.geometry("408x530+28+28")
+        self.win.minsize(392, 470)
+        self.win.configure(bg=UI["bg"])
         self.win.withdraw()
+        self.win.protocol("WM_DELETE_WINDOW", self.toggle)
+        self.win.update_idletasks()
+        dark_titlebar(self.win)
 
-        tk.Label(self.win, text="F1 hide   x close   F2 exit",
-                 anchor="w").pack(fill="x", padx=8, pady=(8, 4))
-        for label, attr in (("esp", "esp_on"), ("boxes", "box"),
-                            ("skeleton", "skeleton"), ("health bar", "health"),
-                            ("index label", "names"), ("draw teammates", "teammates"),
-                            ("aim", "aim_on"), ("triggerbot", "trigger_on")):
-            var = tk.BooleanVar(value=bool(getattr(cfg, attr)))
-            tk.Checkbutton(self.win, text=label, variable=var, anchor="w",
-                           command=lambda a=attr, v=var: setattr(cfg, a, bool(v.get()))
-                           ).pack(fill="x", padx=12)
-            self.vars[attr] = var
+        self._header()
+        self._tabstrip()
+        self._footer()
 
-        for label, attr, lo, hi, step in (
-                ("aim fov px", "aim_fov_px", 20, 900, 10),
-                ("aim smooth", "aim_smooth", 1, 6, 0.1),
-                ("aim settle px", "aim_settle_px", 0, 8, 0.1),
-                ("aim step", "aim_max_step", 5, 400, 5),
-                ("aim lead ms", "aim_lead_ms", 0, 120, 5),
-                ("sens", "sens", 0.1, 6, 0.05),
-                ("m_yaw", "m_yaw", 0.005, 0.05, 0.001),
-                ("esp dist m", "max_dist_m", 0, 400, 5),
-                ("ghost ms", "ghost_ms", 0, 10000, 100),
-                ("trigger px", "trigger_px", 1, 40, 1)):
-            self._slider(label, attr, lo, hi, step)
+        self.body = tk.Frame(self.win, bg=UI["bg"])
+        self.body.pack(fill="both", expand=True)
 
-        self.status = tk.Label(self.win, text="", anchor="w", justify="left",
-                               font=("Consolas", 10))
-        self.status.pack(fill="x", padx=10, pady=8)
+        self._page_esp()
+        self._page_aim()
+        self._page_trig()
+        self._page_misc()
+        self._page_status()
+        self.show("esp")
 
-    def _slider(self, label, attr, lo, hi, step):
-        frame = self.tk.Frame(self.win)
-        frame.pack(fill="x", padx=10, pady=1)
-        self.tk.Label(frame, text=label, width=13, anchor="w").pack(side="left")
-        var = self.tk.DoubleVar(value=float(getattr(self.cfg, attr)))
-        self.tk.Scale(frame, from_=lo, to=hi, orient="horizontal", variable=var,
-                      resolution=step, showvalue=True,
-                      command=lambda _v, a=attr, v=var: setattr(self.cfg, a, float(v.get()))
-                      ).pack(side="left", fill="x", expand=True)
+    # -- chrome -----------------------------------------------------------
+
+    def _header(self):
+        head = self.tk.Frame(self.win, bg=UI["bg"])
+        head.pack(fill="x", padx=14, pady=(12, 4))
+        dot = self.tk.Canvas(head, width=10, height=10, bg=UI["bg"],
+                             highlightthickness=0, bd=0)
+        dot.create_oval(1, 1, 9, 9, fill=UI["accent"], outline="")
+        dot.pack(side="left", padx=(0, 8))
+        self.tk.Label(head, text="plate", bg=UI["bg"], fg=UI["text"],
+                      font=("Consolas", 13, "bold")).pack(side="left")
+        self.tk.Label(head, text="F1 hide    x close    F2 exit", bg=UI["bg"],
+                      fg=UI["dim"], font=UI["small"]).pack(side="right")
+
+    def _tabstrip(self):
+        strip = self.tk.Frame(self.win, bg=UI["bg"])
+        strip.pack(fill="x", padx=10, pady=(6, 0))
+        for key, title in (("esp", "ESP"), ("aim", "AIM"), ("trig", "TRIGGER"),
+                           ("misc", "MISC"), ("status", "STATUS")):
+            lbl = self.tk.Label(strip, text=title, bg=UI["bg"], fg=UI["dim"],
+                                font=UI["font"], padx=12, pady=6, cursor="hand2")
+            lbl.bind("<Button-1>", lambda _e, k=key: self.show(k))
+            lbl.pack(side="left")
+            self.tabs[key] = lbl
+        self.tk.Frame(self.win, bg=UI["line"], height=1).pack(
+            fill="x", padx=12, pady=(0, 2))
+
+    def _footer(self):
+        foot = self.tk.Frame(self.win, bg=UI["bg"])
+        foot.pack(fill="x", padx=14, pady=(4, 12), side="bottom")
+        self.tk.Label(foot, text="settings save on F2 or exit", bg=UI["bg"],
+                      fg=UI["dim"], font=UI["small"]).pack(side="left")
+        self._button(foot, "exit", self._exit).pack(side="right")
+        self._button(foot, "defaults", self.reset).pack(side="right", padx=6)
+        self._button(foot, "save", self._save, accent=True).pack(side="right")
+
+    def _button(self, parent, text, cmd, accent=False):
+        return self.tk.Button(
+            parent, text=text, command=cmd, relief="flat", bd=0,
+            bg=UI["accent"] if accent else UI["panel"],
+            fg="#0a1410" if accent else UI["text"],
+            activebackground=UI["accent2"], activeforeground="#0a1410",
+            font=("Segoe UI", 9, "bold" if accent else "normal"),
+            padx=12, pady=4, cursor="hand2", highlightthickness=0)
+
+    # -- page plumbing ----------------------------------------------------
+
+    def _page(self, key):
+        page = self.tk.Frame(self.body, bg=UI["bg"])
+        self.pages[key] = page
+        return page
+
+    def show(self, key):
+        for k, page in self.pages.items():
+            if k == key:
+                page.pack(fill="both", expand=True)
+            else:
+                page.pack_forget()
+        for k, lbl in self.tabs.items():
+            on = k == key
+            lbl.config(fg=UI["accent"] if on else UI["dim"],
+                       font=("Segoe UI", 9, "bold") if on else UI["font"])
+        self.current = key
+
+    def _section(self, parent, text):
+        self.tk.Label(parent, text=text.upper(), bg=UI["bg"], fg=UI["dim"],
+                      font=("Segoe UI", 8, "bold"), anchor="w").pack(
+                          fill="x", padx=14, pady=(12, 3))
+
+    def _row(self, parent, text="", top=2):
+        row = self.tk.Frame(parent, bg=UI["bg"])
+        row.pack(fill="x", padx=14, pady=top)
+        row.columnconfigure(1, weight=1)
+        if text:
+            self.tk.Label(row, text=text, bg=UI["bg"], fg=UI["text"],
+                          font=UI["font"], anchor="w").grid(row=0, column=0,
+                                                            sticky="w")
+        return row
+
+    def _note(self, parent, text):
+        self.tk.Label(parent, text=text, bg=UI["bg"], fg=UI["dim"],
+                      font=UI["small"], anchor="w", justify="left",
+                      wraplength=372).pack(fill="x", padx=14, pady=(0, 2))
+
+    # -- controls ---------------------------------------------------------
+
+    def _toggle(self, parent, attr, text):
+        row = self._row(parent, text)
+        var = self.tk.BooleanVar(value=bool(getattr(self.cfg, attr)))
+        lbl = self.tk.Label(row, font=("Segoe UI", 8, "bold"), padx=6,
+                            cursor="hand2")
+
+        def paint():
+            on = bool(var.get())
+            lbl.config(text="on" if on else "off",
+                       bg=UI["accent"] if on else UI["panel"],
+                       fg="#0a1410" if on else UI["dim"])
+
+        def flip(_event=None):
+            var.set(not bool(var.get()))
+            setattr(self.cfg, attr, bool(var.get()))
+            paint()
+
+        lbl.grid(row=0, column=2, sticky="e")
+        lbl.bind("<Button-1>", flip)
+        var.trace_add("write", lambda *_: paint())
+        paint()
         self.vars[attr] = var
+
+    def _slider(self, parent, attr, text, lo, hi, step, fmt="{:.2f}"):
+        row = self._row(parent, text, top=1)
+        holder = self.tk.Frame(row, bg=UI["bg"])
+        holder.grid(row=0, column=1, sticky="ew", padx=(12, 8))
+        val = self.tk.Label(row, width=6, anchor="e", bg=UI["bg"],
+                            fg=UI["dim"], font=UI["mono"])
+        val.grid(row=0, column=2, sticky="e")
+
+        def changed(v):
+            setattr(self.cfg, attr, v)
+            text_now = fmt.format(v)
+            if val.cget("text") != text_now:
+                val.config(text=text_now)
+
+        slider = Slider(self.tk, holder, lo, hi, step,
+                        float(getattr(self.cfg, attr)), fmt, changed)
+        changed(float(getattr(self.cfg, attr)))
+        self.sliders[attr] = slider
+
+    def _bind(self, parent, attr, text, note):
+        row = self._row(parent, text)
+        lbl = self.tk.Label(row, text=key_name(int(getattr(self.cfg, attr))),
+                            bg=UI["panel"], fg=UI["accent2"], font=UI["mono"],
+                            padx=10, pady=2, cursor="hand2")
+        lbl.grid(row=0, column=2, sticky="e")
+        lbl.bind("<Button-1>", lambda _e: self._capture(attr, lbl))
+        self.bind_labels[attr] = lbl
+        if attr in NUM_FIELDS:
+            self.vars[attr] = self.tk.DoubleVar(
+                value=float(getattr(self.cfg, attr)))
+        self._note(parent, note)
+
+    def _capture(self, attr, lbl):
+        """Click a bind, press a key. Polls GetAsyncKeyState so it works while
+        the panel is not focused, and waits for the opening click to be released
+        first or it would capture itself."""
+        if self.capture:
+            return
+        self.capture = attr
+        lbl.config(text="press a key", fg=UI["warn"])
+        started = time.monotonic()
+
+        def restore():
+            self.capture = None
+            lbl.config(text=key_name(int(getattr(self.cfg, attr))),
+                       fg=UI["accent2"])
+
+        def poll():
+            elapsed = time.monotonic() - started
+            if elapsed > 6.0:
+                restore()
+                return
+            mouse_down = any(key_down(v) for v in (0x01, 0x02, 0x04, 0x05, 0x06))
+            if elapsed < 0.25 or mouse_down:
+                self.win.after(40, poll)
+                return
+            for vk in list(range(0x01, 0x07)) + list(range(0x08, 0xFE)):
+                if vk in (VK_F1, VK_F2, VK_X, VK_ESC):
+                    continue
+                if key_down(vk):
+                    setattr(self.cfg, attr, vk)
+                    if attr in self.vars:
+                        self.vars[attr].set(float(vk))
+                    restore()
+                    return
+            self.win.after(40, poll)
+
+        self.win.after(40, poll)
+
+    # -- pages ------------------------------------------------------------
+
+    def _page_esp(self):
+        page = self._page("esp")
+        self._section(page, "Draw")
+        self._toggle(page, "esp_on", "overlay")
+        self._toggle(page, "box", "boxes")
+        self._toggle(page, "skeleton", "skeleton")
+        self._toggle(page, "health", "health bar")
+        self._toggle(page, "names", "index + hp label")
+        self._toggle(page, "teammates", "draw teammates")
+
+        self._section(page, "Range and ghosts")
+        self._slider(page, "max_dist_m", "max distance m", 0, 300, 5, "{:.0f}")
+        self._note(page, "0 draws every distance.")
+        self._slider(page, "ghost_ms", "ghost box ms", 0, 8000, 100, "{:.0f}")
+        self._note(page, "faint box on the last known spot of a body the server\n"
+                        "stopped sending. 0 turns it off.")
+
+    def _page_aim(self):
+        page = self._page("aim")
+        self._section(page, "Aim")
+        self._toggle(page, "aim_on", "aimbot")
+        self._bind(page, "aim_bind", "hold to aim", "click the key, then press")
+
+        self._section(page, "Shape")
+        self._slider(page, "aim_fov_px", "fov px", 20, 900, 10, "{:.0f}")
+        self._note(page, "how far off the crosshair a body can be and still be taken.")
+        self._slider(page, "aim_smooth", "smooth", 1, 6, 0.1, "{:.1f}")
+        self._note(page, "1 locks. higher divides every correction.")
+        self._slider(page, "aim_settle_px", "settle px", 0, 8, 0.1, "{:.1f}")
+        self._note(page, "stop correcting inside this error.")
+        self._slider(page, "aim_max_step", "max step", 5, 400, 5, "{:.0f}")
+        self._note(page, "ceiling on one correction, in mouse counts.")
+        self._slider(page, "aim_lead_ms", "lead ms", 0, 120, 5, "{:.0f}")
+        self._note(page, "0 aims at the model. raise it if shots land behind "
+                         "strafing players.")
+
+    def _page_misc(self):
+        page = self._page("misc")
+        self._section(page, "Sensitivity")
+        self._slider(page, "sens", "game sens", 0.1, 6, 0.05, "{:.2f}")
+        self._slider(page, "m_yaw", "m_yaw", 0.005, 0.05, 0.001, "{:.3f}")
+        self._note(page, "the real ratio is measured at runtime, so these only seed it.")
+
+        self._section(page, "Switches")
+        self._toggle(page, "aim_flip_yaw", "flip yaw")
+        self._toggle(page, "aim_flip_pitch", "flip pitch")
+        self._toggle(page, "aim_refocus", "grab focus while aiming")
+        self._note(page, "flip only if the aim pulls the wrong way. focus handles "
+                         "the cursor appearing.")
+
+    def _page_trig(self):
+        page = self._page("trig")
+        self._section(page, "Triggerbot")
+        self._toggle(page, "trigger_on", "triggerbot")
+        self._bind(page, "trigger_bind", "hold to fire", "click the key, then press")
+        self._section(page, "Timing")
+        self._slider(page, "trigger_px", "on target px", 1, 40, 1, "{:.0f}")
+        self._note(page, "how close to the head counts as on target.")
+        self._slider(page, "trigger_delay_ms", "min gap ms", 0, 500, 5, "{:.0f}")
+
+    def _page_status(self):
+        page = self._page("status")
+        self.status = self.tk.Label(page, text="", anchor="nw", justify="left",
+                                    bg=UI["bg"], fg=UI["text"], font=UI["mono"])
+        self.status.pack(fill="both", expand=True, padx=14, pady=(10, 4))
+        self.notes = self.tk.Label(page, text="", anchor="nw", justify="left",
+                                   bg=UI["bg"], fg=UI["warn"], font=UI["small"],
+                                   wraplength=370)
+        self.notes.pack(fill="x", padx=14, pady=(0, 8))
+
+    # -- actions ----------------------------------------------------------
 
     def toggle(self):
         if self.visible:
             self.win.withdraw()
         else:
             self.win.deiconify()
+            self.win.lift()
         self.visible = not self.visible
         if not self.visible and self.on_hide:
             self.on_hide()      # closing the panel hands focus back to the game
+
+    def _save(self):
+        self.cfg.save()
+
+    def _exit(self):
+        if self.on_exit:
+            self.on_exit()
+
+    def reset(self):
+        """Back to the defaults in DEFAULT_INI, without touching plate.ini on
+        disk until the next save."""
+        import tempfile
+        path = os.path.join(tempfile.gettempdir(), "_plate_defaults.ini")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(DEFAULT_INI)
+        ref = Config(path)
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        for attr in list(BOOL_FIELDS) + list(NUM_FIELDS):
+            setattr(self.cfg, attr, getattr(ref, attr))
+        self.sync()
 
     def sync(self):
         for attr, var in self.vars.items():
@@ -1517,17 +1922,51 @@ class Menu:
                     var.set(bool(value))
             elif abs(float(var.get()) - float(value)) > 1e-9:
                 var.set(float(value))
+        for attr, slider in self.sliders.items():
+            slider.set_value(float(getattr(self.cfg, attr)))
+        for attr, lbl in self.bind_labels.items():
+            if self.capture == attr:
+                continue
+            text = key_name(int(getattr(self.cfg, attr)))
+            if lbl.cget("text") != text:
+                lbl.config(text=text)
 
     def tick_status(self):
-        cfg, g, aim = self.cfg, self.game, self.aim
-        self.status.config(
-            text=(f"aim list {aim.list_n}   target {aim.target}   "
-                  f"err {aim.last_px:.1f} px   moves {aim.moves}\n"
-                  f"dx {aim.last_dx:+d},{aim.last_dy:+d}   "
-                  f"dpp {aim.dpp:.4f} deg/count\n"
-                  f"pitch 0x{g.pitch_in_use:X}"
-                  f"{'' if g.pitch else ' (not detected - menu or wrong offsets)'}\n"
-                  f"reads {g.p.reads}"))
+        g, aim, cfg = self.game, self.aim, self.cfg
+        r = self.renderer
+        ghosts = len(r.ghosts) if r else 0
+        fps = f"{r.fps:.1f}" if r else "-"
+        pitch = f"0x{g.pitch_in_use:X}" + ("" if g.pitch else "  not detected")
+        dpp = f"{aim.dpp:.4f}" if aim.dpp else "-  (seeding)"
+
+        def pair(k1, v1, k2="", v2=""):
+            left = f"{k1:<10}{str(v1):<10}"
+            return left + (f"{k2:<8}{v2}" if k2 else "")
+
+        self.status.config(text="\n".join((
+            pair("fps", fps, "reads", g.p.reads),
+            pair("pitch", pitch),
+            pair("cand", len(g.cands), "ghosts", ghosts),
+            "",
+            pair("target", aim.target),
+            pair("error", f"{aim.last_px:.1f} px"),
+            pair("aimable", aim.list_n),
+            pair("dx,dy", f"{aim.last_dx:+d},{aim.last_dy:+d}"),
+            pair("dpp", dpp),
+            pair("moves", aim.moves),
+        )))
+
+        if not g.pitch:
+            note = ("slot pitch not detected. In a round that means dwEntityList "
+                    "is stale for this build.")
+        elif aim.list_n == 0 and cfg.aim_on:
+            note = ("aim has no bodies: nothing inside the fov, or every candidate "
+                    "is dead, a teammate, or behind you.")
+        else:
+            note = ""
+        if self.notes.cget("text") != note:
+            self.notes.config(text=note)
+
 
 
 # ---------------------------------------------------------------------- draw
@@ -1542,9 +1981,17 @@ class Renderer:
         self.trace = trace
         self.trace_at = 0.0
         self.t0 = time.monotonic()
+        self.fps = 0.0
+        self.last_frame = 0.0
 
     def draw(self):
         cfg, ov, g = self.cfg, self.ov, self.g
+        stamp = time.monotonic()
+        if self.last_frame:
+            dt = stamp - self.last_frame
+            if dt > 0:
+                self.fps = 0.85 * self.fps + 0.15 * (1.0 / dt)
+        self.last_frame = stamp
         ov.clear()
         me, team = g.local_player()
         if not me:
@@ -1941,12 +2388,13 @@ def run_overlay(cfg: Config, game):
         focus_window(game_hwnd)
 
     menu.on_hide = lambda: ensure_focus(True)
+    menu.renderer = renderer
     aim.focus_hook = ensure_focus
     overlay.root.after(300, lambda: ensure_focus(True))
 
     threading.Thread(target=aim.run, daemon=True).start()
 
-    state = {"f1": False, "f2": False, "x": False}
+    state = {"f1": False, "f2": False, "x": False, "esc": False}
 
     def edge(vk: int, name: str) -> bool:
         now = key_down(vk)
@@ -1954,18 +2402,25 @@ def run_overlay(cfg: Config, game):
         state[name] = now
         return fired
 
+    def shutdown():
+        cfg.save()
+        aim.stop.set()
+        if trace:
+            trace.close()
+        overlay.root.destroy()
+
+    menu.on_exit = shutdown     # the panel's exit button does the same as F2
+
     def tick():
         try:
             if edge(VK_F1, "f1"):
                 menu.toggle()
             if edge(VK_X, "x") and menu.visible:
                 menu.toggle()
+            if edge(VK_ESC, "esc") and menu.visible:
+                menu.toggle()
             if edge(VK_F2, "f2"):
-                cfg.save()
-                aim.stop.set()
-                if trace:
-                    trace.close()
-                overlay.root.destroy()
+                shutdown()
                 return
             if cfg.esp_on:
                 renderer.draw()
