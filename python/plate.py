@@ -77,6 +77,14 @@ k32.Module32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(MODULEENTRY32W)]
 GAME_EXE = "cs2.exe"
 GAME_MODULE = "client.dll"
 
+# Click-through is done in the window procedure, not with extended styles: see
+# Overlay._click_through for why the style route is a trap.
+GWLP_WNDPROC = -4
+WM_NCHITTEST = 0x0084
+HTTRANSPARENT = -1
+WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+_WND_HOOKS = []
+
 
 def find_pid(name: str) -> int:
     snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
@@ -341,6 +349,7 @@ class Game:
         self.pitch_at = 0.0
         self.cands: list[Entity] = []
         self.cands_at = 0.0
+        self.snap_cache: dict[tuple, tuple[float, list, list]] = {}
 
     # -- primitives -------------------------------------------------------
 
@@ -379,7 +388,12 @@ class Game:
         A chunk read at the wrong pitch never touches offset 0 of an entry, so
         the list shows a handful of unrelated objects and the ESP is empty while
         the server in front of you is full. Our own pawn is the one entity that
-        must be in the list, so the pitch that finds it is the pitch in use."""
+        must be in the list, so the pitch that finds it is the pitch in use.
+
+        Two phases, because a wrong pitch must cost almost nothing: phase one
+        searches each chunk for our pawn's pointer at slot boundaries only (no
+        per-slot process reads), phase two scores the one chunk that matched by
+        counting client-class pointers there."""
         if self.pitch:
             return self.pitch
         now = time.monotonic()
@@ -398,7 +412,6 @@ class Game:
         span = self.off.entChunkMask + 1
         best, best_hits = 0, -1
         for pitch in PITCH_CANDIDATES:
-            hits, found = 0, False
             for ci in range(CHUNK_COUNT):
                 chunk = self.chunk_ptr(root, ci)
                 if not self.real_chunk(chunk):
@@ -406,24 +419,31 @@ class Game:
                 raw = self.p.read(chunk, span * pitch)
                 if raw is None:
                     continue
+
+                found = False
+                for slot in range(span):
+                    if struct.unpack_from("<Q", raw, slot * pitch)[0] == me:
+                        found = True
+                        break
+                if not found:
+                    continue
+
+                hits = 0
                 for slot in range(span):
                     ent = struct.unpack_from("<Q", raw, slot * pitch)[0]
                     if not ent:
                         continue
-                    if ent == me:
-                        found = True
                     vt = self.p.u64(ent)
                     if self.p.client <= vt < self.p.end:
                         hits += 1
-                if found:
-                    break
-            if not found:
-                continue
-            if hits > best_hits:
-                best, best_hits = pitch, hits
+                if hits > best_hits:
+                    best, best_hits = pitch, hits
+                break                      # our chunk decides this pitch
+
         if best:
             with self.lock:
                 self.pitch = best
+                self.chunk_cache.clear()   # length and offsets changed
         return best
 
     @property
@@ -673,12 +693,29 @@ class Game:
             with self.lock:
                 self.cands = found
                 self.cands_at = time.monotonic()
+                self.snap_cache.clear()
             return found
 
     def snapshot(self, team: int, me: int, include_team: bool = True):
         """(entities, drops) - everything the draw and the aim need, plus the
-        reason each candidate was left out."""
-        if not self.cands or time.monotonic() - self.cands_at > 0.40:
+        reason each candidate was left out.
+
+        Cached for 8 ms: the aim thread asks 250 times a second and the renderer
+        60, and both would otherwise pay for the same reads twice. Eight
+        milliseconds is under one frame at any refresh rate, so nothing on screen
+        is ever a frame behind because of it."""
+        key = (team, me, include_team)
+        now = time.monotonic()
+        with self.lock:
+            hit = self.snap_cache.get(key)
+            if hit and now - hit[0] < 0.008:
+                return hit[1], hit[2]
+
+        if not self.cands or now - self.cands_at > 0.40:
+            # A cooldown, or an empty list would re-walk 32 chunks on every frame
+            # and every aim tick, which is a 60 Hz sweep for nothing.
+            if not self.cands and now - self.cands_at < 0.25:
+                return [], []
             self.scan()
 
         out: list[Entity] = []
@@ -737,6 +774,10 @@ class Game:
             e.head = head if head else (origin[0], origin[1], origin[2] + 72.0)
             out.append(e)
 
+        with self.lock:
+            if len(self.snap_cache) > 8:
+                self.snap_cache.clear()
+            self.snap_cache[key] = (now, out, drops)
         return out, drops
 
     # -- camera -----------------------------------------------------------
@@ -785,7 +826,6 @@ def rgb(c) -> str:
 
 class Overlay:
     """Transparent, click-through, always-on-top canvas the size of the screen."""
-
     def __init__(self, tk):
         self.tk = tk
         self.root = tk.Tk()
@@ -806,18 +846,34 @@ class Overlay:
         self._click_through()
 
     def _click_through(self):
-        GWL_EXSTYLE = -20
-        WS_EX_LAYERED = 0x00080000
-        WS_EX_TRANSPARENT = 0x00000020
-        WS_EX_TOOLWINDOW = 0x00000080
+        """Click-through without touching the extended styles.
+
+        Setting WS_EX_TRANSPARENT with SetWindowLongPtr destroys the layered
+        colour key that `-transparentcolor` installs, and the whole window stops
+        painting - it becomes a hole you cannot see or click. Subclassing the
+        window procedure and answering WM_NCHITTEST with HTTRANSPARENT does the
+        same job for the mouse and leaves painting alone."""
         u32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
         u32.GetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int]
         u32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
         u32.SetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_ssize_t]
+        u32.CallWindowProcW.restype = ctypes.c_ssize_t
+        u32.CallWindowProcW.argtypes = [ctypes.c_void_p, wt.HWND, wt.UINT,
+                                        wt.WPARAM, wt.LPARAM]
+
+        self.root.update()
         hwnd = wt.HWND(int(self.root.winfo_id()))
-        style = u32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
-        u32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE,
-                              style | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW)
+        old = u32.GetWindowLongPtrW(hwnd, GWLP_WNDPROC)
+
+        def handler(h, msg, wp, lp):
+            if msg == WM_NCHITTEST:
+                return HTTRANSPARENT
+            return u32.CallWindowProcW(ctypes.c_void_p(old), h, msg, wp, lp)
+
+        proc = WNDPROC(handler)
+        u32.SetWindowLongPtrW(hwnd, GWLP_WNDPROC,
+                              ctypes.cast(proc, ctypes.c_void_p).value or 0)
+        _WND_HOOKS.append(proc)          # the callback must outlive this call
 
     def clear(self):
         self.canvas.delete("all")
@@ -874,6 +930,70 @@ def click():
 
 def key_down(vk: int) -> bool:
     return bool(u32.GetAsyncKeyState(vk) & 0x8000)
+
+
+# ---------------------------------------------------------------------- demo
+
+BONE_SHAPE = {
+    PELVIS: (0.0, 0.0, 40.0), SPINE1: (0.0, 0.0, 48.0), SPINE2: (0.0, 0.0, 56.0),
+    SPINE3: (0.0, 0.0, 64.0), NECK: (0.0, 0.0, 68.0), HEAD: (0.0, 0.0, 72.0),
+    L_SHLDR: (0.0, 6.0, 64.0), R_SHLDR: (0.0, -6.0, 64.0),
+    L_ELBOW: (0.0, 12.0, 52.0), R_ELBOW: (0.0, -12.0, 52.0),
+    L_HAND: (0.0, 16.0, 40.0), R_HAND: (0.0, -16.0, 40.0),
+    L_HIP: (0.0, 4.0, 38.0), R_HIP: (0.0, -4.0, 38.0),
+    L_KNEE: (0.0, 5.0, 20.0), R_KNEE: (0.0, -5.0, 20.0),
+    L_FOOT: (0.0, 6.0, 2.0), R_FOOT: (0.0, -6.0, 2.0),
+}
+
+
+class DemoGame:
+    """A synthetic match. Same interface as Game, no process.
+
+    It exists so the overlay, the projection, the skeleton and the ghost boxes
+    can be checked on a machine with no CS2 running - if the boxes drift across
+    the screen here, the drawing half is fine and anything wrong later is a
+    read."""
+
+    def __init__(self):
+        self.t0 = time.monotonic()
+        self.pitch = 0x70
+        self.p = type("Proc", (), {"reads": 0})()
+        self.cands = [Entity(200 + i, 0x1000 + i) for i in range(4)]
+
+    @property
+    def pitch_in_use(self) -> int:
+        return 0x70
+
+    def local_player(self):
+        return 0x1000, 2
+
+    def camera(self, me: int, recoil_scale: float = 1.0):
+        t = time.monotonic() - self.t0
+        return (0.0, 0.0, 64.0), (0.0, 22.0 * math.sin(t * 0.35), 0.0)
+
+    def snapshot(self, team: int, me: int, include_team: bool = True):
+        t = time.monotonic() - self.t0
+        out = []
+        for i in range(4):
+            # One body blinks out on a cycle, so the ghost box is visible.
+            if i == 2 and (t % 6.0) > 4.0:
+                continue
+            e = Entity(200 + i, 0x1000 + i)
+            e.health = 100 - i * 18
+            e.team = 3 if i % 2 else 2
+            e.known_team = True
+            e.friendly = e.team == team
+            e.by_class = True
+            origin = (500.0 + i * 140.0, -260.0 + i * 150.0 + 40.0 * math.sin(t + i),
+                      0.0)
+            e.origin = origin
+            e.head = (origin[0], origin[1], origin[2] + 72.0)
+            e.bones = {b: (origin[0] + o[0], origin[1] + o[1], origin[2] + o[2])
+                       for b, o in BONE_SHAPE.items()}
+            out.append(e)
+        if not include_team:
+            out = [e for e in out if not e.friendly]
+        return out, []
 
 
 # ---------------------------------------------------------------------- aim
@@ -1254,8 +1374,10 @@ class Renderer:
                 continue
             box_w = max(3.0, min(height * 0.46, w * 0.6))
             cx = (ph[0] + pf[0]) * 0.5
+            # Grey, not the entity colour: this is "last known", and painting it
+            # green would read as a player standing there.
             self.ov.dashed(cx - box_w * 0.5, min(ph[1], pf[1]),
-                           cx + box_w * 0.5, max(ph[1], pf[1]), rgb(BOX_COLOUR))
+                           cx + box_w * 0.5, max(ph[1], pf[1]), "#8a8a8a")
 
     def _trace_text(self, body: str):
         """One line a second, whatever the state. A trace that stops writing when
@@ -1270,9 +1392,6 @@ class Renderer:
         self.trace.flush()
 
     def _trace(self, me, team, ents, drops, now):
-        if now - self.trace_at < 1.0:
-            return
-        self.trace_at = now
         counts = {}
         for _i, why in drops:
             counts[why] = counts.get(why, 0) + 1
@@ -1443,20 +1562,21 @@ def run_verify(game: Game):
     return 0 if ok else 1
 
 
-def run_overlay(proc: Proc, off: Offsets, cfg: Config):
+def run_overlay(cfg: Config, game):
     import tkinter as tk
 
-    game = Game(proc, off)
     aim = Aim(game, cfg)
     overlay = Overlay(tk)
     cfg.screen_w, cfg.screen_h = overlay.w, overlay.h
     menu = Menu(tk, cfg, aim, game)
-    try:
-        trace = open("plate_trace.txt", "w", encoding="utf-8")
-        trace.write(f"plate (python)  {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
-        trace.flush()
-    except OSError:
-        trace = None
+    trace = None
+    if not isinstance(game, DemoGame):
+        try:
+            trace = open("plate_trace.txt", "w", encoding="utf-8")
+            trace.write(f"plate (python)  {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+            trace.flush()
+        except OSError:
+            trace = None
     renderer = Renderer(game, cfg, overlay, aim, trace)
 
     threading.Thread(target=aim.run, daemon=True).start()
@@ -1506,10 +1626,15 @@ def main(argv):
     off = load_offsets()
     if "--selftest" in argv:
         return run_selftest()
+    cfg = Config(os.path.join(here, "plate.ini"))
+    if "--demo" in argv:
+        # No game, no process: synthetic bodies on the real overlay.
+        return run_overlay(cfg, DemoGame())
     try:
         proc = Proc()
     except RuntimeError as exc:
         print(f"plate: {exc}")
+        print("       (python plate.py --demo runs the drawing half without CS2)")
         return 1
     print(f"plate: cs2.exe pid {proc.pid}  client.dll 0x{proc.client:X} "
           f"({proc.client_size / 1048576:.1f} MB)")

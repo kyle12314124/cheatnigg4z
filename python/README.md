@@ -44,6 +44,7 @@ VK works too (`0x10` shift, `0x12` alt, `0x41` A …).
 ```
 python plate.py             overlay + aim
 python plate.py --selftest  maths, config and offset parsing - no game needed
+python plate.py --demo      synthetic bodies on the real overlay - no game needed
 python plate.py --verify    offsets against the live process, one line each
 python plate.py --scan      raw entity-list walk, chunk by chunk
 python plate.py --why       every candidate with the reason it was dropped
@@ -51,6 +52,11 @@ python plate.py --why       every candidate with the reason it was dropped
 
 `--selftest` is the first thing to run after installing Python. If it passes,
 the machine is fine and any remaining problem is offsets or a game state.
+
+`--demo` is the second: four synthetic bodies walk around the real overlay with
+boxes, skeletons, health bars and a blinking one that leaves a grey ghost box.
+If those move smoothly over the desktop, the drawing half is proven and anything
+wrong later is a read.
 
 ## How it reads the game
 
@@ -69,6 +75,21 @@ The pitch detection exists because it is the one offset that cannot be
 configured safely: read a 0x78 chunk at 0x70 and every entry is eight bytes off,
 so offset 0 — the entity — is never touched, and the list looks empty while a
 match is running.
+
+## How the overlay works
+
+| piece | how |
+|---|---|
+| window | `tkinter` toplevel, `overrideredirect`, `-topmost`, `-transparentcolor` for the background key |
+| click-through | `WM_NCHITTEST` answered with `HTTRANSPARENT`, **not** `WS_EX_TRANSPARENT` |
+| drawing | canvas items recreated each frame (boxes, skeletons, health bars, ghost boxes) |
+| aim input | `SendInput` with `MOUSEEVENTF_MOVE`, relative counts |
+
+The click-through detail matters: setting `WS_EX_TRANSPARENT` on a window that
+Tk has made layered with a colour key **destroys the key**, and the overlay
+becomes an invisible hole — it paints nothing and passes nothing. Returning
+`HTTRANSPARENT` from the window procedure gives the same "mouse goes through"
+behaviour without touching the layered attributes.
 
 ## Aim
 
