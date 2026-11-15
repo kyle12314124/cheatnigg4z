@@ -27,7 +27,7 @@ struct AimCfg {
 
     bool  visible_only = false; // true = only aim at pawns the engine says you see
     bool  invert_y = false;     // flip the vertical direction (inverted mouse in game)
-    float max_dist_m = 200.f;   // 0 = unlimited
+    float max_dist_m = 0.f;     // 0 = unlimited: distance is not a target question
 
     // Demo-shape shaping. None of this changes where the crosshair ends up, only
     // how long it takes to get there - which is the part that is visible in a

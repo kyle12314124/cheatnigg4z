@@ -636,6 +636,41 @@ file.
 
 `--notrace` turns it off.
 
+### the same numbers are in the panel — `why` tab
+
+Nobody should have to open a file mid-round. The panel has a `why` tab that shows
+the live sample: candidates, drawn, the enemy/team/unknown split, dormant and stale
+counts, the aim target and how many bodies the solver received, then every dropped
+candidate with its reason.
+
+That tab is the answer to "how do we fix this": it names the missing player. Three
+readings, three different files:
+
+```
+cand 10  drawn 4   (5 dead, 1 teammate)      -> complete. the scoreboard's "alive"
+                                                count is the number to compare
+cand  6  drawn 5   (1 dormant, never seen)   -> a player the network never sent us a
+                                                position for; nothing external can
+                                                invent one
+aiments 0          while enemies are in front -> the solver is being handed an empty
+                                                list; the maths is irrelevant
+```
+
+### two settings that could only ever remove targets
+
+Both were defaults nobody chose, and both are now forced off on load:
+
+```cpp
+a.visible_only = false;              // the aim had its own wall check
+if (a.max_dist_m == 200.f) a.max_dist_m = 0.f;   // anything past 200 m was ignored
+```
+
+`aim.visible_only` gated the solver on **your own observer bit**. When that bit is
+wrong - a slot derivation that drifts, a spectator frame, a build where the mask
+moves - the ESP still draws everything (it reads no mask by default) while the aim
+finds nothing. That is precisely "the ESP works and the aimbot is dead", and it is
+a wall check, which is not something anybody ever asked the aim for.
+
 ## The flick that only happens against real players — the lead was reading a stair as a speed
 
 Bots were fine. Real players flicked. That is not a tuning difference, it is a

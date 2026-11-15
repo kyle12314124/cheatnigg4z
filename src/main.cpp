@@ -57,9 +57,26 @@ static Process g_proc;
 static bool g_demo = false;
 static std::atomic<bool> g_menu_open{ false };
 
-// One line a second: what the list offered, what was drawn, and why the rest was
-// not. This is the only honest way to answer "it works on bots" after the fact.
+// One sample a second: what the list offered, what was drawn, and why the rest
+// was not. Written to plate_trace.txt and mirrored into the panel, because "it
+// works on bots" is a claim about data and the data has to be visible.
+struct DiagSnap {
+    std::uint64_t at = 0;
+    int cand = 0, drawn = 0, en = 0, tm = 0, unk = 0;
+    int dead = 0, dorm = 0, stale = 0, bones = 0, seen = 0;
+    int aim_idx = -1, aim_ents = 0;
+    float aim_px = 0.f;
+    struct Item { int index; const char* why; };
+    Item drops[18]{};
+    int ndrop = 0;
+    int total_drops = 0;
+    bool valid = false;
+};
+static DiagSnap g_diag;
+
 static void trace_idle(std::uint64_t now, const char* why) {
+    g_diag.valid = false;
+    g_diag.at = now;
     if (!g_trace_f || now - g_trace_at < 1000) return;
     g_trace_at = now;
     std::fprintf(g_trace_f, "t %7llu  %s\n",
@@ -67,8 +84,8 @@ static void trace_idle(std::uint64_t now, const char* why) {
     std::fflush(g_trace_f);
 }
 
-static void trace_now(const Game& g, int team, std::uintptr_t pawn, std::uint64_t now) {
-    if (!g_trace_f || now - g_trace_at < 1000) return;
+static void diag_tick(const Game& g, int team, std::uintptr_t pawn, std::uint64_t now) {
+    if (now - g_trace_at < 1000) return;
     g_trace_at = now;
 
     std::vector<Game::Drop> slips;
@@ -76,26 +93,39 @@ static void trace_now(const Game& g, int team, std::uintptr_t pawn, std::uint64_
         g.snapshot(team, pawn, /*force=*/true, /*sparse=*/false, &slips,
                    /*include_team=*/true);
 
-    int en = 0, tm = 0, unk = 0, dorm = 0, stale = 0, bones = 0, seen = 0, dead = 0;
+    DiagSnap d;
+    d.at = now;
+    d.valid = true;
+    d.cand = static_cast<int>(g.cand_snapshot().size());
+    d.drawn = static_cast<int>(ents.size());
     for (const Entity& e : ents) {
-        if (!e.team_known) ++unk;
-        else if (e.friendly) ++tm;
-        else ++en;
-        if (e.dormant) ++dorm;
-        if (e.origin_stale) ++stale;
-        if (e.bone_ok[kHead]) ++bones;
-        if (e.visible) ++seen;
+        if (!e.team_known) ++d.unk;
+        else if (e.friendly) ++d.tm;
+        else ++d.en;
+        if (e.dormant) ++d.dorm;
+        if (e.origin_stale) ++d.stale;
+        if (e.bone_ok[kHead]) ++d.bones;
+        if (e.visible) ++d.seen;
     }
 
     struct Reason { const char* why; int n; };
     Reason rs[10]{};
     int rn = 0;
-    for (const Game::Drop& d : slips) {
-        if (std::strstr(d.why, "dead")) ++dead;
+    d.total_drops = static_cast<int>(slips.size());
+    for (const Game::Drop& s : slips) {
+        if (std::strstr(s.why, "dead")) ++d.dead;
         int i = 0;
-        for (; i < rn; ++i) if (std::strcmp(rs[i].why, d.why) == 0) { ++rs[i].n; break; }
-        if (i == rn && rn < 10) { rs[rn].why = d.why; rs[rn].n = 1; ++rn; }
+        for (; i < rn; ++i) if (std::strcmp(rs[i].why, s.why) == 0) { ++rs[i].n; break; }
+        if (i == rn && rn < 10) { rs[rn].why = s.why; rs[rn].n = 1; ++rn; }
+        if (d.ndrop < 18) d.drops[d.ndrop++] = { s.index, s.why };
     }
+
+    d.aim_idx = g_aim_state.last_index;
+    d.aim_px = g_aim_state.last_px;
+    d.aim_ents = g_aim_state.ents_n;
+    g_diag = d;
+
+    if (!g_trace_f) return;
 
     char why[256]{};
     std::size_t o = 0;
@@ -106,16 +136,16 @@ static void trace_now(const Game& g, int team, std::uintptr_t pawn, std::uint64_
 
     char line[768];
     std::snprintf(line, sizeof line,
-                  "t %7llu  pawn %llX team %d  cand %zu  drawn %zu  en %d tm %d unk %d "
+                  "t %7llu  pawn %llX team %d  cand %d  drawn %d  en %d tm %d unk %d "
                   "dead %d dorm %d stale %d bones %d seen %d  aim idx %d px %.1f "
                   "frame %.1f  bind %d  aiments %d  drops [%s]",
                   static_cast<unsigned long long>(now - g_t0),
                   static_cast<unsigned long long>(pawn), team,
-                  g.cand_snapshot().size(), ents.size(), en, tm, unk, dead, dorm, stale,
-                  bones, seen, g_aim_state.last_index,
-                  static_cast<double>(g_aim_state.last_px),
+                  d.cand, d.drawn, d.en, d.tm, d.unk, d.dead, d.dorm, d.stale,
+                  d.bones, d.seen, d.aim_idx,
+                  static_cast<double>(d.aim_px),
                   static_cast<double>(g_aim_state.frame_ms),
-                  g_aim_state.aim_was_down ? 1 : 0, g_aim_state.ents_n, why);
+                  g_aim_state.aim_was_down ? 1 : 0, d.aim_ents, why);
 
     std::fputs(line, g_trace_f);
     std::fputc('\n', g_trace_f);
@@ -439,6 +469,36 @@ static bool draw_panel(const Overlay& overlay, bool live, int targets, int with_
                 ImGui::TextWrapped("Triggerbot clicks the left button through SendInput "
                                    "on its own cadence - it needs the same key held, and "
                                    "only fires while CS2 has focus.");
+                ImGui::EndTabItem();
+            }
+
+            if (ImGui::BeginTabItem("why")) {
+                const DiagSnap& d = g_diag;
+                if (!d.valid) {
+                    ImGui::TextWrapped("no sample yet - this fills once a second in a round. "
+                                       "if it stays empty the local player never resolved.");
+                } else {
+                    group("list");
+                    ImGui::Text("cand %d    drawn %d", d.cand, d.drawn);
+                    ImGui::Text("enemy %d   team %d   unknown %d", d.en, d.tm, d.unk);
+                    ImGui::Text("dead %d   dormant %d   stale %d", d.dead, d.dorm, d.stale);
+                    ImGui::Text("bones %d   seen %d", d.bones, d.seen);
+
+                    group("aim");
+                    ImGui::Text("target idx %d    px %.1f", d.aim_idx,
+                                static_cast<double>(d.aim_px));
+                    ImGui::Text("solver got %d bodies", d.aim_ents);
+                    if (d.aim_ents == 0)
+                        ImGui::TextDisabled("aim has nothing: teammates, unknown side and\n"
+                                            "cached positions are not in that list");
+
+                    group("dropped");
+                    ImGui::TextDisabled("%d candidate(s) had no box, and why", d.total_drops);
+                    for (int i = 0; i < d.ndrop; ++i)
+                        ImGui::Text("%4d  %s", d.drops[i].index, d.drops[i].why);
+                    if (d.total_drops > d.ndrop)
+                        ImGui::TextDisabled("... %d more", d.total_drops - d.ndrop);
+                }
                 ImGui::EndTabItem();
             }
 
@@ -1086,7 +1146,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdline, int) {
                 observer_bit = game->player_slot();
                 derived_bit = game->derived_slot();
                 controller_idx = game->viewer_slot();
-                trace_now(*game, team, pawn, now_ms);
+                diag_tick(*game, team, pawn, now_ms);
 
                 Cam cam = game->camera(pawn, g_esp.recoil_cam);
                 fov_deg = cam.fov;

@@ -1,0 +1,7 @@
+plate trace  build Nov 15 2026 22:44:49
+t      78  pawn 42B1A762800 team 2  cand 0  drawn 0  en 0 tm 0 unk 0 dead 0 dorm 0 stale 0 bones 0 seen 0  aim idx -1 px 0.0 frame 6.9  bind 0  aiments 0  drops []
+t    1141  pawn 42B1A762800 team 2  cand 0  drawn 0  en 0 tm 0 unk 0 dead 0 dorm 0 stale 0 bones 0 seen 0  aim idx -1 px 0.0 frame 6.9  bind 0  aiments 0  drops []
+t    2172  pawn 42B1A762800 team 2  cand 0  drawn 0  en 0 tm 0 unk 0 dead 0 dorm 0 stale 0 bones 0 seen 0  aim idx -1 px 0.0 frame 6.9  bind 0  aiments 0  drops []
+t    3203  pawn 42B1A762800 team 2  cand 0  drawn 0  en 0 tm 0 unk 0 dead 0 dorm 0 stale 0 bones 0 seen 0  aim idx -1 px 0.0 frame 6.9  bind 0  aiments 0  drops []
+t    4235  pawn 42B1A762800 team 2  cand 0  drawn 0  en 0 tm 0 unk 0 dead 0 dorm 0 stale 0 bones 0 seen 0  aim idx -1 px 0.0 frame 6.9  bind 0  aiments 0  drops []
+t    5266  pawn 42B1A762800 team 2  cand 0  drawn 0  en 0 tm 0 unk 0 dead 0 dorm 0 stale 0 bones 0 seen 0  aim idx -1 px 0.0 frame 6.9  bind 1  aiments 0  drops []

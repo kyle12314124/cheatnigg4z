@@ -126,6 +126,21 @@ inline void load(const char* path, EspCfg& e, AimCfg& a) {
     // a reason to be blind on an open map, so the default is now unlimited and a
     // saved 300 - the old default, untouched - is migrated to 0.
     if (e.max_dist_m == 300.f) e.max_dist_m = 0.f;
+
+    // The two aim settings that can only ever *remove* targets, forced off.
+    //
+    // `aim.visible_only` gates the solver on your own observer bit. When that bit
+    // is wrong - a slot derivation that drifts, a spectator frame, a build where
+    // the mask moves - the aim finds nothing while the ESP draws everything,
+    // which reads exactly as "the ESP works and the aimbot is dead". Nobody has
+    // ever asked for a wall check on the aim, and a wall check is the only thing
+    // it can be.
+    //
+    // `aim.max_dist_m` shipped as 200 and silently ignored anything past 200 m.
+    // An aim list with two bodies in it is a bad aimbot for reasons that have
+    // nothing to do with the solver.
+    a.visible_only = false;
+    if (a.max_dist_m == 200.f) a.max_dist_m = 0.f;
 }
 
 inline bool save(const char* path, const EspCfg& e, const AimCfg& a) {
