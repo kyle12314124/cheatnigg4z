@@ -40,6 +40,15 @@ struct EspCfg {
     float skel_width = 1.f;       // multiplier on the skeleton stroke
     float smooth_ms = 45.f;       // max temporal EMA at rest; drops as the body moves
 
+    // How long a body keeps a faint box after the server stops sending it.
+    //
+    // A player outside your PVS is not in the entity list at all - not dormant,
+    // absent - so there is no position to read and no box to draw. What we *can*
+    // do is remember where they were and keep a thin ghost there for a few
+    // seconds, which is the difference between "the ESP lost them" and "they
+    // walked out of the networked set". 0 disables it.
+    float ghost_ms = 3000.f;
+
     float box_color[4]    = { 0.16f, 0.95f, 0.45f, 1.f };
     float skel_color[4]   = { 0.92f, 0.92f, 0.98f, 1.f };
     float health_color[4] = { 0.20f, 0.90f, 0.30f, 1.f };
@@ -333,6 +342,46 @@ inline float tau_for(float speed_units, float tau_max) {
     return std::max(4.f, tau_max * (1.f - 0.88f * moving));
 }
 
+// Where the last-known box for a body would sit *now*.
+//
+// Reprojected from the world point it was remembered at, every frame, through the
+// current camera - not cached as pixels. A pixel cache stays pinned to the wall it
+// was on once you turn, which draws a box on a place nobody is standing, and that
+// is worse than drawing nothing: it says "player here" while your eyes say the
+// opposite. Turning away hides the ghost, exactly like it hides the body.
+struct GhostBox {
+    ImVec2 lo{}, hi{};
+    float alpha = 0.f;      // multiplier on the body's own alpha
+    bool bridge = false;    // a one-frame hiccup, not an absence
+};
+
+inline bool ghost_box(const Cam& cam, const BodySmooth& s, float w, float h,
+                      std::uint64_t cur_frame, std::uint64_t now_frame,
+                      float ghost_ms, GhostBox& out) {
+    if (!s.have_box) return false;
+    if (s.box_frame >= cur_frame) return false;     // drawn this frame; not a ghost
+    const std::uint64_t age = now_frame - s.box_at;
+    const std::uint64_t ghost = static_cast<std::uint64_t>(ghost_ms > 0.f ? ghost_ms : 0.f);
+    const bool bridge = age <= 160;
+    if (!bridge && !(ghost > 160 && age <= ghost)) return false;
+
+    Vec2 gp{}, gf{};
+    if (!cam.project(s.head, gp, w, h) || !cam.project(s.foot, gf, w, h)) return false;
+    if (!sane_point(gp, w, h) || !sane_point(gf, w, h)) return false;
+
+    const float gh = std::fabs(gf.y - gp.y);
+    if (gh < 2.f) return false;
+    const float gw = std::clamp(gh * 0.46f, 3.f, w * 0.6f);
+    const float cx = (gp.x + gf.x) * 0.5f;
+    out.lo = ImVec2(cx - gw * 0.5f, std::min(gp.y, gf.y));
+    out.hi = ImVec2(cx + gw * 0.5f, std::max(gp.y, gf.y));
+    out.bridge = bridge;
+    out.alpha = bridge ? 0.20f + 0.45f * (1.f - static_cast<float>(age) / 160.f)
+                       : 0.22f * (1.f - static_cast<float>(age - 160) /
+                                          static_cast<float>(ghost - 160));
+    return true;
+}
+
 } // namespace espx
 
 // Returns how many bodies it actually drew, so a silent zero is visible in the
@@ -458,6 +507,11 @@ inline int draw_esp(ImDrawList* dl, const std::vector<Entity>& ents, const Cam& 
             }
             sm.bone_init = true;
         }
+
+        // Always the world position the ghost will reproject from, smoothing on or
+        // off. With smoothing on these are already the filtered values.
+        sm.head = head_pos;
+        sm.foot = feet_pos;
 
         Vec2 head{}, feet{};
         const bool head_ok = cam.project(head_pos, head, w, h);
@@ -660,15 +714,47 @@ inline int draw_esp(ImDrawList* dl, const std::vector<Entity>& ents, const Cam& 
     // constantly, because the snapshot the overlay builds is not the one the
     // aim thread just built. Up to four missing frames is what a live server
     // actually produces.
+    // A body that was drawn recently and is not in this frame's snapshot.
+    //
+    // Two very different things produce that: a one-frame read failure (a scalar
+    // that came back zero, a bone array mid-write) and the server dropping the
+    // body out of the networked set entirely. The first is a flicker and wants the
+    // box bridged; the second is a real absence and wants an honest "last known
+    // here" mark that then disappears.
+    //
+    // The ghost is reprojected from the last known *world* position every frame,
+    // not re-used as stale pixels: a corner cache would stay pinned to a wall
+    // after you turn, which is a box drawn on a place nobody is standing.
     if (cfg.box) {
+        const std::uint64_t ghost = static_cast<std::uint64_t>(cfg.ghost_ms > 0.f ? cfg.ghost_ms : 0.f);
         for (espx::BodySmooth& s : ss.slot) {
-            if (!s.have_box) continue;
-            if (s.box_frame >= ss.frame || ss.frame - s.box_frame > 4) continue;
+            if (!s.have_box || s.box_frame >= ss.frame) continue;
             const std::uint64_t age = now_frame - s.box_at;
-            if (age > 160) continue;
-            const float fade = 1.f - static_cast<float>(age) / 160.f;
-            dl->AddRect(s.lo, s.hi, espx::col(s.box_col, s.box_alpha * (0.20f + 0.45f * fade)),
-                        0.f, 0, 1.4f);
+            const bool bridge = age <= 160;
+            if (!bridge && !(ghost > 160 && age <= ghost)) continue;
+
+            Vec2 gp{}, gf{};
+            if (!cam.project(s.head, gp, w, h) || !cam.project(s.foot, gf, w, h)) continue;
+            if (!espx::sane_point(gp, w, h) || !espx::sane_point(gf, w, h)) continue;
+
+            const float gh = std::fabs(gf.y - gp.y);
+            if (gh < 2.f) continue;
+            const float gw = std::clamp(gh * 0.46f, 3.f, w * 0.6f);
+            const float cx = (gp.x + gf.x) * 0.5f;
+            const ImVec2 lo(cx - gw * 0.5f, std::min(gp.y, gf.y));
+            const ImVec2 hi(cx + gw * 0.5f, std::max(gp.y, gf.y));
+
+            if (bridge) {
+                const float fade = 1.f - static_cast<float>(age) / 160.f;
+                dl->AddRect(lo, hi,
+                            espx::col(s.box_col, s.box_alpha * (0.20f + 0.45f * fade)),
+                            0.f, 0, 1.4f);
+            } else {
+                const float f = 1.f - static_cast<float>(age - 160) /
+                                      static_cast<float>(ghost - 160);
+                dl->AddRect(lo, hi, espx::col(s.box_col, s.box_alpha * 0.22f * f),
+                            0.f, 0, 1.0f);
+            }
         }
     }
     return drawn;

@@ -65,10 +65,12 @@ struct DiagSnap {
     std::uintptr_t pawn = 0;
     int team = 0;
     int cand = 0, drawn = 0, en = 0, tm = 0, unk = 0;
+    int pitch = 0, pitch_detected = 0;   // slot pitch; 0 detected = we cannot find ourselves
     int self_hp = 0;
     bool self_in_list = false;   // our own pawn appears in the entity list: we are in a round
     int dead = 0, dorm = 0, stale = 0, bones = 0, seen = 0;
     int aim_idx = -1, aim_ents = 0;
+    bool aim_hold = false;
     float aim_px = 0.f;
     struct Item { int index; const char* why; };
     Item drops[18]{};
@@ -103,6 +105,8 @@ static void diag_tick(const Game& g, int team, std::uintptr_t pawn, std::uint64_
     d.pawn = pawn;
     d.team = team;
     d.self_hp = g.health_of(pawn);
+    d.pitch = static_cast<int>(g.stride_in_use());
+    d.pitch_detected = static_cast<int>(g.stride_detected());
     {
         const std::vector<Game::Candidate> cs = g.cand_snapshot();
         for (const Game::Candidate& c : cs) if (c.pawn == pawn) { d.self_in_list = true; break; }
@@ -134,6 +138,7 @@ static void diag_tick(const Game& g, int team, std::uintptr_t pawn, std::uint64_
     d.aim_idx = g_aim_state.last_index;
     d.aim_px = g_aim_state.last_px;
     d.aim_ents = g_aim_state.ents_n;
+    d.aim_hold = g_aim_state.aim_was_down;
     g_diag = d;
 
     if (!g_trace_f) return;
@@ -147,11 +152,12 @@ static void diag_tick(const Game& g, int team, std::uintptr_t pawn, std::uint64_
 
     char line[768];
     std::snprintf(line, sizeof line,
-                  "t %7llu  pawn %llX team %d  cand %d  drawn %d  en %d tm %d unk %d "
+                  "t %7llu  pawn %llX team %d  pitch %X%s cand %d  drawn %d  en %d tm %d unk %d "
                   "dead %d dorm %d stale %d bones %d seen %d  aim idx %d px %.1f "
                   "frame %.1f  bind %d  aiments %d  drops [%s]",
                   static_cast<unsigned long long>(now - g_t0),
                   static_cast<unsigned long long>(pawn), team,
+                  d.pitch, d.pitch_detected ? "" : "!",
                   d.cand, d.drawn, d.en, d.tm, d.unk, d.dead, d.dorm, d.stale,
                   d.bones, d.seen, d.aim_idx,
                   static_cast<double>(d.aim_px),
@@ -313,6 +319,12 @@ static bool draw_panel(const Overlay& overlay, bool live, int targets, int with_
                                       "it drops to ~12% as speed rises, so a running\n"
                                       "player is never lagged: 60 ms at rest, ~7 ms on a sprint.\n"
                                       "0 = every frame exactly as read.");
+                ImGui::SliderFloat("ghost", &g_esp.ghost_ms, 0.f, 10000.f, "%.0f ms");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("how long a body keeps a faint last-known box after\n"
+                                      "the server stops sending it. a player outside your\n"
+                                      "PVS is not in the entity list at all - this is the only\n"
+                                      "thing that can be drawn for them. 0 = off.");
                 {
                     const espx::EspSmooth& ss = espx::smooth_state();
                     if (ss.jitter_raw_px > 0.02f || ss.jitter_px > 0.02f) {
@@ -493,9 +505,18 @@ static bool draw_panel(const Overlay& overlay, bool live, int targets, int with_
                     ImGui::Text("pawn %llX   team %d   self hp %d",
                                 static_cast<unsigned long long>(d.pawn), d.team, d.self_hp);
                     ImGui::Text("cand %d    drawn %d", d.cand, d.drawn);
+                    if (!d.pitch_detected)
+                        ImGui::TextColored(ImVec4(1.f, 0.75f, 0.25f, 1.f),
+                                           "slot pitch not detected: our own pawn is in no\n"
+                                           "chunk the walk can read. no boxes and no targets\n"
+                                           "can be right until this resolves.");
+                    else if (d.pitch != 0x70)
+                        ImGui::TextDisabled("slot pitch 0x%X detected (cfg 0x70 stale)",
+                                            d.pitch);
                     if (!d.self_in_list)
-                        ImGui::TextDisabled("not in a round: our own pawn is not in the entity\n"
-                                            "list, so there is nothing to draw yet");
+                        ImGui::TextDisabled("our pawn is not among the candidates - either a\n"
+                                            "respawn (the pointer moved) or the chunk it lives\n"
+                                            "in has not been swept yet. drawn still works.");
                     else if (d.cand <= 1)
                         ImGui::TextColored(ImVec4(1.f, 0.55f, 0.25f, 1.f),
                                            "in a round but the list holds nobody else:\n"
@@ -505,12 +526,17 @@ static bool draw_panel(const Overlay& overlay, bool live, int targets, int with_
                     ImGui::Text("bones %d   seen %d", d.bones, d.seen);
 
                     group("aim");
-                    ImGui::Text("target idx %d    px %.1f", d.aim_idx,
+                    ImGui::Text("bind %s    target idx %d    px %.1f",
+                                d.aim_hold ? "DOWN" : "up", d.aim_idx,
                                 static_cast<double>(d.aim_px));
                     ImGui::Text("solver got %d bodies", d.aim_ents);
-                    if (d.aim_ents == 0)
-                        ImGui::TextDisabled("aim has nothing: teammates, unknown side and\n"
-                                            "cached positions are not in that list");
+                    if (d.aim_hold && d.aim_ents == 0)
+                        ImGui::TextDisabled("bind is down and the solver has nothing:\n"
+                                            "teammates, unknown side and cached positions\n"
+                                            "are not in that list");
+                    else if (!d.aim_hold)
+                        ImGui::TextDisabled("bind up - the solver only builds a list while\n"
+                                            "the aim key is held or the triggerbot is on");
 
                     group("dropped");
                     ImGui::TextDisabled("%d candidate(s) had no box, and why", d.total_drops);

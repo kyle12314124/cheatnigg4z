@@ -1044,6 +1044,8 @@ inline int run_cfg(const EspCfg& e, const AimCfg& a) {
                 e.teammates ? "own side drawn" : "enemies only");
     std::printf("  esp.max_dist_m    %.0f%s\n", e.max_dist_m, e.max_dist_m <= 0.f ? "  (unlimited)" : "");
     std::printf("  esp.smooth_ms     %.0f\n", e.smooth_ms);
+    std::printf("  esp.ghost_ms      %.0f   last-known box after the server stops sending\n",
+                e.ghost_ms);
     std::printf("\n");
     std::printf("  aim.enabled       %d\n", a.enabled ? 1 : 0);
     std::printf("  aim.fov_px        %.0f   acquisition radius\n", a.fov_px);
@@ -1158,7 +1160,8 @@ inline int run_why(const Offsets& off) {
         const std::uintptr_t hi = lo + g.client_size();
         const int shift = static_cast<int>(off.entChunkShift);
         const int span = static_cast<int>(off.entChunkMask) + 1;
-        const std::size_t stride = static_cast<std::size_t>(off.entStride);
+        const std::size_t stride = static_cast<std::size_t>(g.stride_in_use());
+        const std::uint32_t detected = g.stride_detected();
 
         std::uintptr_t ref_vt = 0;
         std::uintptr_t me = 0;
@@ -1171,6 +1174,15 @@ inline int run_why(const Offsets& off) {
         std::printf("scan: client 0x%llX  entlist 0x%llX  stride 0x%zX  chunks %d\n",
                     static_cast<unsigned long long>(lo),
                     static_cast<unsigned long long>(list), stride, Game::kChunkCount);
+        if (!detected)
+            std::printf("      slot pitch NOT detected: our own pawn was not found at any\n"
+                        "      candidate pitch, so no chunk below can be trusted\n");
+        else if (detected != static_cast<std::uint32_t>(off.entStride))
+            std::printf("      slot pitch 0x%X detected (offsets.cfg says 0x%X - the file is stale,\n"
+                        "      the detected one is what the scan uses)\n",
+                        detected, static_cast<unsigned>(off.entStride));
+        else
+            std::printf("      slot pitch 0x%X confirmed by finding our own pawn\n", detected);
         std::printf("      our own pawn class (vtable) 0x%llX\n",
                     static_cast<unsigned long long>(ref_vt));
         if (!list) {

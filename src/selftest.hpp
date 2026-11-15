@@ -19,9 +19,18 @@ inline int run_selftest(const Offsets& off, const char* cfg_path) {
     // on. Buffered stdout loses the whole run when the process faults.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     int fails = 0;
+    int skips = 0;
     auto check = [&](bool ok, const char* name, const char* detail) {
         std::printf("  [%s] %-36s %s\n", ok ? "PASS" : "FAIL", name, detail ? detail : "");
         if (!ok) ++fails;
+    };
+
+    // A check whose truth depends on the game being in a round. Failing it in the
+    // menu trains you to ignore the summary line, and a summary line you ignore is
+    // not a gate. Skipped, counted, and named - never silently dropped.
+    auto skip = [&](const char* name, const char* why) {
+        std::printf("  [SKIP] %-36s %s\n", name, why ? why : "");
+        ++skips;
     };
     auto close_enough = [](float a, float b, float tol) { return std::fabs(a - b) <= tol; };
 
@@ -49,6 +58,23 @@ inline int run_selftest(const Offsets& off, const char* cfg_path) {
         Vec2 out{};
         check(world_to_screen(vm, { 250.f, 0.f, 0.f }, out, 1920.f, 1080.f)
               && close_enough(out.x, 960.f, 1.f) && close_enough(out.y, 540.f, 1.f), "demo camera centres forward", "");
+    }
+
+    // ---- entity slot pitch ----
+    //
+    // The walk is only correct at the build's real slot pitch. A wrong one reads
+    // every entry eight bytes off and never sees offset 0, so the ESP is empty
+    // while the server is full of players. Detection is by finding our own pawn.
+    {
+        const std::uint32_t pitches[] = { 0x78u, 0x70u, 0x80u };
+        const std::size_t span = 512;
+        const std::uintptr_t me = 0x1234ABCD000ull;
+        std::vector<unsigned char> buf(span * static_cast<std::size_t>(0x78), 0);
+        std::memcpy(buf.data() + static_cast<std::size_t>(300) * 0x78, &me, sizeof me);
+        check(Game::pitch_for(buf.data(), buf.size(), me, pitches, 3) == 0x78u,
+              "slot pitch detected 0x78", "");
+        check(Game::pitch_for(buf.data(), buf.size(), 0xDEAD000ull, pitches, 3) == 0u,
+              "slot pitch 0 when we are absent", "");
     }
 
     // ---- angles ----
@@ -980,13 +1006,19 @@ inline int run_selftest(const Offsets& off, const char* cfg_path) {
 
             const std::uintptr_t list = proc.read<std::uintptr_t>(client + off.dwEntityList);
             std::snprintf(buf, sizeof buf, "0x%llX", static_cast<unsigned long long>(list));
-            check(list != 0, "entity list pointer", buf);
+            if (list)
+                check(true, "entity list pointer", buf);
+            else
+                skip("entity list pointer", "null: no map loaded (menu / team select)");
 
             std::uintptr_t pawn = 0;
             int team = 0;
             const bool local = g.local_player(pawn, team);
             std::snprintf(buf, sizeof buf, "pawn 0x%llX team %d", static_cast<unsigned long long>(pawn), team);
-            check(local, "local player resolved", buf);
+            if (local)
+                check(true, "local player resolved", buf);
+            else
+                skip("local player resolved", "pawn 0x0: not spawned yet");
 
             if (local) {
                 const Vec3 eye = g.eye_position(pawn);
@@ -1037,7 +1069,9 @@ inline int run_selftest(const Offsets& off, const char* cfg_path) {
         check(ok, "settings survive a save and load", "");
     }
 
-    std::printf("\n  %s (%d failed)\n", fails == 0 ? "OK" : "PROBLEMS", fails);
+    std::printf("\n  %s (%d failed", fails == 0 ? "OK" : "PROBLEMS", fails);
+    if (skips) std::printf(", %d skipped - game not in a round", skips);
+    std::printf(")\n");
     return fails;
 }
 

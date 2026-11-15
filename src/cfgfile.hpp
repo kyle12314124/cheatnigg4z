@@ -77,6 +77,7 @@ inline void load(const char* path, EspCfg& e, AimCfg& a) {
 
 #define LF(field) apply_float(m, "esp." #field, e.field);
     LF(max_dist_m) LF(recoil_cam) LF(fov_circle) LF(hidden_alpha) LF(skel_width) LF(smooth_ms)
+    LF(ghost_ms)
 #undef LF
     apply_int(m, "esp.vis_mode", e.vis_mode);
     // The two booleans an old file may carry are deliberately NOT honoured.
@@ -161,7 +162,7 @@ inline bool save(const char* path, const EspCfg& e, const AimCfg& a) {
 
 #define SF(field) f << "esp." #field << ' ' << e.field << '\n'
     SF(max_dist_m); SF(recoil_cam); SF(fov_circle); SF(hidden_alpha);
-    SF(skel_width); SF(smooth_ms);
+    SF(skel_width); SF(smooth_ms); SF(ghost_ms);
 #undef SF
 
     const auto rgba = [&](const char* name, const float* c) {

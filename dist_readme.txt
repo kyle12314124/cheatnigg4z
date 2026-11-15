@@ -49,7 +49,7 @@ plate - external ESP + aim overlay for CS2
 
   WHEN NOTHING SHOWS UP
   ---------------------
-  Almost always one of three things:
+  Almost always one of four things:
 
   - Not fullscreen-windowed. Fix the video mode.
   - Offsets stale after a CS2 patch. The ESP draws zero bodies and --verify
@@ -58,6 +58,22 @@ plate - external ESP + aim overlay for CS2
   - Anti-cheat / anti-virus blocked the handle open. Add the folder as an
     exclusion; an unsigned exe that reads another process looks like a cheat to
     Defender, because it is one.
+  - The slot pitch is not what offsets.cfg claims. This one is handled: the
+    overlay finds its own pawn in the entity list and works out the pitch itself
+    (0x70 / 0x78 / 0x80 / 0x68 / 0x88), then uses that instead of the file. The
+    panel shows "slot pitch 0x78 detected (cfg 0x70 stale)" when it corrects the
+    file, and "slot pitch not detected" when it cannot see you in the list at
+    all - which means no round, or the entity list offset is wrong.
+
+
+  A DIM BOX THAT IS NOT ON A PLAYER
+  ---------------------------------
+  A faint thin box, fading out over three seconds, is a "last known" mark: the
+  network stopped sending that body, so the overlay remembers where it was and
+  reprojects it as you move. It is not a player standing there, and it is not a
+  bug. A body outside your PVS is not in the entity list at all, so a remembered
+  position is the only honest thing that can be drawn for it. Set
+  esp.ghost_ms 0 to turn it off.
 
 
   THE TRACE (read this before reporting anything)
@@ -65,9 +81,12 @@ plate - external ESP + aim overlay for CS2
   Every session writes plate_trace.txt next to the exe, one line a second,
   overwritten each launch:
 
-    t    3110  pawn 42B27307000 team 3  cand 4  drawn 3  en 1 tm 2 unk 0
-    dead 1 dorm 0 stale 0 bones 3 seen 0  aim idx 20 px 128.7  frame 6.9
-    bind 1  aiments 2  drops [dead: zero health, life state gone x1]
+    t    3110  pawn 42B27307000 team 3  pitch 78 cand 4  drawn 3  en 1 tm 2
+    unk 0  dead 1 dorm 0 stale 0 bones 3 seen 0  aim idx 20 px 128.7
+    frame 6.9  bind 1  aiments 2  drops [dead: zero health, life state gone x1]
+
+  pitch  the entity slot pitch in use; a "!" after it means it was not detected
+         and everything below is suspect
 
   cand   entities the entity list offered
   drawn  bodies that got a box

@@ -152,8 +152,10 @@ public:
             list + off_.entChunkBase + off_.entChunkStride * static_cast<std::uintptr_t>(chunk_idx));
         if (!real_chunk(chunk)) return 0;
 
-        const std::size_t o = static_cast<std::size_t>(idx & off_.entChunkMask) *
-                              static_cast<std::size_t>(off_.entStride);
+        // Resolve once, before the buffer lock: stride_in_use() takes the same
+        // mutex, and re-entering it here would be a deadlock, not a slow read.
+        const std::size_t pitch = static_cast<std::size_t>(stride_in_use());
+        const std::size_t o = static_cast<std::size_t>(idx & off_.entChunkMask) * pitch;
 
         std::lock_guard<std::mutex> lk(mu_);
         ChunkBuf* buf = nullptr;
@@ -172,7 +174,7 @@ public:
 
         const std::uint64_t now = GetTickCount64();
         if (buf->addr != chunk || now - buf->stamp > 250) {
-            const std::size_t span = static_cast<std::size_t>(0x200 * off_.entStride);
+            const std::size_t span = static_cast<std::size_t>(0x200) * pitch;
             buf->data.resize(span);
             if (!p_.read_raw(chunk, buf->data.data(), span)) {
                 buf->addr = 0;
@@ -198,6 +200,46 @@ public:
     // that ceiling was ever looked at.
     static constexpr int kChunkCount = 32;   // 32 x 512 = 16384 indices, whole list
 
+    // ---- slot pitch ----
+    //
+    // The entity list is an array of *chunks*, and each chunk is 512 fixed-pitch
+    // slots. The pitch is the one number in this whole walk that cannot be
+    // guessed: read every 0x70 when the build uses 0x78 and every slot is
+    // misaligned by eight bytes per entry, so the pointer at offset 0 - the
+    // entity itself - is never read. The list then looks like it holds a handful
+    // of junk objects, the class filter rejects all of them, and the ESP is empty
+    // while the game in front of you has fourteen live players in it.
+    //
+    // It is detected, not configured: our own pawn is the one entity that must be
+    // in the list, so the pitch that finds it is the pitch this build uses.
+    static constexpr std::uint32_t kPitchCandidates[] = { 0x78, 0x70, 0x80, 0x68, 0x88 };
+
+    // Pure: which pitch lands a slot boundary exactly on `want`? Exposed so the
+    // selftest can assert the detection without a live process.
+    static std::uint32_t pitch_for(const unsigned char* buf, std::size_t n,
+                                   std::uintptr_t want,
+                                   const std::uint32_t* pitches, int np) {
+        for (int i = 0; i < np; ++i) {
+            const std::uint32_t p = pitches[i];
+            if (!p) continue;
+            for (std::size_t o = 0; o + sizeof(std::uintptr_t) <= n; o += p) {
+                std::uintptr_t v = 0;
+                std::memcpy(&v, buf + o, sizeof v);
+                if (v == want) return p;
+            }
+        }
+        return 0;
+    }
+
+    std::uint32_t stride_in_use() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return stride_ ? stride_ : static_cast<std::uint32_t>(off_.entStride);
+    }
+    std::uint32_t stride_detected() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return stride_;
+    }
+
     // Is this a real chunk pointer?
     //
     // The chunk table is shorter than kChunkCount - this build has six usable
@@ -207,6 +249,78 @@ public:
     // range fixes it: D3D/engine/client images live high, entity chunks live low.
     static bool real_chunk(std::uintptr_t chunk) {
         return chunk >= 0x10000ull && chunk < 0x00007F0000000000ull;
+    }
+
+    // Find the pitch by finding ourselves.
+    //
+    // Every candidate pitch gets one pass over the chunks; the one that (a) holds
+    // a slot pointing exactly at our own pawn and (b) yields the most
+    // client-class pointers in that chunk wins. The class count is what makes it
+    // robust: a duplicate pointer can make a wrong pitch "find" us by accident,
+    // but a wrong pitch cannot produce a whole chunk of correctly aligned
+    // client-object pointers.
+    //
+    // Cost is one sweep of the list per candidate pitch, so a couple of
+    // milliseconds, and it runs at most once every two seconds until it succeeds.
+    bool probe_stride() const {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (stride_) return true;
+            const std::uint64_t now = GetTickCount64();
+            if (probe_at_ && now - probe_at_ < 2000) return false;
+            probe_at_ = now;
+        }
+
+        std::uintptr_t me = 0;
+        int lt = 0;
+        if (!local_player(me, lt) || !me) return false;
+
+        const std::uintptr_t list = p_.read<std::uintptr_t>(client_ + off_.dwEntityList);
+        if (!list) return false;
+
+        const int span = static_cast<int>(off_.entChunkMask) + 1;
+        int best_hits = -1;
+        std::uint32_t best = 0;
+
+        for (std::uint32_t pitch : kPitchCandidates) {
+            int hits = 0;
+            bool found = false;
+            for (int ci = 0; ci < kChunkCount; ++ci) {
+                const std::uintptr_t chunk = p_.read<std::uintptr_t>(
+                    list + off_.entChunkBase +
+                    off_.entChunkStride * static_cast<std::uintptr_t>(ci));
+                if (!real_chunk(chunk)) continue;
+
+                std::vector<unsigned char> buf(static_cast<std::size_t>(pitch) *
+                                               static_cast<std::size_t>(span));
+                if (!p_.read_raw(chunk, buf.data(), buf.size())) continue;
+
+                for (int slot = 0; slot < span; ++slot) {
+                    std::uintptr_t e = 0;
+                    std::memcpy(&e, buf.data() + static_cast<std::size_t>(slot) * pitch, sizeof e);
+                    if (!e) continue;
+                    if (e == me) found = true;
+                    const std::uintptr_t vt = p_.read<std::uintptr_t>(e);
+                    if (vt >= client_ && vt < client_ + client_size_) ++hits;
+                }
+                if (found) break;   // our chunk is enough to score this pitch
+            }
+            if (!found) continue;
+            if (hits > best_hits) {
+                best_hits = hits;
+                best = pitch;
+            }
+        }
+
+        if (!best) return false;
+        std::lock_guard<std::mutex> lk(mu_);
+        stride_ = best;
+        return true;
+    }
+
+    void maybe_probe() const {
+        if (stride_detected()) return;
+        probe_stride();
     }
 
     void scan_chunk(int chunk_i) const {
@@ -233,7 +347,7 @@ public:
         int junk = 0;
 
         if (real_chunk(chunk)) {
-            const std::size_t stride = static_cast<std::size_t>(off_.entStride);
+            const std::size_t stride = static_cast<std::size_t>(stride_in_use());
             std::vector<unsigned char> buf(stride * static_cast<std::size_t>(span));
             if (!p_.read_raw(chunk, buf.data(), buf.size())) return;   // keep what we had
 
@@ -314,6 +428,7 @@ public:
     // of rotating, which is what keeps a joiner's latency at one interval rather
     // than a full rotation.
     void scan_world() const {
+        maybe_probe();
         for (int i = 0; i < kChunkCount; ++i) scan_chunk(i);
     }
 
@@ -329,6 +444,7 @@ public:
     // every 4 calls means a joiner is picked up inside ~400 ms without ever
     // paying 1.7 ms in one go.
     void scan_step(int chunks = 8) const {
+        maybe_probe();
         const int n = (chunks < 1) ? 1 : (chunks > kChunkCount ? kChunkCount : chunks);
         for (int i = 0; i < n; ++i) {
             scan_chunk(scan_pos_);
@@ -708,9 +824,13 @@ public:
 
         const int shift = static_cast<int>(off_.entChunkShift);
         const int mask = static_cast<int>(off_.entChunkMask);
-        const std::size_t stride = static_cast<std::size_t>(off_.entStride);
+        const std::size_t stride = static_cast<std::size_t>(stride_in_use());
 
-        for (int chunk_i = 0; chunk_i < 8; ++chunk_i) {
+        // Every chunk, not the first eight. Controllers on this build start past
+        // index 2048, and a busy server hands out slots well past 4096 - a
+        // controller outside the walked range means no player slot, which means no
+        // observer bit for the wall check.
+        for (int chunk_i = 0; chunk_i < kChunkCount; ++chunk_i) {
             const std::uintptr_t chunk = p_.read<std::uintptr_t>(
                 list + off_.entChunkBase +
                 off_.entChunkStride * static_cast<std::uintptr_t>(chunk_i));
@@ -1288,6 +1408,8 @@ private:
     mutable std::uintptr_t cand_vt_ = 0;
     mutable int cand_junk_ = 0;
     mutable int scan_pos_ = 0;             // chunk cursor for the rotating scan
+    mutable std::uint32_t stride_ = 0;     // detected slot pitch; 0 = not detected yet
+    mutable std::uint64_t probe_at_ = 0;   // last detection attempt, for the cooldown
     mutable int ctrl_index_ = 0;   // local controller's entity index (0 = not found)
     mutable std::uintptr_t list_ = 0;   // cached entity list root
     mutable std::uint64_t list_stamp_ = 0;    mutable int slot_ = -1;        // observer bit in use, 0..63 (-1 = unknown)

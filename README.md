@@ -611,13 +611,14 @@ now writes `plate_trace.txt` next to the exe, one line a second, overwritten per
 launch. No flags, no console, nothing to remember:
 
 ```
-t    3110  pawn 42B27307000 team 3  cand 4  drawn 3  en 1 tm 2 unk 0
+t    3110  pawn 42B27307000 team 3  pitch 78 cand 4  drawn 3  en 1 tm 2 unk 0
 dead 1 dorm 0 stale 0 bones 3 seen 0  aim idx 20 px 128.7  frame 6.9
 bind 1  aiments 2  drops [dead: zero health, life state gone x1]
 ```
 
 | field | what it settles |
 |---|---|
+| `pitch` | the entity slot pitch in use; `78!` means detection failed and everything after it is suspect |
 | `cand` | what the entity list offered - compare with the scoreboard |
 | `drawn` | how many got a box |
 | `en/tm/unk` | side of every drawn body, including the unreadable-team case |
@@ -1484,6 +1485,55 @@ make_dist.bat     self-contained /MT release + zip into dist\plate.zip
 dist_readme.txt   becomes README.txt inside the zip
 dist_run.bat      becomes run.bat inside the zip
 ```
+
+## The slot pitch — the one offset that is now detected, not configured
+
+Every number in `offsets.cfg` is a value somebody read out of a build. One of them
+cannot be read reliably and does not fail loudly when it is wrong: the **slot
+pitch**, the byte distance between two entries in an entity-list chunk.
+
+```c
+// 512 slots per chunk, each slot 0x70 bytes on the build this file was written for
+entStride 0x70
+```
+
+If the running build uses `0x78`, every slot is read eight bytes off. The pointer
+at offset 0 — the entity itself — is never touched, so the scan hands back a
+handful of objects whose first eight bytes happen to point into `client.dll`.
+They pass the "is this a client object" test, fail the class test, occasionally
+pass the health/team test with garbage, and the panel shows something like
+`cand 4` while the scoreboard has fourteen players. The ESP is not ignoring
+anyone; it is not looking at anyone.
+
+There is exactly one entity in that list whose address we know for certain: our
+own pawn. So the pitch is found by finding ourselves, once, at startup:
+
+```cpp
+static constexpr std::uint32_t kPitchCandidates[] = { 0x78, 0x70, 0x80, 0x68, 0x88 };
+bool probe_stride() const;
+```
+
+For each candidate pitch: read a chunk, check whether any slot boundary lands
+exactly on the local pawn pointer, and count how many client-class pointers that
+pitch yields. The correct alignment wins by a wide margin — a wrong pitch can hit
+a duplicate pointer by luck, but it cannot produce a chunk full of correctly
+aligned client objects.
+
+The detected pitch then replaces `entStride` for the scan *and* for
+`entity(idx)`, so a stale `offsets.cfg` no longer makes the list unreadable. It is
+retried every two seconds until it succeeds, and the panel says so:
+
+```
+slot pitch 0x78 detected (cfg 0x70 stale)      <- worked, file is out of date
+slot pitch not detected: our own pawn is in no chunk the walk can read
+```
+
+The second line is the one that matters. It means the scan is reading memory that
+does not contain us — no round loaded, or `dwEntityList` / `entChunkBase` is
+wrong — and no amount of ESP work can be correct until it clears.
+
+`plate.exe --why` prints the same detection plus every chunk it can read, so the
+question "is it the offsets or the filter" is answered by looking.
 
 ## Not done
 
