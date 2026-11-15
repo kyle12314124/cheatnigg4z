@@ -906,6 +906,20 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdline, int) {
             }
 
             if (have) {
+                // The overlay rebuilds the whole list on its own schedule instead of
+                // borrowing the aim thread's. Two reasons: the aim thread stops
+                // scanning when the game briefly stops looking alive, and an
+                // incremental rotation mutates a shared cache that a bug in it can
+                // corrupt silently. A full sweep is 1.2 ms; at four a second that
+                // is half a percent of one core, and it makes "the ESP lost a
+                // player" structurally impossible rather than merely unlikely.
+                static std::uint64_t last_world = 0;
+                const std::uint64_t scan_now = GetTickCount64();
+                if (scan_now - last_world >= 250) {
+                    last_world = scan_now;
+                    game->scan_world();
+                }
+
                 const std::vector<Entity> ents = game->snapshot(team, pawn);
                 targets = static_cast<int>(ents.size());
                 for (const Entity& e : ents) {

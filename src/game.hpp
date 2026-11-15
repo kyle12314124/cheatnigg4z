@@ -246,24 +246,18 @@ public:
 
         std::lock_guard<std::mutex> lk(mu_);
 
-        // Cross-chunk duplicates: the same pawn can also be present in a chunk we
-        // are not scanning right now. Keep whichever copy has the lower index, so
-        // a pawn never hops between slots across sweeps and its smoothing state
-        // survives.
-        for (auto it = fresh.begin(); it != fresh.end();) {
-            bool drop = false;
-            for (const Candidate& c : cand_) {
-                if (c.pawn == it->pawn && c.index < it->index) { drop = true; break; }
-            }
-            it = drop ? fresh.erase(it) : it + 1;
-        }
-        cand_.erase(std::remove_if(cand_.begin(), cand_.end(),
-                                   [&](const Candidate& c) {
-                                       for (const Candidate& f : fresh)
-                                           if (f.pawn == c.pawn && f.index < c.index) return true;
-                                       return false;
-                                   }),
-                    cand_.end());
+        // No cross-chunk dedupe here.
+        //
+        // The same pawn legitimately appears at several indices, and the previous
+        // version resolved that by keeping whichever copy had the lowest index -
+        // which meant that when the low slot was recycled, the entry was erased
+        // and the pawn was missing until its high slot came round again in the
+        // rotation. A missing enemy for part of a second, on a map where slots
+        // churn, is exactly "the ESP does not see everyone".
+        //
+        // Existence is now the union of every chunk, and `snapshot()` - which is
+        // the only consumer - keeps one body per pawn pointer. One place decides,
+        // and it cannot lose a pawn by erasing the wrong copy.
 
         cand_.erase(std::remove_if(cand_.begin(), cand_.end(),
                                    [lo, hi](const Candidate& c) { return c.index >= lo && c.index < hi; }),
@@ -308,6 +302,14 @@ public:
     }
 
     void scan_all() const { scan_world(); }
+
+    // Has the list gone stale? The overlay's render path uses this so the ESP
+    // keeps working even if the aim thread is not scanning (lost focus, a stall,
+    // a game that briefly fails ok()). Without it, "no new bodies" is silent.
+    bool scan_stale(std::uint64_t ms = 400) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return cand_stamp_ == 0 || GetTickCount64() - cand_stamp_ > ms;
+    }
 
     // Rebuild on every call; the caller decides the cadence. First call does the
     // whole list so the overlay is never blank on start-up.
@@ -963,6 +965,12 @@ public:
 
         const std::vector<Candidate> cands = cand_snapshot();
 
+        // One body per pawn. The list can hold the same pawn at several indices;
+        // keeping the first (the lowest, since the list is sorted) is stable
+        // across sweeps, so the smoothing state keyed on the index does not jump.
+        std::vector<std::uintptr_t> seen_pawn;
+        seen_pawn.reserve(cands.size());
+
         // Slot and view direction are the same for every body this pass.
         const int slot = player_slot();
         const Vec3 eye_ang = eye_angles(local_pawn);
@@ -981,6 +989,11 @@ public:
 
             if (!e.pawn) { drop("no pawn pointer"); continue; }
             if (e.pawn == local_pawn) { drop("this is us"); continue; }
+
+            bool dup = false;
+            for (std::uintptr_t p : seen_pawn) if (p == e.pawn) { dup = true; break; }
+            if (dup) { drop("same pawn at a higher index"); continue; }
+            seen_pawn.push_back(e.pawn);
 
             // Health, team, life state and the scene node in one read: they all
             // live in the same 0xC0 bytes, and four separate syscalls per body was

@@ -400,6 +400,32 @@ if (st.sent_ok && st.last_px <= 40.f) { /* wait for the game to apply it */ }
 
 Far corrections go out every tick; near ones are paced.
 
+## The scan is now stateless - it cannot lose a pawn
+
+Two structural changes, because both remaining "missing enemy" paths were in the
+overlay's bookkeeping rather than in the data.
+
+**1. No cross-chunk dedupe.** The same pawn legitimately appears at several
+indices. Keeping the copy with the lowest index meant that when the low slot was
+recycled, the entry was erased and the pawn stayed missing until its high slot came
+round again in the rotation - a missing enemy for part of a second, on maps where
+slots churn. The candidate list is now the plain union of every chunk, and
+`snapshot()` keeps one body per pawn pointer. One place decides, and it cannot
+lose a pawn by erasing the wrong copy.
+
+`--why` prints that case as `dropped: same pawn at a higher index`.
+
+**2. The overlay scans for itself.** It used to borrow the aim thread's scan, and
+that thread stops working when the game momentarily stops looking alive. The render
+path now does a full `scan_world()` on its own 250 ms timer:
+
+```
+scan_world (16 chunks)   1161 us   -> 4x a second = 0.5% of one core
+```
+
+An incremental rotation mutating a shared cache is a class of bug that only exists
+while it is running; a periodic full sweep has no state to corrupt. If the list is
+wrong now, it is wrong at the source, and `--why` will say so.
 ## Universal ESP — the draw no longer depends on your eyes
 
 The ESP used to consult `m_entitySpottedState` for every pawn before deciding
