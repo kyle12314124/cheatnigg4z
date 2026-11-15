@@ -271,6 +271,14 @@ static bool draw_panel(const Overlay& overlay, bool live, int targets, int with_
                                                         ? g_aim_state.yaw_per_dx
                                                         : -(g_aim.sensitivity * g_aim.yaw)),
                                 g_aim_state.samples ? "measured" : "fallback until first move");
+                    if (ImGui::SmallButton("reset scale")) {
+                        // A scale learned from a contaminated window is the one
+                        // way the aim can end up pulling the wrong distance. One
+                        // click throws it away and the fallback takes over again.
+                        g_aim_state.samples = 0;
+                        g_aim_state.yaw_per_dx = 0.f;
+                        g_aim_state.pitch_per_dy = 0.f;
+                    }
                 }
 
                 group("target");
@@ -331,6 +339,10 @@ static bool draw_panel(const Overlay& overlay, bool live, int targets, int with_
                     ImGui::SetTooltip("off (default): aim locks through walls and smoke.\n"
                                       "on: only pawns you can actually see.");
                 ImGui::Checkbox("rcs (double compensation - leave off)", &g_aim.rcs);
+                ImGui::Checkbox("invert y", &g_aim.invert_y);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("only if you play with an inverted vertical axis.\n"
+                                      "the direction of travel is fixed, never learned.");
                 ImGui::EndTabItem();
             }
 

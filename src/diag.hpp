@@ -1054,6 +1054,7 @@ inline int run_cfg(const EspCfg& e, const AimCfg& a) {
     std::printf("  aim.key           %d\n", a.key);
     std::printf("  aim.triggerbot    %d\n", a.triggerbot ? 1 : 0);
     std::printf("  aim.visible_only  %d\n", a.visible_only ? 1 : 0);
+    std::printf("  aim.invert_y      %d\n", a.invert_y ? 1 : 0);
     std::printf("\n  source: plate.cfg (defaults where a key is absent)\n");
     return 0;
 }

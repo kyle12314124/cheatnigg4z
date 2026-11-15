@@ -33,7 +33,7 @@ struct EspCfg {
     int vis_mode = 0;
     bool teammates = true;   // draw our own side too - the ESP shows the server, not a team
 
-    float max_dist_m = 300.f;     // 0 = unlimited
+    float max_dist_m = 0.f;       // 0 = unlimited: distance is not a visibility question
     float recoil_cam = 2.f;       // punch * weapon_recoil_scale; 0 disables
     float fov_circle = 0.f;       // aim fov drawn on screen; 0 hides it
     float hidden_alpha = 0.35f;   // what an unseen target fades to
@@ -468,7 +468,11 @@ inline int draw_esp(ImDrawList* dl, const std::vector<Entity>& ents, const Cam& 
         }
 
         const float height = feet.y - head.y;
-        if (!(height > 4.f) || height > h * 8.f) continue;
+        // 1.5 px, not 4. A player 100 m away on a 1080p screen is a five-pixel
+        // sliver, and the old floor threw those away - which is a quiet way to
+        // "not see all the players" on any open map. A sliver is still a target
+        // and still worth a mark.
+        if (!(height > 1.5f) || height > h * 8.f) continue;
         if (!espx::sane_point(head, w, h) && !espx::sane_point(feet, w, h)) continue;
 
         // How much the box actually moved this frame: the raw input versus what
@@ -500,7 +504,7 @@ inline int draw_esp(ImDrawList* dl, const std::vector<Entity>& ents, const Cam& 
         // edges swung in and out with every mouse movement the enemy made. A fixed
         // fraction of the body's own height cannot do that, and the height is
         // already the most reliable number on screen.
-        const float box_w = std::clamp(height * 0.46f, 6.f, w * 0.6f);
+        const float box_w = std::clamp(height * 0.46f, 3.f, w * 0.6f);
         const float cx = (head.x + feet.x) * 0.5f;
         const ImVec2 lo(cx - box_w * 0.5f, head.y);
         const ImVec2 hi(cx + box_w * 0.5f, feet.y);

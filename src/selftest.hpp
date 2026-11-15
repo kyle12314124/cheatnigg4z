@@ -579,6 +579,21 @@ inline int run_selftest(const Offsets& off, const char* cfg_path) {
               "aim gate ignores sub epsilon noise", "");
     }
 
+    // ---- the measured scale can never flip direction ----
+    // A sample taken while the player was moving the mouse carries their
+    // direction, not ours. Accepting one flips the scale and the aim pulls away
+    // from the head on every correction, so the gate is sign-strict.
+    {
+        const float fb = 1.6f * 0.022f;        // 0.0352 deg per count
+        check(aimx::scale_sample_ok(-0.0350f, fb, false), "a good yaw sample is accepted", "");
+        check(!aimx::scale_sample_ok(0.0350f, fb, false), "a flipped yaw sample is rejected", "");
+        check(aimx::scale_sample_ok(0.0350f, fb, true), "the inverted axis accepts the other sign", "");
+        check(aimx::scale_sample_ok(0.0900f, fb, true), "a different sensitivity is accepted", "");
+        check(!aimx::scale_sample_ok(0.4000f, fb, true), "a wildly wrong magnitude is rejected", "");
+        check(!aimx::scale_sample_ok(0.0020f, fb, true), "a near-zero magnitude is rejected", "");
+        check(!aimx::scale_sample_ok(0.f, fb, true), "no sample is not a sample", "");
+    }
+
     // ---- dead is dead only when both signals agree ----
     // The overlay went blank twice because one field lied and the filter
     // believed it. Health present always means alive; zero health needs the life

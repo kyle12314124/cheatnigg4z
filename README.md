@@ -603,6 +603,82 @@ scan_world (16 chunks)   1161 us   -> 4x a second = 0.5% of one core
 An incremental rotation mutating a shared cache is a class of bug that only exists
 while it is running; a periodic full sweep has no state to corrupt. If the list is
 wrong now, it is wrong at the source, and `--why` will say so.
+## "It flicks away" — the direction was being learned, and learning is the bug
+
+The solver used to discover the degrees-per-count **including its sign** from what
+the game did with the counts it sent. That sounds clever and it is a trap: the
+sample window includes the player's own mouse movement, and while you are holding
+the bind you are usually moving too. Their delta dwarfed ours, so the ratio carried
+their direction - and a sample with the wrong sign flips the scale, after which
+every correction pulls **away** from the head. No amount of tuning recovers that;
+the direction is simply inverted.
+
+The direction is now fixed. The engine's convention is not a matter of opinion:
+
+```cpp
+const float want_kx = -std::fabs(base);                              // mouse right = yaw down
+const float want_ky = cfg.invert_y ? -std::fabs(base) : std::fabs(base);
+```
+
+Only the **magnitude** is measured, and only when the sample proves it is ours:
+
+```cpp
+inline bool scale_sample_ok(float v, float fallback, bool positive) {
+    if (v == 0.f) return false;
+    if ((v > 0.f) != positive) return false;      // wrong direction: not our counts
+    const float m = std::fabs(v), fb = std::fabs(fallback);
+    return m > fb * 0.35f && m < fb * 3.0f;       // wrong size: not our sensitivity
+}
+```
+
+and the measured value is not used at all until **three** samples pass that gate -
+before that the configured sensitivity drives the solve. A wrong-direction sample
+is now impossible to adopt, and `aim.invert_y` covers the one legitimate way to
+want the other vertical direction.
+
+```
+[PASS] a good yaw sample is accepted
+[PASS] a flipped yaw sample is rejected
+[PASS] a wildly wrong magnitude is rejected
+[PASS] a near-zero magnitude is rejected
+[PASS] no sample is not a sample
+```
+
+There is a **reset scale** button at the top of the aim tab: one click throws the
+learned value away and the fallback takes over again, without restarting.
+
+## "Not all players seen" — two silent filters
+
+Neither was a detection bug. Both were filters that quietly removed players.
+
+```cpp
+float max_dist_m = 300.f;   // old: nobody past 300 m was drawn at all
+float max_dist_m = 0.f;     // now: 0 = unlimited
+```
+
+A saved `esp.max_dist_m` of exactly `300` is migrated to `0` on load - that was the
+shipped default, so anyone still carrying it never chose it. Distance is not a
+visibility question on an open map.
+
+```cpp
+if (!(height > 4.f)) continue;   // old: a 100 m body is ~5 px tall
+if (!(height > 1.5f)) continue;  // now
+```
+
+A distant player is a sliver, and the old floor threw slivers away. With the width
+floor dropped from 6 px to 3 px, a far body now gets a thin box rather than nothing.
+
+Live, from the running process:
+
+```
+local pawn 0x42B38013800 team 2   10 candidate(s), 4 drawn
+  4 distinct pawn(s) -> 3 enemy alive, 1 teammate alive, 5 dead
+  every candidate is accounted for
+```
+
+Ten candidates in, ten accounted for - four alive and drawn, five corpses, one is
+us. That is the shape to check against the scoreboard.
+
 ## ESP — rebuilt for a steady box
 
 The draw path was not wrong, it was **unstable**, and instability is what makes an

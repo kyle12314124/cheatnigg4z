@@ -26,6 +26,7 @@ struct AimCfg {
     int   tick_ms = 4;          // aim thread interval
 
     bool  visible_only = false; // true = only aim at pawns the engine says you see
+    bool  invert_y = false;     // flip the vertical direction (inverted mouse in game)
     float max_dist_m = 200.f;   // 0 = unlimited
 
     // Demo-shape shaping. None of this changes where the crosshair ends up, only
@@ -270,6 +271,26 @@ inline int lcg(int& state) {
     return (state >> 16) & 0x7FFF;
 }
 
+// Does a measured degrees-per-count sample agree with the configured scale?
+//
+// The sign is not negotiable. The axis direction is fixed by the engine, so a
+// sample that reports the opposite direction is not evidence about the axis - it
+// is the player's own mouse movement inside the measurement window. Accepting one
+// of those flips the scale and sends every subsequent correction away from the
+// target, which is the "it flicks away" report.
+//
+// The magnitude band is a factor of three either way: anything outside that is a
+// different bug (a wrong sensitivity in the box, a scoped weapon, a broken
+// readback) and adopting it would make the aim miss by the same factor.
+inline bool scale_sample_ok(float v, float fallback, bool positive) {
+    if (v == 0.f) return false;
+    if ((v > 0.f) != positive) return false;
+    const float m = std::fabs(v);
+    const float fb = std::fabs(fallback);
+    if (!(fb > 0.f)) return false;
+    return m > fb * 0.35f && m < fb * 3.0f;
+}
+
 // Ceiling on how far the crosshair may travel in one tick, expressed in counts
 // because that is what gets sent to the mouse. A 180 flick in 8 ms is the single
 // most obvious thing in a demo; a cap of ~700 deg/s still beats every human
@@ -431,13 +452,25 @@ inline AimResult compute_move(const AimInput& in, const AimCfg& cfg, float w, fl
         dyaw   -= in.punch.y * cfg.rcs_scale;
     }
 
-    // Signs matter as much as the magnitude. In Source, mouse right decreases
-    // yaw (yaw grows counter-clockwise) while mouse down increases pitch, so the
-    // two scales are opposite in sign. Getting this wrong sent the crosshair
-    // away from the target instead of onto it.
+    // Signs matter as much as the magnitude, and they are NOT something to
+    // discover at runtime.
+    //
+    // The direction used to be learned from measured samples, on the theory that a
+    // player with an inverted axis would be handled for free. In practice a single
+    // contaminated sample - the user is holding the bind and moving the mouse at
+    // the same time, so the observed turn is mostly *their* input - could flip the
+    // sign of the scale, and a flipped scale sends the crosshair away from the
+    // head on every correction. That is the "it flicks away" report, and tuning
+    // cannot recover it: the direction is simply wrong.
+    //
+    // So the caller only offers a *magnitude* now. The fallback below fixes the
+    // direction, `aim_tick` rejects any learned sample whose sign disagrees with
+    // it, and `cfg.invert_y` covers the one legitimate way to want the other way.
     const float base = cfg.sensitivity * cfg.yaw;
-    const float kx = yaw_per_dx   != 0.f ? yaw_per_dx   : -base;
-    const float ky = pitch_per_dy != 0.f ? pitch_per_dy :  base;
+    const float want_kx = -std::fabs(base);
+    const float want_ky = cfg.invert_y ? -std::fabs(base) : std::fabs(base);
+    const float kx = yaw_per_dx   != 0.f ? yaw_per_dx   : want_kx;
+    const float ky = pitch_per_dy != 0.f ? pitch_per_dy : want_ky;
     if (std::fabs(kx) <= 0.0001f || std::fabs(ky) <= 0.0001f) return r;
 
     // How much of the remaining error goes out this frame.
@@ -619,8 +652,22 @@ inline bool aim_tick(const Game& g, const AimCfg& cfg, float w, float h, AimStat
                 const float k = s / current;
                 return (k > 0.6f && k < 1.7f) ? s : 0.f;
             };
-            const float gy = gate(sy, st.yaw_per_dx);
-            const float gp = gate(sp, st.pitch_per_dy);
+            const float gy0 = gate(sy, st.yaw_per_dx);
+            const float gp0 = gate(sp, st.pitch_per_dy);
+
+            // Sign and magnitude fences, both against the configured scale.
+            //
+            // The sample this removes is the one where the player was moving the
+            // mouse while holding the bind: the observed turn is then mostly their
+            // input, so the ratio carries their direction, not ours. A sample that
+            // disagrees with the known sign of the axis, or lands outside a factor
+            // of three of the configured sensitivity, is that sample.
+            const float fb = cfg.sensitivity * cfg.yaw;
+            const auto fits = [fb](float v, bool positive) {
+                return aimx::scale_sample_ok(v, fb, positive);
+            };
+            const float gy = fits(gy0, /*yaw scale is negative*/ false) ? gy0 : 0.f;
+            const float gp = fits(gp0, !cfg.invert_y) ? gp0 : 0.f;
             if (gy != 0.f) st.yaw_per_dx   = st.yaw_per_dx   != 0.f ? st.yaw_per_dx   * 0.8f + gy * 0.2f : gy;
             if (gp != 0.f) st.pitch_per_dy = st.pitch_per_dy != 0.f ? st.pitch_per_dy * 0.8f + gp * 0.2f : gp;
             if (gy != 0.f || gp != 0.f) ++st.samples;
@@ -714,7 +761,10 @@ inline bool aim_tick(const Game& g, const AimCfg& cfg, float w, float h, AimStat
                    : 0.f;
     last_qc = qc;
 
-    AimResult r = compute_move(in, cfg, w, h, st.yaw_per_dx, st.pitch_per_dy, st.target_index);
+    AimResult r = compute_move(in, cfg, w, h,
+                               st.samples >= 3 ? st.yaw_per_dx   : 0.f,
+                               st.samples >= 3 ? st.pitch_per_dy : 0.f,
+                               st.target_index);
     st.last_px = r.fov_dist;
     st.last_dx = r.fx;
     st.last_dy = r.fy;

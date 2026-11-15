@@ -95,6 +95,7 @@ inline void load(const char* path, EspCfg& e, AimCfg& a) {
 
 #define AB(field) apply_bool(m, "aim." #field, a.field);
     AB(enabled) AB(rcs) AB(realtime_ease) AB(key_toggle) AB(visible_only) AB(triggerbot) AB(trigger_toggle)
+    AB(invert_y)
 #undef AB
 
 #define AI(field) apply_int(m, "aim." #field, a.field);
@@ -120,6 +121,11 @@ inline void load(const char* path, EspCfg& e, AimCfg& a) {
     // long, so it is migrated once; 1 is the full error per frame, i.e. a lock.
     // Anyone who genuinely picked a softer pull will have a value other than 3.
     if (a.smooth == 3.f) a.smooth = 1.f;
+
+    // `esp.max_dist_m` shipped as 300 and hid everyone past 300 m. Distance is not
+    // a reason to be blind on an open map, so the default is now unlimited and a
+    // saved 300 - the old default, untouched - is migrated to 0.
+    if (e.max_dist_m == 300.f) e.max_dist_m = 0.f;
 }
 
 inline bool save(const char* path, const EspCfg& e, const AimCfg& a) {
@@ -155,6 +161,7 @@ inline bool save(const char* path, const EspCfg& e, const AimCfg& a) {
     f << '\n';
 #define AB2(field) f << "aim." #field << ' ' << (a.field ? 1 : 0) << '\n'
     AB2(enabled); AB2(rcs); AB2(realtime_ease); AB2(key_toggle); AB2(visible_only); AB2(triggerbot); AB2(trigger_toggle);
+    AB2(invert_y);
 #undef AB2
 
 #define AI2(field) f << "aim." #field << ' ' << a.field << '\n'
@@ -164,7 +171,7 @@ inline bool save(const char* path, const EspCfg& e, const AimCfg& a) {
 
 #define AF2(field) f << "aim." #field << ' ' << a.field << '\n'
     AF2(fov_px); AF2(smooth); AF2(settle_px); AF2(sensitivity); AF2(yaw); AF2(rcs_scale); AF2(recoil_cam);
-    AF2(jitter); AF2(max_dist_m); AF2(reaction_ms); AF2(max_turn_dps); AF2(trigger_px);
+    AF2(jitter); AF2(max_dist_m); AF2(reaction_ms); AF2(max_turn_dps); AF2(trigger_px); AF2(lead);
 #undef AF2
 
     return f.good();
