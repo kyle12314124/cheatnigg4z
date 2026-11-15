@@ -66,6 +66,7 @@ struct DiagSnap {
     int team = 0;
     int cand = 0, drawn = 0, en = 0, tm = 0, unk = 0;
     int self_hp = 0;
+    bool self_in_list = false;   // our own pawn appears in the entity list: we are in a round
     int dead = 0, dorm = 0, stale = 0, bones = 0, seen = 0;
     int aim_idx = -1, aim_ents = 0;
     float aim_px = 0.f;
@@ -102,6 +103,10 @@ static void diag_tick(const Game& g, int team, std::uintptr_t pawn, std::uint64_
     d.pawn = pawn;
     d.team = team;
     d.self_hp = g.health_of(pawn);
+    {
+        const std::vector<Game::Candidate> cs = g.cand_snapshot();
+        for (const Game::Candidate& c : cs) if (c.pawn == pawn) { d.self_in_list = true; break; }
+    }
     d.cand = static_cast<int>(g.cand_snapshot().size());
     d.drawn = static_cast<int>(ents.size());
     for (const Entity& e : ents) {
@@ -488,12 +493,13 @@ static bool draw_panel(const Overlay& overlay, bool live, int targets, int with_
                     ImGui::Text("pawn %llX   team %d   self hp %d",
                                 static_cast<unsigned long long>(d.pawn), d.team, d.self_hp);
                     ImGui::Text("cand %d    drawn %d", d.cand, d.drawn);
-                    if (d.cand == 0 && d.self_hp > 0)
+                    if (!d.self_in_list)
+                        ImGui::TextDisabled("not in a round: our own pawn is not in the entity\n"
+                                            "list, so there is nothing to draw yet");
+                    else if (d.cand <= 1)
                         ImGui::TextColored(ImVec4(1.f, 0.55f, 0.25f, 1.f),
-                                           "list empty while we are alive:\n"
+                                           "in a round but the list holds nobody else:\n"
                                            "run plate.exe --why and send the first 10 lines");
-                    else if (d.cand == 0)
-                        ImGui::TextDisabled("no round: self hp 0, list empty");
                     ImGui::Text("enemy %d   team %d   unknown %d", d.en, d.tm, d.unk);
                     ImGui::Text("dead %d   dormant %d   stale %d", d.dead, d.dorm, d.stale);
                     ImGui::Text("bones %d   seen %d", d.bones, d.seen);

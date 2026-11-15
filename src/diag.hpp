@@ -1161,10 +1161,11 @@ inline int run_why(const Offsets& off) {
         const std::size_t stride = static_cast<std::size_t>(off.entStride);
 
         std::uintptr_t ref_vt = 0;
+        std::uintptr_t me = 0;
         {
             std::uintptr_t lp = 0;
             int lt = 0;
-            if (g.local_player(lp, lt)) ref_vt = proc.read<std::uintptr_t>(lp);
+            if (g.local_player(lp, lt)) { me = lp; ref_vt = proc.read<std::uintptr_t>(lp); }
         }
 
         std::printf("scan: client 0x%llX  entlist 0x%llX  stride 0x%zX  chunks %d\n",
@@ -1175,33 +1176,54 @@ inline int run_why(const Offsets& off) {
         if (!list) {
             std::printf("      entity list pointer is NULL - dwEntityList is wrong for this build\n");
         } else {
-            int used = 0, total = 0;
+            int used = 0, total = 0, rejected = 0;
+            bool found_us = false;
             for (int i = 0; i < Game::kChunkCount; ++i) {
                 const std::uintptr_t chunk = proc.read<std::uintptr_t>(
                     list + off.entChunkBase +
                     off.entChunkStride * static_cast<std::uintptr_t>(i));
-                if (!Game::real_chunk(chunk)) continue;
+                if (!chunk) continue;
+                const int base = i << shift;
+                if (!Game::real_chunk(chunk)) {
+                    ++rejected;
+                    std::printf("      chunk %2d  %5d..%-5d  ptr 0x%llX  REJECTED as not-heap "
+                                "(module or nonsense pointer)\n",
+                                i, base, base + span - 1,
+                                static_cast<unsigned long long>(chunk));
+                    continue;
+                }
                 std::vector<unsigned char> buf(stride * static_cast<std::size_t>(span));
-                if (!proc.read_raw(chunk, buf.data(), buf.size())) continue;
-                int hits = 0, same = 0;
+                if (!proc.read_raw(chunk, buf.data(), buf.size())) {
+                    std::printf("      chunk %2d  %5d..%-5d  ptr 0x%llX  read failed\n",
+                                i, base, base + span - 1,
+                                static_cast<unsigned long long>(chunk));
+                    continue;
+                }
+                int hits = 0, same = 0, us = -1;
                 for (int slot = 0; slot < span; ++slot) {
                     std::uintptr_t e = 0;
                     std::memcpy(&e, buf.data() + static_cast<std::size_t>(slot) * stride, sizeof e);
                     if (!e) continue;
+                    if (me && e == me) us = base + slot;
                     const std::uintptr_t vt = proc.read<std::uintptr_t>(e);
                     if (vt >= lo && vt < hi) ++hits;
                     if (ref_vt && vt == ref_vt) ++same;
                 }
-                if (!hits) continue;
-                ++used;
+                used += hits ? 1 : 0;
                 total += hits;
-                const int base = i << shift;
+                if (us >= 0) found_us = true;
                 std::printf("      chunk %2d  %5d..%-5d  ptr 0x%llX  %d client-class slot(s), "
-                            "%d same class as us\n",
+                            "%d same class as us%s\n",
                             i, base, base + span - 1,
-                            static_cast<unsigned long long>(chunk), hits, same);
+                            static_cast<unsigned long long>(chunk), hits, same,
+                            us >= 0 ? "  <- we are in this chunk" : "");
             }
-            std::printf("      %d chunk(s) with entities, %d client-class slot(s)\n", used, total);
+            std::printf("      %d chunk(s) with entities, %d client-class slot(s), %d rejected\n",
+                        used, total, rejected);
+            if (me && !found_us)
+                std::printf("      OUR OWN PAWN 0x%llX IS NOT IN ANY CHUNK - the table read\n"
+                            "      here is not the one holding players. That is the bug.\n",
+                            static_cast<unsigned long long>(me));
             if (!used)
                 std::printf("      every chunk was empty or unreadable - stride 0x%zX or\n"
                             "      entChunkBase/entChunkStride is wrong for this build\n", stride);
