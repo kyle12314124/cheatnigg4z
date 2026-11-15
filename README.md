@@ -400,6 +400,73 @@ if (st.sent_ok && st.last_px <= 40.f) { /* wait for the game to apply it */ }
 
 Far corrections go out every tick; near ones are paced.
 
+## Aim — one correction per rendered frame, paced against the measured frame
+
+The image the engine draws is the only thing a correction can affect, so the
+ceiling on useful corrections is the frame rate - not this loop's tick rate. The
+loop runs at 250 Hz; a 144 Hz game consumes counts at 144 Hz. Everything above
+that is movement nobody sees, except as overshoot.
+
+The previous build skipped the "wait for the game to apply it" gate for anything
+further than 40 px from the bone, on the theory that far corrections all point the
+same way. They do - but two or three of them still landed **inside one frame**,
+each solved from angles that did not yet include the ones already sent. The view
+overshot and came back. That is the shudder.
+
+The gate is now unconditional, and its timeout comes from the game itself:
+
+```cpp
+if (st.sent_ok) {
+    const float frame = clamp(st.frame_ms, 4.f, 30.f);
+    const std::uint64_t timeout = (std::uint64_t)(frame * 1.25f + 0.5f);
+    if (!aimx::input_consumed(raw.yaw, raw.pitch, st.sent_yaw, st.sent_pitch,
+                              since, 0.0008f, timeout))
+        return false;      // the last batch is still in flight
+}
+```
+
+`frame_ms` is measured, not assumed: a frame is any tick where the raw view angle
+actually changed. EMA of that gap, clamped to 2..60 ms so an alt-tab or a loading
+stutter cannot poison the estimate permanently.
+
+One send per frame is slower in wall time than three, so the stride grows while the
+crosshair is still far out:
+
+```cpp
+if (r.hit && !r.rest && r.fov_dist > 40.f) { r.fx *= 1.7f; r.fy *= 1.7f; }
+```
+
+0.33 of the remaining error per frame becomes 0.56 - still a contraction, so it
+cannot overshoot, and a 12 degree flick lands in half the frames.
+
+Selftest:
+
+```
+[PASS] aim gate holds while the view has not moved
+[PASS] aim gate releases on the frame timeout
+[PASS] aim gate releases as soon as the view moves
+[PASS] aim gate ignores sub epsilon noise
+```
+
+### counting the lobby, not guessing at it
+
+`--why` now prints the server against itself:
+
+```
+local pawn 0x42B4713C000 team 3   6 candidate(s), 5 drawn
+
+  5 distinct pawn(s) -> 4 enemy alive, 1 teammate alive, 0 dead
+  (a full casual holds 10 pawns: 5 enemies, 4 teammates, you)
+
+  drawn: 7(enemy hp 100) 50(TEAM hp 74) 2069(enemy hp 87) 2233(enemy hp 100) 2245(enemy hp 100)
+
+  every candidate is accounted for
+```
+
+Teammates are tagged `TEAM` and drawn in their own colour. If `distinct pawn(s)`
+is lower than the scoreboard, the match really is that small; if it is higher than
+`drawn`, something was dropped and the reason is on the next line.
+
 ## The scan is now stateless - it cannot lose a pawn
 
 Two structural changes, because both remaining "missing enemy" paths were in the

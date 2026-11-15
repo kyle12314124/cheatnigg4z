@@ -497,6 +497,23 @@ inline int run_selftest(const Offsets& off, const char* cfg_path) {
         check(aimx::now_ms() - a < 1000, "aim clock is in milliseconds", "");
     }
 
+    // ---- one correction per frame ----
+    // The gate is what stops three corrections landing inside one rendered
+    // frame, and every one of those was solved from angles that did not include
+    // the others: overshoot, return, visible shudder. It must therefore hold
+    // while the view has not moved, and release on the timeout even if the game
+    // clamps the counts to zero.
+    {
+        check(!aimx::input_consumed(10.0f, 0.0f, 10.0f, 0.0f, 2, 0.0008f, 8),
+              "aim gate holds while the view has not moved", "");
+        check(aimx::input_consumed(10.0f, 0.0f, 10.0f, 0.0f, 9, 0.0008f, 8),
+              "aim gate releases on the frame timeout", "");
+        check(aimx::input_consumed(10.05f, 0.0f, 10.0f, 0.0f, 1, 0.0008f, 8),
+              "aim gate releases as soon as the view moves", "");
+        check(!aimx::input_consumed(10.00001f, 0.0f, 10.0f, 0.0f, 1, 0.0008f, 8),
+              "aim gate ignores sub epsilon noise", "");
+    }
+
     // ---- eye-angle projection (no view matrix needed) ----
     {
         Vec2 out{};

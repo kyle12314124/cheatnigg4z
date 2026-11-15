@@ -196,6 +196,20 @@ struct AimState {
     float sent_pitch = 0.f;
     std::uint64_t sent_at = 0;
     bool  sent_ok = false;
+
+    // How far apart the game's frames are, measured from the angle stream: a
+    // frame is any tick where the raw view actually changed. This is the only
+    // number that matters for pacing, because the engine applies mouse counts
+    // once per rendered frame - not once per tick of this loop. A fixed timeout
+    // is either shorter than one frame on a 144 Hz monitor (two corrections
+    // land in one frame, the second computed from angles that do not include
+    // the first: overshoot, return, visible shudder) or longer than one on a
+    // 60 Hz one (a correction arrives a frame late, felt as mush).
+    std::uint64_t frame_at = 0;
+    float frame_ms = 6.9f;
+    float prev_raw_yaw = 0.f;
+    float prev_raw_pitch = 0.f;
+    bool  prev_raw_ok = false;
 };
 
 namespace aimx {
@@ -539,20 +553,46 @@ inline bool aim_tick(const Game& g, const AimCfg& cfg, float w, float h, AimStat
     st.last_yaw   = raw_angles.y;
     st.primed     = true;
 
-    // Do not stack corrections inside one game frame. While the batch we sent is
-    // still unapplied, the angles we read do not contain it, so a second solve
-    // would ask for the same movement again - the classic overshoot-and-return
-    // jitter. Waiting costs at most one game frame and the loop keeps its 4 ms
-    // cadence for everything else.
+    // Measure the game's frame interval from the angle stream. A tick where the
+    // raw view did not change is a tick where the previous batch was still in
+    // flight; a tick where it did change marks a frame boundary.
+    {
+        const std::uint64_t t = aimx::now_ms();
+        if (st.prev_raw_ok) {
+            const bool moved = std::fabs(raw_angles.y - st.prev_raw_yaw) > 1e-4f ||
+                               std::fabs(raw_angles.x - st.prev_raw_pitch) > 1e-4f;
+            if (moved) {
+                const std::uint64_t gap = st.frame_at ? t - st.frame_at : 0;
+                // Clamped: alt-tab, a menu, or a loading stutter must not drag the
+                // estimate somewhere it never recovers from.
+                if (gap >= 2 && gap <= 60) st.frame_ms = st.frame_ms * 0.85f + static_cast<float>(gap) * 0.15f;
+                st.frame_at = t;
+            }
+        } else {
+            st.frame_at = t;
+        }
+        st.prev_raw_yaw = raw_angles.y;
+        st.prev_raw_pitch = raw_angles.x;
+        st.prev_raw_ok = true;
+    }
+
+    // One send per game frame, always. The previous build skipped this gate for
+    // anything further than 40 px from the bone, on the theory that far
+    // corrections all point the same way. They do - but the loop runs at 250 Hz
+    // and the engine consumes counts at 60-240 Hz, so skipping the gate meant
+    // two or three corrections landing inside a single frame. Each of those was
+    // solved from angles that did not yet include the ones already sent, so the
+    // view overshot and came back. That is the shudder.
     //
-    // Not while the crosshair is still far from the target, though: out there the
-    // corrections are all in the same direction and waiting only makes the swing
-    // arrive late. The gate is for the last few pixels, where an overshoot is
-    // visible; applying it to a 100 px approach is what made a big flick feel
-    // sluggish.
-    if (st.sent_ok && st.last_px <= 40.f) {
+    // Pacing against the measured frame interval keeps the flick quick without
+    // stacking: one correction per frame is the fastest the engine can render
+    // anyway, and anything above it is movement nobody sees, only overshoot.
+    if (st.sent_ok) {
         const std::uint64_t since = aimx::now_ms() - st.sent_at;
-        if (!aimx::input_consumed(raw_angles.y, raw_angles.x, st.sent_yaw, st.sent_pitch, since)) {
+        const float frame = st.frame_ms < 4.f ? 4.f : (st.frame_ms > 30.f ? 30.f : st.frame_ms);
+        const std::uint64_t timeout = static_cast<std::uint64_t>(frame * 1.25f + 0.5f);
+        if (!aimx::input_consumed(raw_angles.y, raw_angles.x, st.sent_yaw, st.sent_pitch,
+                                  since, 0.0008f, timeout)) {
             return false;
         }
         st.sent_ok = false;
@@ -591,6 +631,18 @@ inline bool aim_tick(const Game& g, const AimCfg& cfg, float w, float h, AimStat
     st.last_dx = r.fx;
     st.last_dy = r.fy;
     st.last_index = r.index;
+
+    // One correction per frame is the fastest the engine can show, so a long
+    // approach now takes as many frames as it has room for. Give it a longer
+    // stride while it is still far out: 0.33 of the remaining error per frame
+    // against a 12 degree error is ~9 frames of travel, which reads as a lazy
+    // swing. 1.7x that is still a contraction (0.56 < 1), so it cannot
+    // overshoot, and the same flick lands in half the frames.
+    if (r.hit && !r.rest && r.fov_dist > 40.f) {
+        constexpr float far_stride = 1.7f;
+        r.fx *= far_stride;
+        r.fy *= far_stride;
+    }
 
     // ---- demo-shape humaniser -------------------------------------------
     // A demo of an aimbot that teleports 180 degrees in one tick is not evidence

@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <vector>
 
@@ -1076,6 +1077,21 @@ inline int run_why(const Offsets& off) {
     const auto cands = g.cand_snapshot();
     std::printf("local pawn 0x%llX team %d   %zu candidate(s), %zu drawn\n\n",
                 static_cast<unsigned long long>(pawn), team, cands.size(), ents.size());
+
+    // The question everyone actually asks is "how many should there be". Count
+    // the server against itself: live enemies, live teammates, and how many of
+    // the candidate slots are the same pawn seen twice.
+    {
+        int enemy_alive = 0, team_alive = 0, dead = 0;
+        for (const Entity& e : ents) {
+            if (e.friendly) ++team_alive; else ++enemy_alive;
+        }
+        for (const Game::Drop& d : drops)
+            if (std::strstr(d.why, "dead")) ++dead;
+        std::printf("  %zu distinct pawn(s) -> %d enemy alive, %d teammate alive, %d dead\n",
+                    ents.size(), enemy_alive, team_alive, dead);
+        std::printf("  (a full casual holds 10 pawns: 5 enemies, 4 teammates, you)\n\n");
+    }
 
     std::printf("  idx   verdict\n");
     for (const Game::Drop& d : drops)
