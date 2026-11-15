@@ -162,7 +162,8 @@ inline int run_bench(const Offsets& off, int seconds) {
     time_it("local_player", 400, [&] { std::uintptr_t q = 0; int t = 0; g.local_player(q, t); });
     time_it("camera", 400, [&] { g.camera(pawn, 2.f); });
     time_it("snapshot (cached)", 4000, [&] { g.snapshot(team, pawn); });
-    time_it("scan_slice", 100, [&] { g.scan_slice(); });
+    time_it("scan_chunk (57 KB bulk)", 100, [&] { g.scan_slice(); });
+    time_it("scan_world (16 chunks)", 20, [&] { g.scan_world(); });
     time_it("bone resolve cache", 2000, [&] { g.resolve_bones(pawn); });
 
     // Uncached: what one full snapshot really costs when it has to go to the

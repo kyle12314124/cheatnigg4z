@@ -290,6 +290,48 @@ Heavier than the old line-per-segment path, and still 0.5% of a 16.6 ms frame.
 The joint dots are most of the difference: 18 filled circles per body, each 12
 segments.
 
+## Late joiners — the bug where only the starting players showed
+
+Reported from a live casual match: everyone present when the overlay started was
+drawn, and anyone who joined afterwards never appeared. Two separate causes.
+
+**1. The scan had a ceiling at index 1024.** The list was walked 256 indices at a
+time, rotating, and it never went above 1024. The engine hands out whatever slot
+is free, so a late joiner regularly lands past that line — and nothing there was
+ever read. Verified live: one pawn existed only at index **2093**, with no copy
+at any low index. Under the old scan it was invisible for the entire match.
+
+Now the scan walks **chunks, not index ranges**: chunk `i` owns
+`[i<<9, (i<<9)+512)`, and each chunk is a single 57 KB bulk read instead of 512
+single-slot reads. Sixteen chunks is 8192 indices — the whole list.
+
+```cpp
+void scan_chunk(int chunk_i) const;              // one 57 KB read, 512 slots
+void scan_world() const;                          // all 16 chunks, ~1.3 ms
+void scan_step(int chunks = 4) const;             // 4 chunks, ~0.3 ms
+```
+
+The aim thread calls `scan_step(4)` every 100 ms, so a full sweep lands every
+400 ms and no single call stalls a tick. A joiner is on screen inside 400 ms.
+
+**2. One pawn lives at several indices.** With the full range finally being read,
+the candidate list went from 25 entries to 25 entries — with the same pawn
+appearing 3–4 times (for example `2065/2066/2067`, `220`, all `0x042B53825800`).
+That is the player entity plus its controller-side handles. Drawing all of them
+means four identical boxes and four bone reads per frame for one player.
+
+Deduplication keeps the **lowest** index for a pawn, across chunks as well as
+within one, so a body never hops between slots between sweeps — its smoothing
+state is keyed on the index, and a hop would reset it once per sweep.
+
+```
+before  25 candidates, 9 unique pawns, ceiling 1024
+after   14 candidates, 14 unique pawns, range 0..8191
+```
+
+`--list` now prints the deduplicated set with a verdict per pawn, which is how
+both of these were found.
+
 ## Smoothing — why the boxes shook, and what actually stops it
 
 Nothing was wrong with the projection. Screen coordinates were computed from a

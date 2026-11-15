@@ -771,12 +771,18 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdline, int) {
                 if (g->ok()) {
                     // The entity walk lives here, not on the render thread. It is
                     // a few thousand reads and doing it inline is exactly what
-                    // made the ESP hitch and lose bodies for a beat. 200 ms is
-                    // plenty: spawns and deaths are visible well inside that.
+                    // made the ESP hitch and lose bodies for a beat.
+                    //
+                    // A full sweep every 400 ms, in four-chunk steps. It used to
+                    // rotate 256 indices per call with a 1024 ceiling, so a
+                    // player who joined after the cheat started could sit in a
+                    // slot the scan never looked at - invisible all match. Chunks
+                    // are one bulk read each, so the whole list fits in four
+                    // cheap steps instead of one 1.7 ms stall.
                     const std::uint64_t now = GetTickCount64();
-                    if (now - last_scan > 200) {
+                    if (now - last_scan > 100) {
                         last_scan = now;
-                        g->scan_slice();
+                        g->scan_step(4);
                     }
                     if (!g_menu_open.load()) {
                         aim_tick(*g, g_aim,

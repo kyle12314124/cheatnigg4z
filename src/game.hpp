@@ -152,12 +152,27 @@ public:
         return ent;
     }
 
-    // One slice of the entity list per call, rotating through the index range.
-    // A full 2048-slot walk is thousands of reads; doing it in one go every few
-    // hundred ms is a visible hitch in both the overlay and the aim. Two hundred
-    // and fifty slots at a time keeps each call under a millisecond.
-    void scan_slice(int max_index = 1024) const {
-        const std::size_t image = client_size_;
+    // ---- entity list scan ----
+    //
+    // One *chunk* per call, not one index range: chunk i owns indices
+    // [i << 9, (i << 9) + 512), and a whole chunk is one 57 KB bulk read instead
+    // of 512 single-slot reads. Walking indices up to a fixed 1024 was the bug
+    // that made late joiners invisible - a casual server hands out whatever slot
+    // the entity system has free, which is regularly past 1024, and nothing above
+    // that ceiling was ever looked at.
+    static constexpr int kChunkCount = 16;   // 16 x 512 = 8192 indices, whole list
+
+    void scan_chunk(int chunk_i) const {
+        const std::uintptr_t list = p_.read<std::uintptr_t>(client_ + off_.dwEntityList);
+        if (!list) return;
+
+        const std::uintptr_t chunk = p_.read<std::uintptr_t>(
+            list + off_.entChunkBase + off_.entChunkStride * static_cast<std::uintptr_t>(chunk_i));
+
+        const int shift = static_cast<int>(off_.entChunkShift);
+        const int span = static_cast<int>(off_.entChunkMask) + 1;
+        const int lo = chunk_i << shift;
+        const int hi = lo + span;
 
         std::uintptr_t ref_vt = 0;
         {
@@ -166,39 +181,68 @@ public:
             if (local_player(lp, lt)) ref_vt = p_.read<std::uintptr_t>(lp);
         }
 
-        int lo = scan_pos_;
-        if (lo < 1) lo = 1;
-        if (lo > max_index) lo = 1;
-        const int hi = (lo + 256 > max_index + 1) ? max_index + 1 : lo + 256;
-
         std::vector<Candidate> fresh;
         fresh.reserve(16);
         int junk = 0;
 
-        // The visibility mask is indexed by our observer slot, which is derived
-        // from the controller's entity index (slot = chunk slot - 1). Find the
-        // controller here, cheaply, while we are already touching every entity.
-        const std::uintptr_t ctrl = local_controller();
-        int ctrl_hit = 0;
+        if (chunk) {
+            const std::size_t stride = static_cast<std::size_t>(off_.entStride);
+            std::vector<unsigned char> buf(stride * static_cast<std::size_t>(span));
+            if (!p_.read_raw(chunk, buf.data(), buf.size())) return;   // keep what we had
 
-        for (int i = lo; i < hi; ++i) {
-            const std::uintptr_t e = entity(i);
-            if (!e) continue;
-            if (ctrl && e == ctrl) ctrl_hit = i;
-            const std::uintptr_t vt = p_.read<std::uintptr_t>(e);
-            if (vt < client_ || vt >= client_ + image) continue;
+            for (int slot = 0; slot < span; ++slot) {
+                std::uintptr_t e = 0;
+                std::memcpy(&e, buf.data() + static_cast<std::size_t>(slot) * stride, sizeof e);
+                if (!e) continue;
+                const std::uintptr_t vt = p_.read<std::uintptr_t>(e);
+                if (vt < client_ || vt >= client_ + client_size_) continue;
 
-            if (ref_vt) {
-                if (vt != ref_vt) { ++junk; continue; }
-            } else {
-                const int hp = health_of(e);
-                const int tm = team_of(e);
-                if (hp <= 0 || hp > 100 || (tm != 2 && tm != 3)) continue;
+                if (ref_vt) {
+                    if (vt != ref_vt) { ++junk; continue; }
+                } else {
+                    const int hp = health_of(e);
+                    const int tm = team_of(e);
+                    if (hp <= 0 || hp > 100 || (tm != 2 && tm != 3)) continue;
+                }
+
+                // One pawn lives at several entity indices (the player-entity and
+                // its controller-side handle both resolve to it). Adding all of
+                // them draws four identical boxes per player and costs four bone
+                // reads per frame, so only the lowest index is kept - it is the
+                // stable one, so the smoothing state does not jump between slots.
+                bool dup = false;
+                for (const Candidate& f : fresh) {
+                    if (f.pawn == e) { dup = true; break; }
+                }
+                if (dup) continue;
+
+                fresh.push_back({ lo + slot, e });
             }
-            fresh.push_back({ i, e });
         }
+        // A null chunk pointer means the engine has nothing there, so clearing the
+        // range is correct - otherwise a dead index lives in the cache forever.
 
         std::lock_guard<std::mutex> lk(mu_);
+
+        // Cross-chunk duplicates: the same pawn can also be present in a chunk we
+        // are not scanning right now. Keep whichever copy has the lower index, so
+        // a pawn never hops between slots across sweeps and its smoothing state
+        // survives.
+        for (auto it = fresh.begin(); it != fresh.end();) {
+            bool drop = false;
+            for (const Candidate& c : cand_) {
+                if (c.pawn == it->pawn && c.index < it->index) { drop = true; break; }
+            }
+            it = drop ? fresh.erase(it) : it + 1;
+        }
+        cand_.erase(std::remove_if(cand_.begin(), cand_.end(),
+                                   [&](const Candidate& c) {
+                                       for (const Candidate& f : fresh)
+                                           if (f.pawn == c.pawn && f.index < c.index) return true;
+                                       return false;
+                                   }),
+                    cand_.end());
+
         cand_.erase(std::remove_if(cand_.begin(), cand_.end(),
                                    [lo, hi](const Candidate& c) { return c.index >= lo && c.index < hi; }),
                     cand_.end());
@@ -208,24 +252,47 @@ public:
         cand_stamp_ = GetTickCount64();
         cand_vt_ = ref_vt;
         cand_junk_ = junk;
-        if (ctrl_hit) ctrl_index_ = ctrl_hit;
-        scan_pos_ = (hi > max_index) ? 1 : hi;
     }
 
-    void scan_all(int max_index = 1024) const {
-        for (int i = 0; i < 6; ++i) scan_slice(max_index);
+    // Every chunk, every time: the whole list in one pass. Sixteen 57 KB reads is
+    // under a millisecond on this box, cheap enough to run on a schedule instead
+    // of rotating, which is what keeps a joiner's latency at one interval rather
+    // than a full rotation.
+    void scan_world() const {
+        for (int i = 0; i < kChunkCount; ++i) scan_chunk(i);
     }
 
-    // Rebuild a slice on every call; the caller decides the cadence. First call
-    // does a full sweep so the overlay is never blank on start-up.
-    std::vector<Candidate> candidates(int max_index = 1024) const {
+    // One chunk per call, rotating. Kept for the bench and for callers that want
+    // to spread the cost.
+    void scan_slice() const {
+        scan_chunk(scan_pos_);
+        scan_pos_ = (scan_pos_ + 1) % kChunkCount;
+    }
+
+    // N chunks per call, rotating. The overlay uses this: 4 chunks is ~0.4 ms of
+    // process reads, small enough to run between two aim ticks, and a full sweep
+    // every 4 calls means a joiner is picked up inside ~400 ms without ever
+    // paying 1.7 ms in one go.
+    void scan_step(int chunks = 4) const {
+        const int n = (chunks < 1) ? 1 : (chunks > kChunkCount ? kChunkCount : chunks);
+        for (int i = 0; i < n; ++i) {
+            scan_chunk(scan_pos_);
+            scan_pos_ = (scan_pos_ + 1) % kChunkCount;
+        }
+    }
+
+    void scan_all() const { scan_world(); }
+
+    // Rebuild on every call; the caller decides the cadence. First call does the
+    // whole list so the overlay is never blank on start-up.
+    std::vector<Candidate> candidates() const {
         bool have = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
             have = cand_stamp_ != 0;
         }
-        if (have) scan_slice(max_index);
-        else scan_all(max_index);
+        if (have) scan_chunk(scan_pos_++ % kChunkCount);
+        else scan_world();
         std::lock_guard<std::mutex> lk(mu_);
         return cand_;
     }
@@ -1001,7 +1068,7 @@ private:
     mutable std::uint64_t cand_stamp_ = 0;
     mutable std::uintptr_t cand_vt_ = 0;
     mutable int cand_junk_ = 0;
-    mutable int scan_pos_ = 1;
+    mutable int scan_pos_ = 0;             // chunk cursor for the rotating scan
     mutable int ctrl_index_ = 0;   // local controller's entity index (0 = not found)
     mutable std::uintptr_t list_ = 0;   // cached entity list root
     mutable std::uint64_t list_stamp_ = 0;    mutable int slot_ = -1;        // observer bit in use, 0..63 (-1 = unknown)
