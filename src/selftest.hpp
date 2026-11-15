@@ -579,6 +579,16 @@ inline int run_selftest(const Offsets& off, const char* cfg_path) {
               "aim gate ignores sub epsilon noise", "");
     }
 
+    // ---- never two corrections inside one frame ----
+    {
+        check(aimx::send_too_soon(0, 7.f), "a correction is refused in the same instant", "");
+        check(aimx::send_too_soon(2, 7.f), "a correction is refused two ms later", "");
+        check(!aimx::send_too_soon(4, 7.f), "a correction is allowed after half a frame", "");
+        check(aimx::send_too_soon(3, 16.7f), "60 Hz is paced at 60 Hz too", "");
+        check(!aimx::send_too_soon(9, 16.7f), "60 Hz allows the next frame", "");
+        check(aimx::send_too_soon(1, 0.f), "a broken frame estimate cannot disable pacing", "");
+    }
+
     // ---- the measured scale can never flip direction ----
     // A sample taken while the player was moving the mouse carries their
     // direction, not ours. Accepting one flips the scale and the aim pulls away

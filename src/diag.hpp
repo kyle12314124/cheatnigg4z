@@ -993,7 +993,7 @@ inline int run_live(const Offsets& off, const EspCfg& esp, const AimCfg& aim, in
 
         // The same solve the aim thread runs, so the number here is the number
         // the aimbot will act on - not a second opinion.
-        Cam cam = g.camera(pawn, aim.recoil_cam);
+        Cam cam = g.camera(pawn, 0.f);   // solve against the angle the mouse controls
         AimInput in;
         in.cam = cam;
         in.punch = cam.punch;
@@ -1055,6 +1055,9 @@ inline int run_cfg(const EspCfg& e, const AimCfg& a) {
     std::printf("  aim.triggerbot    %d\n", a.triggerbot ? 1 : 0);
     std::printf("  aim.visible_only  %d\n", a.visible_only ? 1 : 0);
     std::printf("  aim.invert_y      %d\n", a.invert_y ? 1 : 0);
+    std::printf("  aim.recoil_cam    %.1f   unused by the solver - aim solves the raw\n"
+                "                          eye angle, the esp has its own recoil_cam\n",
+                static_cast<double>(a.recoil_cam));
     std::printf("\n  source: plate.cfg (defaults where a key is absent)\n");
     return 0;
 }
@@ -1075,7 +1078,7 @@ inline int run_aimprobe(const Offsets& off, const AimCfg& cfg) {
 
     g.scan_all();
 
-    Cam cam = g.camera(pawn, cfg.recoil_cam);
+    Cam cam = g.camera(pawn, 0.f);
     AimInput in;
     in.cam = cam;
     in.punch = cam.punch;

@@ -291,6 +291,18 @@ inline bool scale_sample_ok(float v, float fallback, bool positive) {
     return m > fb * 0.35f && m < fb * 3.0f;
 }
 
+// A correction may not go out twice inside half a rendered frame.
+//
+// The gate that waits for the view to move is necessary but not sufficient: when
+// the player is moving the mouse, the view moves for *their* reason, the gate
+// opens early, and a second full-error correction goes out inside the same frame.
+// Two of those is a 2x move - the crosshair jumps past the head and comes back.
+// Half a frame of silence cannot be fooled by anybody's mouse.
+inline bool send_too_soon(std::uint64_t since_ms, float frame_ms) {
+    const float f = frame_ms < 4.f ? 4.f : (frame_ms > 30.f ? 30.f : frame_ms);
+    return since_ms * 2 < static_cast<std::uint64_t>(f + 0.5f);
+}
+
 // Ceiling on how far the crosshair may travel in one tick, expressed in counts
 // because that is what gets sent to the mouse. A 180 flick in 8 ms is the single
 // most obvious thing in a demo; a cap of ~700 deg/s still beats every human
@@ -418,11 +430,20 @@ inline AimResult compute_move(const AimInput& in, const AimCfg& cfg, float w, fl
     if (cfg.lead > 0.f && in.last_index == best->index &&
         (in.last_point.x != 0.f || in.last_point.y != 0.f || in.last_point.z != 0.f)) {
         const float fs = (in.frame_ms > 1.f ? in.frame_ms : 7.f) / 1000.f;
-        Vec3 v = (best_pt - in.last_point) / fs;
-        float len = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
-        const float kMaxSpeed = 900.f;   // past any player, short of a teleport
-        if (len > kMaxSpeed) { v = v * (kMaxSpeed / len); len = kMaxSpeed; }
-        if (len > 1.f) aim_pt = best_pt + v * (fs * cfg.lead);
+        const Vec3 delta = best_pt - in.last_point;
+        const float step = std::sqrt(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z);
+
+        // An index is a slot, and a slot gets reused. If the point that "belongs"
+        // to this index moved further in one frame than a body can run, it is not
+        // this body - it is the previous occupant. Predicting from that throws the
+        // crosshair sideways for one frame, which is a flick with no visible cause.
+        if (step < 40.f) {
+            Vec3 v = delta / fs;
+            const float len = step / fs;
+            const float kMaxSpeed = 900.f;   // past any player, short of a teleport
+            if (len > kMaxSpeed) v = v * (kMaxSpeed / len);
+            if (len > 1.f) aim_pt = best_pt + v * (fs * cfg.lead);
+        }
     }
 
     const Vec3 want = angles_from_dir(aim_pt - in.cam.eye);
@@ -611,8 +632,19 @@ inline bool aim_tick(const Game& g, const AimCfg& cfg, float w, float h, AimStat
     if (!g.local_player(pawn, team)) { reset(); release_trigger(); return false; }
 
     AimInput in;
-    in.cam = g.camera(pawn, cfg.recoil_cam);
-    in.punch = in.cam.punch;   // the camera already read it; no second process read
+    // Raw angles only. The camera the engine renders with carries the recoil punch
+    // subtracted out, smoothed over ~32 ms with a hard-jump bypass - which is
+    // exactly right for drawing boxes (they stop climbing with the spray) and
+    // exactly wrong for a solver. Feeding a filter to a controller makes the
+    // controller chase the filter: during a spray the reference angle ramps
+    // independently of the mouse, and every ramp step is a correction the solver
+    // did not need. That is the flick.
+    //
+    // Aiming solves against the angle the mouse actually controls. Recoil
+    // compensation, if it is wanted at all, is a rotation of the *target* and is
+    // opt-in via cfg.rcs.
+    in.cam = g.camera(pawn, 0.f);
+    in.punch = cfg.rcs ? g.aim_punch(pawn) : Vec3{};
     in.last_point = st.last_aim_pt;
     in.last_index = st.last_aim_index;
     in.frame_ms = st.frame_ms;
@@ -726,6 +758,9 @@ inline bool aim_tick(const Game& g, const AimCfg& cfg, float w, float h, AimStat
         const std::uint64_t since = aimx::now_ms() - st.sent_at;
         const float frame = st.frame_ms < 4.f ? 4.f : (st.frame_ms > 30.f ? 30.f : st.frame_ms);
         const std::uint64_t timeout = static_cast<std::uint64_t>(frame * 1.25f + 0.5f);
+
+        if (aimx::send_too_soon(since, st.frame_ms)) return false;
+
         if (!aimx::input_consumed(raw_angles.y, raw_angles.x, st.sent_yaw, st.sent_pitch,
                                   since, 0.0008f, timeout)) {
             return false;

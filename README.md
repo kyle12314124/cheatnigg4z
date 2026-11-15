@@ -603,6 +603,86 @@ scan_world (16 chunks)   1161 us   -> 4x a second = 0.5% of one core
 An incremental rotation mutating a shared cache is a class of bug that only exists
 while it is running; a periodic full sweep has no state to corrupt. If the list is
 wrong now, it is wrong at the source, and `--why` will say so.
+## "It still flicks" — three causes, none of them the step law
+
+The gain and the direction were both correct by this point, so the flick had to be
+in the inputs or the pacing. It was in both.
+
+### 1. the solver was aiming at a filtered camera
+
+`camera(pawn, recoil_scale)` returns the angle the engine **renders** with: raw eye
+angle minus the recoil punch, with the punch smoothed over ~32 ms and a hard-jump
+bypass. That is exactly right for boxes - they stop climbing with the spray - and
+exactly wrong for a solver. A controller fed a filtered reference chases the filter:
+during a spray the reference ramps independently of the mouse, and every ramp step
+becomes a correction nobody asked for.
+
+```cpp
+in.cam = g.camera(pawn, 0.f);          // raw eye angles: what the mouse controls
+in.punch = cfg.rcs ? g.aim_punch(pawn) : Vec3{};
+```
+
+Recoil compensation, if you want it, is now a rotation of the **target**
+(`cfg.rcs`, off by default) - not a moving reference angle.
+`aim.recoil_cam` is unused by the solver and `--cfg` says so; `esp.recoil_cam`
+still drives the boxes.
+
+### 2. the gate could be opened by your own mouse
+
+"Has the view moved since I sent?" is not proof the game applied anything. When the
+player is moving the mouse the view moves for **their** reason, the gate opens
+early, and a second full-error correction goes out inside the same frame. Two of
+those is a 2x move: past the head, then back. That is a flick with a cause, and it
+only happens while you are actively aiming.
+
+```cpp
+inline bool send_too_soon(std::uint64_t since_ms, float frame_ms) {
+    const float f = frame_ms < 4.f ? 4.f : (frame_ms > 30.f ? 30.f : frame_ms);
+    return since_ms * 2 < static_cast<std::uint64_t>(f + 0.5f);
+}
+```
+
+Half a frame of silence, unconditionally, on top of the consumed test. No mouse
+input can shorten it.
+
+```
+[PASS] a correction is refused in the same instant
+[PASS] a correction is refused two ms later
+[PASS] a correction is allowed after half a frame
+[PASS] 60 Hz is paced at 60 Hz too
+[PASS] a broken frame estimate cannot disable pacing
+```
+
+### 3. an entity slot is not an identity
+
+The lead is a finite difference against the point that belonged to the same index
+last frame. Indices get reused, so after a death the "same index" can be a different
+body on the other side of the map, and the difference is a teleport dressed as
+velocity.
+
+```cpp
+if (step < 40.f) { /* it is the same body: predict */ }
+```
+
+40 units in one frame is past any player and short of any teleport. Above it the
+lead is skipped for that frame and the aim is simply raw.
+
+## if it still shows
+
+`aim.smooth 1` is a **one-frame snap** by design - that is what a lock looks like,
+and it is the setting that was asked for. If the motion reads as too abrupt rather
+than wrong, that is the dial, not the maths:
+
+```
+smooth   2.0    two frames to arrive - visibly softer, still closes a strafe
+lead     0.0    disables prediction entirely (try this if a *stationary* target flickers)
+max turn 900    deg/s ceiling, if you want it to look like a wrist
+```
+
+And `--aimprobe` still prints the pixel distance for every enemy plus a simulated
+converge, so "it flicks" can be told apart from "it picks the wrong target" in one
+run.
+
 ## "It flicks away" — the direction was being learned, and learning is the bug
 
 The solver used to discover the degrees-per-count **including its sign** from what
