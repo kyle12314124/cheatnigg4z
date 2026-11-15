@@ -94,25 +94,42 @@ behaviour without touching the layered attributes.
 ## Aim
 
 The solver aims the **raw eye angle** (no recoil filter, so it does not chase a
-climbing crosshair) and converts the degree delta to mouse counts with the
-game's own sensitivity:
+climbing crosshair) and converts the degree delta to mouse counts:
 
 ```
 counts = degrees / (sens * m_yaw)
 ```
 
-Set `aim.sens` in `plate.ini` (or the menu slider) to your in-game sensitivity
-and `aim.m_yaw` to the game's `m_yaw` (0.022 by default). No calibration walk is
-needed because the current angle is read from memory, not inferred.
+Yaw is left-handed: the right vector is `(sin yaw, -cos yaw)`, so turning right
+*decreases* yaw and a target on the right needs negative `dx`. Pitch is positive
+downward and `dy` positive is downward too. If a build ever reports the opposite
+handedness, `aim.flip_yaw 1` / `aim.flip_pitch 1` in `plate.ini` flips it without
+touching the code.
+
+Two things keep the lock stable:
+
+- **One correction per game frame.** The eye angle only changes after the game
+  consumes the previous mouse delta. Correcting again against the same stale
+  reading stacks moves, the crosshair overshoots, and it looks like the aim is
+  turning away and then hunting back. The solver skips until the angle moves.
+- **Self-calibration.** Every correction is a measurement: the angle changed by
+  some amount, and `degrees / counts` is the real ratio. That ratio is learned
+  with an exponential average, so an `aim.sens` that does not match the game
+  corrects itself instead of overshooting every frame. A target behind the
+  shoulder (over 90° of yaw) is refused rather than spun to.
 
 | setting | meaning |
 |---|---|
 | `aim.fov_px` | how far from the crosshair a target can be, in pixels |
 | `aim.smooth` | divide each correction by this; 1 = lock, 2–3 = a visible pull |
 | `aim.settle_px` | stop correcting inside this error |
-| `aim.max_step` | ceiling on one correction, in mouse counts |
+| `aim.max_step` | ceiling on one correction, in mouse counts (90 ≈ 2° at 0.022) |
+| `aim.flip_yaw` / `aim.flip_pitch` | invert a term if a build's handedness differs |
 | `trigger.px` | how close to the head counts as "on target" for the triggerbot |
 | `trigger.delay_ms` | minimum gap between trigger clicks |
+
+The menu shows `dx` (last correction sent) and `dpp` (learned degrees per count).
+If `dpp` settles near your real `sens * m_yaw`, calibration has converged.
 
 ## Files it writes
 

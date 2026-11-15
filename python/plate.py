@@ -998,10 +998,53 @@ class DemoGame:
 
 # ---------------------------------------------------------------------- aim
 
+def aim_counts(eye, ang, target, dpp, smooth=1.0, max_step=90.0,
+               flip_yaw=False, flip_pitch=False):
+    """Mouse counts that bring view angle `ang` onto world point `target`.
+
+    Sign convention, which is the whole point of this function being pure and
+    unit-tested: with the engine's left-handed yaw (forward = cos/sin of yaw, the
+    right vector is `(sin yaw, -cos yaw)`), turning **right** *decreases* yaw.
+    So a target to the right needs negative dx. Getting this backwards is what
+    makes an aimbot turn away from the target it locked.
+
+    Pitch is positive downward, and mouse `dy` positive is also downward, so the
+    pitch term keeps its sign.
+
+    `flip_yaw` / `flip_pitch` exist for the case where a build reports the angle
+    with the opposite handedness - flipping two settings beats re-deriving
+    angles inside the loop.
+
+    Returns (dx, dy, d_yaw, d_pitch) - the raw deltas are returned for callers
+    that want to sanity-check or calibrate.
+    """
+    want_pitch, want_yaw = angles_to(eye, target)
+    d_yaw = norm_deg(want_yaw - ang[1])
+    d_pitch = want_pitch - ang[0]
+
+    dx = (-d_yaw if not flip_yaw else d_yaw) / dpp
+    dy = (d_pitch if not flip_pitch else -d_pitch) / dpp
+    if smooth > 1.0:
+        dx /= smooth
+        dy /= smooth
+    dx = max(-max_step, min(max_step, dx))
+    dy = max(-max_step, min(max_step, dy))
+    return dx, dy, d_yaw, d_pitch
+
+
 class Aim:
     """Angle solver. Target by screen distance to the crosshair, then the mouse
-    moves by exactly the degree delta at the game's own sensitivity:
-    counts = degrees / (sens * m_yaw) - no runtime calibration needed."""
+    moves by the degree delta at the game's own sensitivity.
+
+    Two details keep it from feeling like it is fighting itself:
+
+    * one correction per game frame - the eye angle only changes after the game
+      consumes the previous mouse delta, so correcting again against the same
+      stale reading stacks moves and overshoots;
+    * the degrees-per-count ratio is measured from the angle change it actually
+      produced, so a sensitivity that does not match `aim.sens` corrects itself
+      instead of overshooting every frame.
+    """
 
     def __init__(self, game: Game, cfg: "Config"):
         self.g = game
@@ -1012,6 +1055,11 @@ class Aim:
         self.list_n = 0
         self.moves = 0
         self.last_click = 0.0
+        self.sent_ang = None          # eye angle the last correction was based on
+        self.sent_dx = 0              # and the yaw counts it asked for
+        self.last_dx = 0              # last correction actually sent
+        self.last_dy = 0
+        self.dpp = 0.0                # measured degrees per count, 0 = use cfg
 
     def run(self):
         while not self.stop.is_set():
@@ -1050,6 +1098,7 @@ class Aim:
         if best is None:
             self.target = -1
             self.last_px = 0.0
+            self.sent_ang = None
             return
         e, p = best
         self.target = e.index
@@ -1063,26 +1112,52 @@ class Aim:
                     click()
 
         if not cfg.aim_on or not cfg.bind_down():
+            self.sent_ang = None
             return
         if self.last_px <= cfg.aim_settle_px:
+            self.sent_ang = None
             return
 
-        want_pitch, want_yaw = angles_to(eye, e.head)
-        d_yaw = norm_deg(want_yaw - ang[1])
-        d_pitch = want_pitch - ang[0]
+        # Learn the real degrees-per-count from the move we last asked for: the
+        # game applied it, so the angle difference is the measurable truth.
+        # Anything larger than a couple of degrees, or the wrong sign, is the
+        # player moving the mouse and gets ignored.
+        if self.sent_ang is not None and ang != self.sent_ang:
+            obs = norm_deg(ang[1] - self.sent_ang[1])
+            if abs(self.sent_dx) >= 3 and 0.0 < abs(obs) <= 3.0:
+                est = -obs / self.sent_dx
+                if 0.001 <= est <= 0.2:
+                    base = self.dpp or max(0.0005, cfg.sens * cfg.m_yaw)
+                    self.dpp = min(0.2, max(0.001, 0.75 * base + 0.25 * est))
 
-        dpp = max(0.0005, cfg.sens * cfg.m_yaw)
-        dx = d_yaw / dpp
-        dy = d_pitch / dpp
-        if cfg.aim_smooth > 1.0:
-            dx /= cfg.aim_smooth
-            dy /= cfg.aim_smooth
-        dx = max(-cfg.aim_max_step, min(cfg.aim_max_step, dx))
-        dy = max(-cfg.aim_max_step, min(cfg.aim_max_step, dy))
+        # One correction per game frame. If the angle has not moved since the
+        # last correction, the game has not consumed it yet - adding another
+        # multiplies the move, the crosshair overshoots, and it reads as the aim
+        # turning away and then hunting back.
+        if self.sent_ang is not None and ang == self.sent_ang:
+            return
+
+        dpp = self.dpp or max(0.0005, cfg.sens * cfg.m_yaw)
+        dx, dy, d_yaw, d_pitch = aim_counts(eye, ang, e.head, dpp,
+                                            cfg.aim_smooth, cfg.aim_max_step,
+                                            cfg.aim_flip_yaw, cfg.aim_flip_pitch)
+
+        # A target behind the shoulder is not a target. Refuse instead of
+        # spinning the view around to something the player never saw.
+        if abs(d_yaw) > 90.0 or abs(d_pitch) > 75.0:
+            self.sent_ang = None
+            return
+
         if abs(dx) < 1 and abs(dy) < 1:
+            self.sent_ang = None
             return
-        move_mouse(int(round(dx)), int(round(dy)))
+
+        ix, iy = int(round(dx)), int(round(dy))
+        move_mouse(ix, iy)
         self.moves += 1
+        self.sent_ang = ang
+        self.sent_dx = ix
+        self.last_dx, self.last_dy = ix, iy
 
 
 # -------------------------------------------------------------------- config
@@ -1104,6 +1179,8 @@ aim.settle_px 0.6
 aim.max_step 90
 aim.sens 1.0
 aim.m_yaw 0.022
+aim.flip_yaw 0
+aim.flip_pitch 0
 trigger.on 0
 trigger.bind 0x05
 trigger.px 6
@@ -1115,7 +1192,8 @@ VK_F1, VK_F2, VK_X = 0x70, 0x71, 0x58
 BOOL_FIELDS = {"esp_on": "esp.on", "box": "esp.box", "skeleton": "esp.skeleton",
                "health": "esp.health", "names": "esp.names",
                "teammates": "esp.teammates", "aim_on": "aim.on",
-               "trigger_on": "trigger.on"}
+               "trigger_on": "trigger.on", "aim_flip_yaw": "aim.flip_yaw",
+               "aim_flip_pitch": "aim.flip_pitch"}
 
 NUM_FIELDS = {"aim_bind": "aim.bind", "trigger_bind": "trigger.bind",
               "max_dist_m": "esp.max_dist_m", "ghost_ms": "esp.ghost_ms",
@@ -1144,6 +1222,8 @@ class Config:
         self.aim_max_step = 90.0
         self.sens = 1.0
         self.m_yaw = 0.022
+        self.aim_flip_yaw = False
+        self.aim_flip_pitch = False
         self.trigger_on = False
         self.trigger_bind = 0x05
         self.trigger_px = 6.0
@@ -1261,6 +1341,8 @@ class Menu:
         self.status.config(
             text=(f"aim list {aim.list_n}   target {aim.target}   "
                   f"err {aim.last_px:.1f} px   moves {aim.moves}\n"
+                  f"dx {aim.last_dx:+d},{aim.last_dy:+d}   "
+                  f"dpp {aim.dpp:.4f} deg/count\n"
                   f"pitch 0x{g.pitch_in_use:X}"
                   f"{'' if g.pitch else ' (not detected - menu or wrong offsets)'}\n"
                   f"reads {g.p.reads}"))
@@ -1402,7 +1484,10 @@ class Renderer:
             f"{'' if self.g.pitch else '!'}  cand {len(self.g.cands)}  "
             f"drawn {len(ents)}  en {enemies} tm {len(ents) - enemies}  "
             f"aim idx {self.aim.target} px {self.aim.last_px:.1f}  "
-            f"aimable {self.aim.list_n}  drops [{summary}]")
+            f"aimable {self.aim.list_n}  "
+            f"dx {self.aim.last_dx:+d},{self.aim.last_dy:+d}  "
+            f"dpp {self.aim.dpp:.4f}  "
+            f"drops [{summary}]")
 
 
 # ---------------------------------------------------------------------- runs
@@ -1513,6 +1598,46 @@ def run_selftest() -> int:
     check(angles_to((0, 0, 0), (0, 0, 10))[0] < -89.9, "angles up is negative pitch", "")
     check(project((0, 0, 0), (0, 0, 0), (100, 100, 0), 1920, 1080) is not None,
           "angles round trip projects", "")
+
+    # The aim sign must agree with the projection. The ESP draws a target on the
+    # right of the screen; the aim has to move the mouse right to reach it. When
+    # these two disagree the box sits on the body and the crosshair runs away
+    # from it, which is exactly the bug this check exists to catch.
+    eye0, ang0 = (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)
+    right_pt, left_pt = (10.0, -10.0, 0.0), (10.0, 10.0, 0.0)
+    pr = project(eye0, ang0, right_pt, 1920, 1080)
+    pl = project(eye0, ang0, left_pt, 1920, 1080)
+    dxr, dyr, _, _ = aim_counts(eye0, ang0, right_pt, 0.022)
+    dxl, dyl, _, _ = aim_counts(eye0, ang0, left_pt, 0.022)
+    check(pr is not None and pr[0] > 960 and dxr > 0,
+          "aim agrees with projection: right", f"px {pr[0]:.0f} dx {dxr:.0f}")
+    check(pl is not None and pl[0] < 960 and dxl < 0,
+          "aim agrees with projection: left", f"px {pl[0]:.0f} dx {dxl:.0f}")
+
+    dxu, dyu, _, _ = aim_counts(eye0, ang0, (10.0, 0.0, 10.0), 0.022)
+    check(dyu < 0 and abs(dyl) < 1e-6, "aim up moves the mouse up",
+          f"dy {dyu:.0f}")
+
+    # centred target: nothing to do, and the step ceiling holds
+    dxc, dyc, _, _ = aim_counts(eye0, (0.0, -45.0, 0.0), right_pt, 0.022,
+                                smooth=1.0, max_step=90.0)
+    check(abs(dxc) < 1e-6 and abs(dyc) < 1e-6, "aim on target is a no-op", "")
+    dxbig, _, _, _ = aim_counts(eye0, ang0, right_pt, 0.022, max_step=90.0)
+    check(abs(dxbig) <= 90.0 + 1e-9, "aim step ceiling holds", f"dx {dxbig:.0f}")
+
+    # the step is exactly the degree delta at 0.022 deg/count, before clamping
+    dx45, _, _, _ = aim_counts(eye0, ang0, (10.0, -10.0, 0.0), 0.022,
+                               max_step=10000.0)
+    check(abs(abs(dx45) - 45.0 / 0.022) < 1.0, "counts = degrees / m_yaw",
+          f"{abs(dx45):.0f} vs {45.0 / 0.022:.0f}")
+
+    # the flip settings must actually flip, or the escape hatch is a lie
+    dxf, dyf, _, _ = aim_counts(eye0, ang0, right_pt, 0.022, max_step=10000.0,
+                                flip_yaw=True)
+    check(dxf < 0, "flip_yaw inverts the yaw term", f"dx {dxf:.0f}")
+    _, dyfp, _, _ = aim_counts(eye0, (0.0, 0.0, 0.0), (10.0, 0.0, 10.0), 0.022,
+                               max_step=10000.0, flip_pitch=True)
+    check(dyfp > 0, "flip_pitch inverts the pitch term", f"dy {dyfp:.0f}")
 
     check(abs(norm_deg(190) - (-170)) < 0.01, "norm_deg wraps", "")
     check(abs(dist3((0, 0, 0), (3, 4, 0)) - 5) < 1e-6, "dist3", "")
