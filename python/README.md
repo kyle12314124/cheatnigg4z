@@ -48,15 +48,32 @@ python plate.py --demo      synthetic bodies on the real overlay - no game neede
 python plate.py --verify    offsets against the live process, one line each
 python plate.py --scan      raw entity-list walk, chunk by chunk
 python plate.py --why       every candidate with the reason it was dropped
+python plate.py --dump      every non-null slot, nothing filtered - the list itself
 ```
 
 `--selftest` is the first thing to run after installing Python. If it passes,
 the machine is fine and any remaining problem is offsets or a game state.
 
-`--demo` is the second: four synthetic bodies walk around the real overlay with
-boxes, skeletons, health bars and a blinking one that leaves a grey ghost box.
-If those move smoothly over the desktop, the drawing half is proven and anything
-wrong later is a read.
+`--dump` is the one to reach for when bodies are missing. `--why` only shows what
+survived the filters; `--dump` shows whether the player was in the entity list at
+all:
+
+```
+   idx  pointer        vt     hp  tm life  scene          dorm  origin
+    68  0x49673163000  yes   100   0    2 0x49632C78C80  no    1320   -640    44
+  2130  0x4969933B200  yes    94   3    2 0x495BA44EFC0  no    -880    210     0
+```
+
+`vt` is whether the object's vtable is inside `client.dll`, `hp`/`tm` are the
+pawn's own health and team, `dorm` is the scene node's dormancy flag, and
+`origin` is the world position if it resolves. A missing player is either absent
+from the list (engine: outside your PVS) or present with `hp 0` (dead) or `vt no`
+(not a client entity at all).
+
+`--demo` is the other one to keep: four synthetic bodies walk around the real
+overlay with boxes, skeletons, health bars and a blinking one that leaves a grey
+ghost box. If those move smoothly over the desktop, the drawing half is proven
+and anything wrong later is a read.
 
 ## How it reads the game
 
@@ -64,7 +81,8 @@ wrong later is a read.
 |---|---|
 | process | Toolhelp snapshot → pid, then `client.dll` base and size |
 | entity list | `client.dll + dwEntityList` → chunk table → 512-slot chunks |
-| slot pitch | **detected at runtime** by finding our own pawn (0x78/0x70/0x80/0x68/0x88) |
+| slot pitch | **detected at runtime** by finding our own pawn (0x78/0x70/0x80/0x68/0x88); with no pawn to anchor on (dead, spectating, not spawned) it scores each candidate by how many plausible pawns - scene node plus health - it yields, and remembers the answer in `esp.pitch` |
+| which objects count as a body | any client-class object with `0 < health <= 100`. Controllers share every other field including team and scene node but carry health 0, which is what keeps them out without needing to match our own class |
 | pawn scalars | one bulk read spanning `m_pGameSceneNode` … `m_iTeamNum` |
 | origin | `scene node + snAbsOrigin` |
 | bones | the skeleton pointer is located by shape (pelvis on the origin, head 40–120 units up), then a 0x20-stride array |

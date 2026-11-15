@@ -403,6 +403,8 @@ class Game:
         self.last_origin: dict[int, tuple] = {}
         self.pitch = 0
         self.pitch_at = 0.0
+        self.pawn_locked = False   # pitch confirmed by finding our own pawn
+        self.raw_client = 0        # client.dll objects seen, before any filtering
         self.cands: list[Entity] = []
         self.cands_at = 0.0
         self.snap_cache: dict[tuple, tuple[float, list, list]] = {}
@@ -438,36 +440,83 @@ class Game:
 
     # -- slot pitch -------------------------------------------------------
 
-    def probe_pitch(self) -> int:
-        """The slot pitch, found by finding our own pawn.
+    def probe_pitch(self, force: bool = False) -> int:
+        """The slot pitch.
 
         A chunk read at the wrong pitch never touches offset 0 of an entry, so
-        the list shows a handful of unrelated objects and the ESP is empty while
-        the server in front of you is full. Our own pawn is the one entity that
-        must be in the list, so the pitch that finds it is the pitch in use.
+        the list shows unrelated objects and the ESP is empty while the server in
+        front of you is full. Two ways to find it:
 
-        Two phases, because a wrong pitch must cost almost nothing: phase one
-        searches each chunk for our pawn's pointer at slot boundaries only (no
-        per-slot process reads), phase two scores the one chunk that matched by
-        counting client-class pointers there."""
-        if self.pitch:
-            return self.pitch
+        1. our own pawn - authoritative, because it is the one entity that must
+           be in the list;
+        2. no pawn to anchor on (dead, spectating, not spawned)? score every
+           candidate by how many client.dll vtable pointers it yields and take a
+           clear winner.
+
+        Phase 2 matters: without it the pitch silently falls back to whatever
+        offsets.cfg claims, and a player who dies stops seeing bodies - which
+        looks exactly like "works on bots, not on a real match".
+        """
         now = time.monotonic()
         with self.lock:
-            if now - self.pitch_at < 2.0:
-                return 0
+            if not force and self.pawn_locked and self.pitch:
+                return self.pitch
+            if not force and now - self.pitch_at < 2.0:
+                return self.pitch
             self.pitch_at = now
 
-        me, _team = self.local_player()
-        if not me:
-            return 0
         root = self.list_root()
         if not root:
-            return 0
+            return self.pitch
 
         span = self.off.entChunkMask + 1
-        best, best_hits = 0, -1
+        me, _team = self.local_player()
+
+        if me:
+            for pitch in PITCH_CANDIDATES:
+                for ci in range(CHUNK_COUNT):
+                    chunk = self.chunk_ptr(root, ci)
+                    if not self.real_chunk(chunk):
+                        continue
+                    raw = self.p.read(chunk, span * pitch)
+                    if raw is None:
+                        continue
+
+                    found = False
+                    for slot in range(span):
+                        if struct.unpack_from("<Q", raw, slot * pitch)[0] == me:
+                            found = True
+                            break
+                    if not found:
+                        continue
+
+                    hits = 0
+                    for slot in range(span):
+                        ent = struct.unpack_from("<Q", raw, slot * pitch)[0]
+                        if not ent:
+                            continue
+                        vt = self.p.u64(ent)
+                        if self.p.client <= vt < self.p.end:
+                            hits += 1
+                    if hits:
+                        with self.lock:
+                            self.pitch = pitch
+                            self.pawn_locked = True
+                            self.chunk_cache.clear()
+                        return pitch
+                    break                  # our chunk decides this pitch
+
+        if self.pitch:
+            return self.pitch              # seeded from plate.ini, nothing better yet
+
+        # Nothing to anchor on. Score each candidate by how many *plausible
+        # pawns* it yields, not just how many client.dll pointers: a wrong pitch
+        # still hits by coincidence, while a real pawn has health and a scene
+        # node that a coincidental hit does not.
+        scores = {}
         for pitch in PITCH_CANDIDATES:
+            pairs = 0
+            clients = 0
             for ci in range(CHUNK_COUNT):
                 chunk = self.chunk_ptr(root, ci)
                 if not self.real_chunk(chunk):
@@ -475,32 +524,27 @@ class Game:
                 raw = self.p.read(chunk, span * pitch)
                 if raw is None:
                     continue
-
-                found = False
-                for slot in range(span):
-                    if struct.unpack_from("<Q", raw, slot * pitch)[0] == me:
-                        found = True
-                        break
-                if not found:
-                    continue
-
-                hits = 0
                 for slot in range(span):
                     ent = struct.unpack_from("<Q", raw, slot * pitch)[0]
                     if not ent:
                         continue
                     vt = self.p.u64(ent)
-                    if self.p.client <= vt < self.p.end:
-                        hits += 1
-                if hits > best_hits:
-                    best, best_hits = pitch, hits
-                break                      # our chunk decides this pitch
+                    if not (self.p.client <= vt < self.p.end):
+                        continue
+                    clients += 1
+                    scalars = self.read_pawn(ent)
+                    if scalars and scalars[0] and 0 < scalars[1] <= 100:
+                        pairs += 1
+            scores[pitch] = pairs * 4 + clients
 
-        if best:
+        ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+        best, score = ranked[0]
+        if score > ranked[1][1]:
             with self.lock:
                 self.pitch = best
-                self.chunk_cache.clear()   # length and offsets changed
-        return best
+                self.chunk_cache.clear()
+            return best
+        return self.pitch
 
     @property
     def pitch_in_use(self) -> int:
@@ -719,6 +763,7 @@ class Game:
 
             found: list[Entity] = []
             seen: set[int] = set()
+            raw_client = 0
             for ci in range(CHUNK_COUNT):
                 chunk = self.chunk_ptr(root, ci)
                 if not self.real_chunk(chunk):
@@ -737,18 +782,26 @@ class Game:
                     vt = self.p.u64(pawn)
                     if not (self.p.client <= vt < self.p.end):
                         continue
+                    raw_client += 1
                     by_class = bool(ref_vt) and vt == ref_vt
                     scalars = self.read_pawn(pawn)
                     if scalars is None:
                         continue
                     _scene, health, life, team = scalars
-                    if not by_class and (health <= 0 or health > 100 or team not in (2, 3)):
+                    # A live pawn is health 1..100. Controllers share every other
+                    # field - same offsets, team, scene node - but carry health 0,
+                    # which is what keeps them out without needing to match our
+                    # own class. Depending on `by_class` alone was a trap: while
+                    # spectating, our pawn is a different class and every player
+                    # in the match was being dropped.
+                    if not by_class and not (0 < health <= 100):
                         continue
                     seen.add(pawn)
                     found.append(Entity(base + slot, pawn))
             with self.lock:
                 self.cands = found
                 self.cands_at = time.monotonic()
+                self.raw_client = raw_client
                 self.snap_cache.clear()
             return found
 
@@ -798,7 +851,7 @@ class Game:
             e.friendly = e.known_team and pteam == team
             e.by_class = c.by_class
 
-            if not e.known_team and not e.by_class:
+            if not e.known_team and not e.by_class and not (0 < health <= 100):
                 drops.append((c.index, "unknown team and class"))
                 continue
             if e.friendly and not include_team:
@@ -1334,6 +1387,7 @@ esp.names 0
 esp.teammates 1
 esp.max_dist_m 0
 esp.ghost_ms 3000
+esp.pitch 0
 aim.on 0
 aim.bind 0x06
 aim.fov_px 280
@@ -1363,6 +1417,7 @@ BOOL_FIELDS = {"esp_on": "esp.on", "box": "esp.box", "skeleton": "esp.skeleton",
 
 NUM_FIELDS = {"aim_bind": "aim.bind", "trigger_bind": "trigger.bind",
               "max_dist_m": "esp.max_dist_m", "ghost_ms": "esp.ghost_ms",
+              "ent_pitch": "esp.pitch",
               "aim_fov_px": "aim.fov_px", "aim_smooth": "aim.smooth",
               "aim_settle_px": "aim.settle_px", "aim_max_step": "aim.max_step",
               "sens": "aim.sens", "m_yaw": "aim.m_yaw",
@@ -1380,6 +1435,7 @@ class Config:
         self.teammates = True
         self.max_dist_m = 0.0
         self.ghost_ms = 3000.0
+        self.ent_pitch = 0.0
         self.aim_on = False
         self.aim_bind = 0x06
         self.aim_fov_px = 280.0
@@ -1936,7 +1992,8 @@ class Menu:
         r = self.renderer
         ghosts = len(r.ghosts) if r else 0
         fps = f"{r.fps:.1f}" if r else "-"
-        pitch = f"0x{g.pitch_in_use:X}" + ("" if g.pitch else "  not detected")
+        pitch = f"0x{g.pitch_in_use:X}" + (
+            "" if g.pawn_locked else ("  guessed" if g.pitch else "  not detected"))
         dpp = f"{aim.dpp:.4f}" if aim.dpp else "-  (seeding)"
 
         def pair(k1, v1, k2="", v2=""):
@@ -1946,7 +2003,8 @@ class Menu:
         self.status.config(text="\n".join((
             pair("fps", fps, "reads", g.p.reads),
             pair("pitch", pitch),
-            pair("cand", len(g.cands), "ghosts", ghosts),
+            pair("cand", len(g.cands), "raw", g.raw_client),
+            pair("ghosts", ghosts),
             "",
             pair("target", aim.target),
             pair("error", f"{aim.last_px:.1f} px"),
@@ -2112,6 +2170,7 @@ class Renderer:
             f"pawn {me:X} team {team}  pitch {self.g.pitch_in_use:X}"
             f"{'' if self.g.pitch else '!'}  cand {len(self.g.cands)}  "
             f"drawn {len(ents)}  en {enemies} tm {len(ents) - enemies}  "
+            f"raw {self.g.raw_client}  "
             f"aim idx {self.aim.target} px {self.aim.last_px:.1f}  "
             f"aimable {self.aim.list_n}  "
             f"dx {self.aim.last_dx:+d},{self.aim.last_dy:+d}  "
@@ -2180,8 +2239,9 @@ def run_why(game: Game):
     scalars = game.read_pawn(me)
     hp = scalars[1] if scalars else -1
     print(f"local pawn 0x{me:X} team {team} hp {hp}   {len(game.cands)} candidate(s), "
-          f"{len(ents)} drawn, pitch 0x{game.pitch_in_use:X}"
-          f"{'' if game.pitch else ' (not detected)'}\n")
+          f"{len(ents)} drawn, {game.raw_client} client-class object(s) in the list, "
+          f"pitch 0x{game.pitch_in_use:X}"
+          f"{'' if game.pawn_locked else ' (unconfirmed)'}\n")
 
     print("  idx   verdict")
     for i, why in drops:
@@ -2338,6 +2398,56 @@ def run_selftest() -> int:
     return 0 if fails == 0 else 1
 
 
+def run_dump(game: Game):
+    """Every non-null slot in the entity list, with nothing filtered out.
+
+    This is the answer to "is the player missing from the list, or is the list
+    full of players we are throwing away". `--why` only shows what survived.
+    """
+    root = game.list_root()
+    me, team = game.local_player()
+    game.probe_pitch()
+    source = "found by our own pawn" if game.pawn_locked else "unconfirmed"
+    print(f"local pawn 0x{me:X} team {team}  entlist 0x{root:X}  "
+          f"pitch 0x{game.pitch_in_use:X} ({source})")
+    if not root:
+        print("entity list pointer is NULL - dwEntityList is wrong for this build")
+        return 1
+
+    pitch = game.pitch_in_use
+    span = game.off.entChunkMask + 1
+    print(f"{'idx':>6}  {'pointer':<14} {'vt':<4} {'hp':>4} {'tm':>3} {'life':>4}  "
+          f"{'scene':<14} {'dorm':<5} origin")
+    rows = 0
+    for ci in range(CHUNK_COUNT):
+        chunk = game.chunk_ptr(root, ci)
+        if not game.real_chunk(chunk):
+            continue
+        raw = game.p.read(chunk, span * pitch)
+        if raw is None:
+            continue
+        base = ci << game.off.entChunkShift
+        for slot in range(span):
+            ent = struct.unpack_from("<Q", raw, slot * pitch)[0]
+            if not ent:
+                continue
+            vt = game.p.u64(ent)
+            inside = game.p.client <= vt < game.p.end
+            scalars = game.read_pawn(ent)
+            scene, hp, life, pteam = scalars if scalars else (0, -1, -1, -1)
+            origin = game.origin_of(ent)
+            where = f"{origin[0]:7.0f} {origin[1]:7.0f} {origin[2]:5.0f}" if origin else "-"
+            dormant = "yes" if game.is_dormant(ent) else "no"
+            print(f"{base + slot:6d}  0x{ent:<12X} {'yes' if inside else 'no':<4} "
+                  f"{hp:4d} {pteam:3d} {life:4d} 0x{scene:<12X} {dormant:<5} {where}")
+            rows += 1
+            if rows >= 200:
+                print("  ... capped at 200 rows")
+                return 0
+    print(f"  {rows} non-null slot(s)")
+    return 0
+
+
 def run_verify(game: Game):
     ok = True
     me, team = game.local_player()
@@ -2357,6 +2467,11 @@ def run_verify(game: Game):
 
 def run_overlay(cfg: Config, game):
     import tkinter as tk
+
+    if getattr(cfg, "ent_pitch", 0):
+        # A pitch confirmed in an earlier session: use it until our own pawn
+        # proves otherwise, so dying or loading does not blind the overlay.
+        game.pitch = int(cfg.ent_pitch)
 
     aim = Aim(game, cfg)
     overlay = Overlay(tk)
@@ -2426,6 +2541,9 @@ def run_overlay(cfg: Config, game):
                 renderer.draw()
             else:
                 overlay.clear()
+            if getattr(game, "pawn_locked", False) and game.pitch \
+                    and int(cfg.ent_pitch) != game.pitch:
+                cfg.ent_pitch = float(game.pitch)     # remember it for next run
             menu.tick_status()
             menu.sync()
         except Exception as exc:               # one bad frame must not kill the loop
@@ -2466,6 +2584,8 @@ def main(argv):
             return run_scan(game)
         if "--why" in argv:
             return run_why(game)
+        if "--dump" in argv:
+            return run_dump(game)
         return run_overlay(cfg, game)
     finally:
         proc.close()
