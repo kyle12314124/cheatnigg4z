@@ -1164,9 +1164,11 @@ class Renderer:
         ov.clear()
         me, team = g.local_player()
         if not me:
+            self._trace_text("no local player - menu, team select, or loading")
             return
         cam = g.camera(me, 1.0)               # ESP: recoil-filtered camera
         if cam is None:
+            self._trace_text(f"pawn 0x{me:X} but no eye position - scene node unreadable")
             return
         eye, ang = cam
         w, h = ov.w, ov.h
@@ -1255,8 +1257,20 @@ class Renderer:
             self.ov.dashed(cx - box_w * 0.5, min(ph[1], pf[1]),
                            cx + box_w * 0.5, max(ph[1], pf[1]), rgb(BOX_COLOUR))
 
+    def _trace_text(self, body: str):
+        """One line a second, whatever the state. A trace that stops writing when
+        nothing is drawable is indistinguishable from a crashed overlay."""
+        if self.trace is None:
+            return
+        now = time.monotonic()
+        if now - self.trace_at < 1.0:
+            return
+        self.trace_at = now
+        self.trace.write(f"t {int((now - self.t0) * 1000):7d}  {body}\n")
+        self.trace.flush()
+
     def _trace(self, me, team, ents, drops, now):
-        if self.trace is None or now - self.trace_at < 1.0:
+        if now - self.trace_at < 1.0:
             return
         self.trace_at = now
         counts = {}
@@ -1264,14 +1278,12 @@ class Renderer:
             counts[why] = counts.get(why, 0) + 1
         summary = ", ".join(f"{k} x{v}" for k, v in counts.items()) or "-"
         enemies = sum(1 for e in ents if not e.friendly)
-        line = (f"t {int((now - self.t0) * 1000):7d}  pawn {me:X} team {team}  "
-                f"pitch {self.g.pitch_in_use:X}{'' if self.g.pitch else '!'}  "
-                f"cand {len(self.g.cands)}  drawn {len(ents)}  en {enemies} "
-                f"tm {len(ents) - enemies}  aim idx {self.aim.target} "
-                f"px {self.aim.last_px:.1f}  aimable {self.aim.list_n}  "
-                f"drops [{summary}]\n")
-        self.trace.write(line)
-        self.trace.flush()
+        self._trace_text(
+            f"pawn {me:X} team {team}  pitch {self.g.pitch_in_use:X}"
+            f"{'' if self.g.pitch else '!'}  cand {len(self.g.cands)}  "
+            f"drawn {len(ents)}  en {enemies} tm {len(ents) - enemies}  "
+            f"aim idx {self.aim.target} px {self.aim.last_px:.1f}  "
+            f"aimable {self.aim.list_n}  drops [{summary}]")
 
 
 # ---------------------------------------------------------------------- runs
