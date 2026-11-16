@@ -122,10 +122,6 @@ class Aim:
         self.last_dy = 0
         self.dpp = 0.0
         self.focus_hook = None
-        self.pin_hook = None          # put the hardware cursor back on the crosshair
-        self.keeper = None            # CursorKeeper, for the status counters
-        self.can_move = None          # is the game the foreground window?
-        self.moves_skipped = 0
         self.lead: dict[int, tuple] = {}
         self.hit_flash = 0.0          # monotonic time of the last trigger click
 
@@ -228,15 +224,6 @@ class Aim:
         if self.focus_hook and (key_down(cfg.aim_bind) or key_down(cfg.trigger_bind)):
             self.focus_hook()
 
-        # Still not the foreground window? Then a relative move would turn the
-        # desktop pointer and not the view, which is the arrow appearing. Skip
-        # the correction entirely rather than send it somewhere it does not
-        # belong.
-        if self.can_move is not None and not self.can_move():
-            self.moves_skipped += 1
-            self.sent_ang = None
-            return
-
         # Learn the real degrees-per-count from the move we last asked for: the
         # game applied it, so the angle difference is the measurable truth.
         # Anything larger than a couple of degrees, or the wrong sign, is the
@@ -288,11 +275,6 @@ class Aim:
         ix, iy = int(round(dx)), int(round(dy))
         move_mouse(ix, iy)
         self.moves += 1
-        # The move walks the system pointer as well as the view. Put the pointer
-        # back on the crosshair so a visible cursor stays put instead of
-        # travelling with the aim.
-        if self.pin_hook is not None:
-            self.pin_hook()
         self.sent_ang = ang
         self.sent_dx = ix
         self.last_dx, self.last_dy = ix, iy

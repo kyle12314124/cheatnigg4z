@@ -48,10 +48,7 @@ from platecore.mathx import (CHUNK_COUNT, PITCH_CANDIDATES, angles_to,
                              plausible, project, project_matrix, project_tans,
                              tans_from_matrix)
 from platecore.offsets import Offsets
-from platecore.proc import (CURSOR_MODES, CursorKeeper, Proc, client_centre,
-                            clip_cursor, cursor_pos, cursor_showing,
-                            find_game_window, focus_window, foreground_is,
-                            key_down, lock_cursor, pin_cursor)
+from platecore.proc import Proc, find_game_window, focus_window, key_down
 from platecore.ui import (VK_ESC, VK_F1, VK_F2, VK_X, Menu, Overlay, key_name)
 
 
@@ -563,33 +560,6 @@ def run_selftest() -> int:
 
     check(len(AIM_BONES) == 4, "four aim bones offered", str(len(AIM_BONES)))
 
-    # The cursor. A relative mouse move turns the view *and* walks the system
-    # pointer, and a windowed game shows its cursor the moment that pointer
-    # leaves its window. So while aiming the pointer is clamped to a single pixel
-    # at the crosshair - it cannot travel, so the arrow cannot appear - with a
-    # drift chase as the fallback and "off" for anyone who wants neither.
-    check(client_centre(0) is None, "no window has no client centre", "")
-    check(pin_cursor(0) is False, "no window means no cursor pinning", "")
-    check(clip_cursor(0, True) is False, "a clip needs a window", "")
-    check(lock_cursor(0, True) is False, "a one-pixel lock needs a window", "")
-    check(CursorKeeper().mode == "lock",
-          "the pointer is clamped by default", "lock")
-    check(isinstance(cursor_showing(), bool),
-          "cursor visibility reads as a bool", "GetCursorInfo")
-    check(cursor_pos() is None or len(cursor_pos()) == 2,
-          "the pointer position reads as a pair", "GetCursorPos")
-    # The keeper is the brake. Writing the pointer 250 times a second is what
-    # made the arrow appear more, because every SetCursorPos repaints the cursor;
-    # so a correction only goes out once the pointer has drifted.
-    keeper = CursorKeeper()
-    check(keeper.MIN_DRIFT > 0 and keeper.CLIP_EVERY > 0,
-          "the keeper drifts before it corrects",
-          f"{keeper.MIN_DRIFT:.0f}px, {keeper.CLIP_EVERY:.2f}s")
-    check(keeper.tick(0) is False, "no window means nothing to keep", "")
-    keeper.release()
-    check(keeper._clipped is False, "a released clip stays released", "")
-    check(foreground_is(0) is False, "pid 0 owns no foreground window", "")
-
     # Scoping. The field of view is not a constant: scoping narrows the
     # horizontal angle from 106 degrees to about 40, so a projection that
     # assumes the wide one shrinks every body to a speck over a zoomed model.
@@ -862,15 +832,6 @@ def run_overlay(cfg: Config, game):
     menu.on_hide = lambda: ensure_focus(True)
     menu.renderer = renderer
     aim.focus_hook = ensure_focus
-    # The pointer is ours to move only while the game owns the mouse, and even
-    # then only when it is actually visible - see CursorKeeper for why the first
-    # version of this made the arrow appear more instead of less.
-    keeper = CursorKeeper()
-    aim.can_move = (lambda: bool(game_hwnd) and foreground_is(pid))
-    aim.pin_hook = (lambda: keeper.tick(game_hwnd))
-    aim.keeper = keeper
-    keeper.mode = CURSOR_MODES[int(cfg.cursor_mode) % len(CURSOR_MODES)]
-    menu.on_show = keeper.release
     overlay.root.after(300, lambda: ensure_focus(True))
 
     import threading
@@ -887,7 +848,6 @@ def run_overlay(cfg: Config, game):
     def shutdown():
         cfg.save()
         aim.stop.set()
-        keeper.release()        # a clip outlives the process otherwise
         if trace:
             trace.close()
         overlay.root.destroy()
@@ -896,8 +856,6 @@ def run_overlay(cfg: Config, game):
 
     def tick():
         try:
-            keeper.mode = CURSOR_MODES[int(cfg.cursor_mode) % len(CURSOR_MODES)]
-            keeper.watch()      # hand the clip back once the aim goes quiet
             if edge(VK_F1, "f1"):
                 menu.toggle()
             # While a bind row is listening, esc and x belong to it: the capture

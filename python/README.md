@@ -321,27 +321,6 @@ raw 11  aim idx 20 px 12.4  aimable 5  dx +4,-1  dpp 0.0220  drops [dead x1]
    shows the distance between the recovered camera and your pawn's eye — while
    spectating it should be large, and the boxes should follow the spectated
    view.
-10. **The white mouse arrow appears while the aim is moving.** A relative mouse
-    move is one input stream: it turns the view *and* walks the system pointer.
-    CS2 is windowed, and a windowed game shows its cursor the moment the pointer
-    leaves its window — which is why the arrow shows up exactly while a target is
-    held, since that is the only time moves are sent at all. **mouse cursor** on
-    the AIM tab controls what happens to it:
-    - `lock` (default): the pointer is clamped to a **single pixel** at the
-      crosshair while aiming. It cannot travel, so it cannot leave the window, so
-      the arrow never appears. Released automatically when the aim stops, when
-      the panel opens and on exit; the game's own `ClipCursor` overrides it,
-      which is what keeps the buy menu usable.
-    - `pin`: chase it — put the pointer back on the crosshair whenever it drifts
-      past 6 px, checked with the free `GetCursorPos`. Use this if `lock` fights
-      something in the game.
-    - `off`: leave the pointer alone entirely.
-
-    STATUS shows `cursor lock 42L drift 3px`: mode, how many times the clamp was
-    asserted, and the current distance from the crosshair. Also turn Windows
-    **enhance pointer precision off** and CS2 **raw input on** — with acceleration
-    on, a correction lands at a different angle than the one computed, so every
-    tick re-sends a move it did not need to send.
 
 ## Layout
 
