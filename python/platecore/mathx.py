@@ -80,6 +80,81 @@ def project(eye, ang, point, w: float, h: float, fov: float = 90.0,
             h * 0.5 * (1.0 - (ux / depth) / tv))
 
 
+def project_matrix(pos, m, w: float, h: float, flip: bool = False):
+    """World -> screen through the game's own view-projection matrix.
+
+    This is the exact answer, and it is exact for a reason the angle-based path
+    can only approximate: the matrix already contains the camera position, the
+    camera rotation (recoil included, because it is the matrix the renderer just
+    used), and the projection - so the field of view, the scope zoom and the
+    viewmodel scale are all whatever they are right now, with nothing derived
+    and nothing assumed.
+
+    Layout: Source 2 stores the combined matrix with the `w` coefficients in
+    elements 12..15, so a world point becomes
+
+        x = m0*px + m1*py + m2*pz + m3
+        y = m4*px + m5*py + m6*pz + m7
+        w = m12*px + m13*py + m14*pz + m15
+
+    and the divide by `w` is the perspective. `flip` transposes first, for a
+    build that stores the other way round; the caller decides which by testing,
+    never by guessing.
+
+    Returns None when the point is behind the camera, which is the `w <= 0`
+    case - the same test the renderer uses to clip."""
+    if flip:
+        m = (m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13],
+             m[2], m[6], m[10], m[14], m[3], m[7], m[11], m[15])
+    px, py, pz = pos[0], pos[1], pos[2]
+    depth = m[12] * px + m[13] * py + m[14] * pz + m[15]
+    if depth <= 0.001:
+        return None
+    x = m[0] * px + m[1] * py + m[2] * pz + m[3]
+    y = m[4] * px + m[5] * py + m[6] * pz + m[7]
+    return (w * 0.5 * (1.0 + x / depth), h * 0.5 * (1.0 - y / depth))
+
+
+def project_tans(m):
+    """(tan(hfov/2), tan(vfov/2)) if `m` is a projection-only matrix, else None.
+
+    A projection matrix has a zero third column top-half and -1 at [11], so
+    elements 3 and 7 are the discriminator: the combined world-to-projection
+    matrix has the view rotation multiplied in and they are not zero."""
+    if abs(m[3]) > 1e-2 or abs(m[7]) > 1e-2:
+        return None
+    th, tv = abs(m[0]), abs(m[5])
+    if not (0.05 < th < 50.0 and 0.05 < tv < 50.0):
+        return None
+    return (1.0 / th, 1.0 / tv)
+
+
+def matrix_axes(m, flip: bool = False):
+    """(forward, right) unit vectors for the camera that built this matrix.
+
+    The combined world-to-projection matrix keeps its `w` coefficients in
+    elements 12..14, and projection divides by that - so the row is the camera's
+    forward direction, scaled. Row one is the same thing for screen-x, which
+    makes it the camera's right vector.
+
+    This is how the overlay proves a matrix is the live camera without trusting
+    an angle read: project a point along the derived forward and it must land on
+    the crosshair, whatever the field of view.
+
+    Returns None if either row is degenerate."""
+    if flip:
+        m = (m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13],
+             m[2], m[6], m[10], m[14], m[3], m[7], m[11], m[15])
+    fx, fy, fz = m[12], m[13], m[14]
+    rx, ry, rz = m[0], m[1], m[2]
+    f_len = math.sqrt(fx * fx + fy * fy + fz * fz)
+    r_len = math.sqrt(rx * rx + ry * ry + rz * rz)
+    if f_len < 1e-6 or r_len < 1e-6:
+        return None
+    return ((fx / f_len, fy / f_len, fz / f_len),
+            (rx / r_len, ry / r_len, rz / r_len))
+
+
 def dist3(a, b) -> float:
     return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 +
                      (a[2] - b[2]) ** 2)

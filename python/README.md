@@ -45,12 +45,14 @@ python plate.py --selftest  maths, config, offsets - no game needed
 python plate.py --demo      synthetic bodies on the real overlay - no game needed
 python plate.py --verify    anchors against the live process, one line each
 python plate.py --anchors   every anchor candidate and which one won
+python plate.py --fov       which matrix is the live camera, and the live field of view
+python plate.py --ceiling   how long one read frame actually takes
 python plate.py --scan      raw entity-list walk, chunk by chunk
 python plate.py --why       every candidate with the reason it was dropped
 python plate.py --dump      every non-null slot, nothing filtered
 ```
 
-`--selftest` is the first thing to run after installing Python. 45 checks, no
+`--selftest` is the first thing to run after installing Python. 59 checks, no
 game required: the projection, the aim sign against the projection, the config
 round-trip, the anchor parser, the pitch detector, that every module imports, and
 that every internal call matches its definition.
@@ -121,8 +123,8 @@ Fields marked `*` need an optional offset from your own build — see below.
 | origin | `scene node + snAbsOrigin` |
 | bones | the skeleton pointer is found by shape (pelvis on the origin, head 40–120 units up), then a 0x20-stride array |
 | camera | eye position + `m_angEyeAngles`; the ESP subtracts aim punch while firing |
-| field of view | `dwViewMatrix` is read every frame and `1/m[0][0]`, `1/m[1][1]` give `tan(hfov/2)` and `tan(vfov/2)` for the camera exactly as it is — so scoping, which narrows the view from 106° to about 40°, projects correctly instead of shrinking every body |
-| projection | world → screen using those tans; falls back to the engine's Hor+ layout if the matrix is unreadable |
+| projection | through the game's own `dwViewMatrix` — the matrix the frame was rendered with, so scope zoom, viewmodel scale and recoil are all exact by construction. Falls back to the angle projection only when no matrix candidate proves itself |
+| matrix proof | the matrix carries its own camera axes: its `w` row is the view direction and its first row is the right vector. Project a point 512 units along that derived forward and it must land on the crosshair; project one 20° along the derived right and it must land right of centre; a point behind must be clipped. That is how a stale or transposed matrix is rejected instead of drawn — `--fov` prints the result |
 
 Two things exist because they were the failure mode:
 
@@ -300,9 +302,12 @@ raw 11  aim idx 20 px 12.4  aimable 5  dx +4,-1  dpp 0.0220  drops [dead x1]
    the front of the comma-separated list for that anchor and restart.
 7. Window visible but no boxes: make sure CS2 is fullscreen-**windowed**, and
    that `esp.on 1` in `plate.ini`.
-8. Boxes right at hip fire but tiny the moment you scope: `dwViewMatrix` is
-   wrong for this build, so the field of view falls back to the wide default.
-   `--anchors` shows which candidate won — add the right value to that list.
+8. Boxes right at hip fire but tiny the moment you scope: the projection matrix
+   is not validating, so the overlay is drawing with the wide-angle fallback.
+   Run `--fov` in a round and scope while it prints — the horizontal field of
+   view must drop from about 106° to about 40°. If it prints `no candidate is
+   the live camera`, add the right matrix offset to `dwViewProj` in
+   `offsets.cfg`.
 
 ## Layout
 

@@ -45,6 +45,8 @@ python plate.py --selftest  maths, config, offsets - no game needed
 python plate.py --demo      synthetic bodies on the real overlay - no game needed
 python plate.py --verify    anchors against the live process
 python plate.py --anchors   every anchor candidate and which one won
+python plate.py --fov       which matrix is the live camera, and the live field of view
+python plate.py --ceiling   how long one read frame actually takes
 python plate.py --scan      raw entity-list walk, chunk by chunk
 python plate.py --why       every candidate with the reason it was dropped
 python plate.py --dump      every non-null slot, nothing filtered

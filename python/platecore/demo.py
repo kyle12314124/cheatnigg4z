@@ -14,6 +14,7 @@ import time
 from .game import Entity, HEAD, L_ELBOW, L_FOOT, L_HAND, L_HIP, L_KNEE, L_SHLDR, \
     NECK, PELVIS, R_ELBOW, R_FOOT, R_HAND, R_HIP, R_KNEE, R_SHLDR, SPINE1, \
     SPINE2, SPINE3
+from .mathx import project
 
 BONE_SHAPE = {
     PELVIS: (0.0, 0.0, 40.0), SPINE1: (0.0, 0.0, 48.0), SPINE2: (0.0, 0.0, 56.0),
@@ -69,6 +70,12 @@ class DemoGame:
 
     def view_tans(self):
         return (1.0 / 0.75, 0.75)
+
+    def view_proj(self):
+        return None
+
+    def world_to_screen(self, eye, ang, point, w, h):
+        return project(eye, ang, point, w, h, tans=self.view_tans())
 
     def read_punch(self, _pawn: int):
         return None

@@ -16,7 +16,7 @@ import math
 import time
 
 from .game import HEAD, SKELETON_CHAINS
-from .mathx import dist3, health_colour, norm_deg, project
+from .mathx import dist3, health_colour, norm_deg
 
 
 def rgb(c) -> str:
@@ -43,11 +43,13 @@ class Renderer:
         self.last_frame = 0.0
         self.drawn = 0
         self.visible = 0
-        self.tans = (1.0 / 0.75, 0.75)      # replaced per frame from the matrix
-
     def _p(self, eye, ang, point, w, h):
-        """Project with the camera's live field of view, not a constant."""
-        return project(eye, ang, point, w, h, tans=self.tans)
+        """Project through whatever camera the game is actually rendering with.
+
+        One call for all 200-odd projections a frame, because the matrix is read
+        once per frame inside `world_to_screen` and every bone after that is
+        arithmetic. This is also why scoping stopped shrinking the boxes."""
+        return self.g.world_to_screen(eye, ang, point, w, h)
 
     # -- frame ------------------------------------------------------------
 
@@ -73,7 +75,6 @@ class Renderer:
             return
         eye, ang = cam
         w, h = ov.w, ov.h
-        self.tans = g.view_tans()
 
         need_vis = cfg.vis_mode != 0
         ents, drops = g.snapshot(team, me, include_team=cfg.teammates,

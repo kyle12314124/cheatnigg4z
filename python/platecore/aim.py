@@ -18,7 +18,7 @@ import threading
 import time
 
 from .game import AIM_BONES, HEAD, NECK
-from .mathx import angles_to, norm_deg, project
+from .mathx import angles_to, norm_deg
 from .proc import click, key_down, move_mouse
 
 
@@ -135,19 +135,19 @@ class Aim:
 
     # -- target selection -------------------------------------------------
 
-    def pick(self, ents, eye, ang, w, h, fov_px, tans=None):
+    def pick(self, ents, eye, ang, w, h, fov_px):
         """The enemy closest to the crosshair, in pixels.
 
-        `tans` is the camera's live (tan(hfov/2), tan(vfov/2)); a pixel radius
-        covers fewer degrees while scoped, so the fov setting means the same
-        thing on screen whatever the zoom."""
+        The same projection the ESP draws with, so the fov circle means exactly
+        what it looks like: a pixel radius around the crosshair, at whatever
+        zoom the camera is at right now."""
         cx, cy = w * 0.5, h * 0.5
         best, best_d = None, max(1.0, fov_px) ** 2
         for e in ents:
             if self.cfg.aim_vis and not e.spotted:
                 continue
             point = aim_point_for(e, self.cfg.aim_bone)
-            p = project(eye, ang, point, w, h, tans=tans)
+            p = self.g.world_to_screen(eye, ang, point, w, h)
             if p is None:
                 continue
             d = (p[0] - cx) ** 2 + (p[1] - cy) ** 2
@@ -174,8 +174,7 @@ class Aim:
                                        need_spotted=need_vis)
         self.list_n = len(ents)
 
-        e, px = self.pick(ents, eye, ang, w, h, cfg.aim_fov_px,
-                          tans=self.g.view_tans())
+        e, px = self.pick(ents, eye, ang, w, h, cfg.aim_fov_px)
         if e is None:
             self.target = -1
             self.last_px = 0.0

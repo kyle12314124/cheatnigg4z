@@ -16,11 +16,13 @@ candidate pitch on how many plausible bodies it yields.
 
 from __future__ import annotations
 
+import math
 import struct
 import threading
 import time
 
-from .mathx import (CHUNK_COUNT, PITCH_CANDIDATES, dist3, plausible)
+from .mathx import (CHUNK_COUNT, PITCH_CANDIDATES, dist3, matrix_axes,
+                    plausible, project, project_matrix, project_tans)
 from .offsets import Offsets
 from .proc import Proc
 
@@ -43,6 +45,11 @@ BODY_BONES = (HEAD, PELVIS, SPINE1, SPINE2, SPINE3, NECK, L_SHLDR, R_SHLDR,
 
 # Aim bones, best first. Falls back along the chain when a skeleton is partial.
 AIM_BONES = ((HEAD,), (NECK, HEAD), (SPINE3, SPINE2), (PELVIS, SPINE1))
+
+# Matrix sources for the live field of view, best first. A projection-only
+# matrix is the only one whose diagonal is `1/tan(fov/2)`; the combined
+# world-to-projection matrix has the view rotation multiplied in.
+MATRIX_SOURCES = ("dwViewProj", "dwViewMatrix")
 
 HEAP_LO, HEAP_HI = 0x10000, 0x7F0000000000
 
@@ -114,7 +121,9 @@ class Game:
         self.snap_cache: dict[tuple, tuple[float, list, list]] = {}
         self.bomb = None            # (blow_at, defuse_at, defused, being_defused)
         self.bomb_at = 0.0
-        self._tans = None           # (when, (tan_h, tan_v)) from the view matrix
+        self._tans = None           # (when, (tan_h, tan_v)) fallback projection
+        self._layout = None         # (when, (source, offset, flip) or None)
+        self._vp = None             # (when, (matrix, flip, source, offset))
 
     # -- anchors ----------------------------------------------------------
 
@@ -146,14 +155,18 @@ class Game:
         chunk table with more than one real chunk **and** a client-class object
         in it. Accepting the loose test was how a stale anchor could hijack a
         working build."""
-        if name == "dwViewMatrix":
-            # An inline matrix, not a pointer: judge it as one.
+        if name in ("dwViewMatrix", "dwViewProj"):
+            # An inline matrix, not a pointer. This only checks that it is a
+            # matrix at all: whether it is *the live camera* is decided by
+            # projecting through it in `_view_layout`, because a matrix can pass
+            # every numeric test and still be the wrong one.
             raw = self.p.read(self.p.client + value, 64)
             if not raw:
                 return False
             m = struct.unpack("<16f", raw)
-            return (0.05 < abs(m[0]) < 50.0 and 0.05 < abs(m[5]) < 50.0
-                    and m[15] == m[15])
+            if any(v != v for v in m):
+                return False
+            return any(abs(m[i]) > 1e-3 for i in (0, 5, 12, 13, 14, 15))
         ptr = self.p.module_ptr(value)
         if not ptr or not (HEAP_LO <= ptr < HEAP_HI):
             return False
@@ -729,41 +742,150 @@ class Game:
                        ang[1] - punch[1] * recoil_scale, 0.0)
         return eye, ang
 
+    def _matrix_candidates(self):
+        """Every (source, offset, 16 floats) that reads as a live matrix.
+
+        Loose on purpose. A matrix can look perfectly sane and still be the
+        wrong one, so the decision is made by testing the projection further
+        down, not by inspecting numbers here. Only NaN and all-zero reads are
+        refused."""
+        for name in MATRIX_SOURCES:
+            for off in self.off.candidates(name):
+                raw = self.p.read(self.p.client + off, 64)
+                if not raw:
+                    continue
+                m = struct.unpack("<16f", raw)
+                if any(v != v for v in m) or not any(m):
+                    continue
+                yield name, off, m
+
+    def _view_layout(self):
+        """(source, offset, flip) for the matrix that actually projects right.
+
+        A matrix is proved, not assumed, and the proof needs no eye angle - the
+        matrix carries its own camera axes. Its third row is the view direction
+        in world space, the first is right and the second is up, which is
+        exactly how the `w` divide works out, so:
+
+        * a point 512 units along that derived forward lands on the centre of
+          the screen;
+        * a point 20 degrees along the derived right lands right of centre, not
+          left;
+        * a point behind lands nowhere, because `w` goes negative.
+
+        The middle test is the one that matters: a transposed matrix and a stale
+        offset both produce plausible numbers and both put bodies on the wrong
+        side of the screen. Resolved once a second - it cannot change without
+        the process restarting.
+
+        None means no candidate is usable, and the overlay falls back to the
+        angle projection."""
+        now = time.monotonic()
+        with self.lock:
+            hit = self._layout
+            if hit and now - hit[0] < 1.0:
+                return hit[1]
+        found = None
+        me, _team = self.local_player()
+        eye = self.eye_position(me) if me else None
+        if eye:
+            for name, off, m in self._matrix_candidates():
+                for flip in (False, True):
+                    axes = matrix_axes(m, flip)
+                    if axes is None:
+                        continue
+                    fwd, right = axes
+                    ahead = (eye[0] + fwd[0] * 512.0, eye[1] + fwd[1] * 512.0,
+                             eye[2] + fwd[2] * 512.0)
+                    p = project_matrix(ahead, m, 1920, 1080, flip)
+                    if p is None:
+                        continue
+                    if abs(p[0] / 1920 - 0.5) > 0.03:
+                        continue
+                    if abs(p[1] / 1080 - 0.5) > 0.15:
+                        continue
+                    k, s = math.cos(math.radians(20.0)), math.sin(math.radians(20.0))
+                    q = project_matrix(
+                        (eye[0] + (fwd[0] * k + right[0] * s) * 512.0,
+                         eye[1] + (fwd[1] * k + right[1] * s) * 512.0,
+                         eye[2] + (fwd[2] * k + right[2] * s) * 512.0),
+                        m, 1920, 1080, flip)
+                    if q is None or q[0] / 1920 < 0.58:
+                        continue
+                    if project_matrix(
+                            (eye[0] - fwd[0] * 512.0, eye[1] - fwd[1] * 512.0,
+                             eye[2] - fwd[2] * 512.0),
+                            m, 1920, 1080, flip) is not None:
+                        continue
+                    found = (name, off, flip)
+                    break
+                if found:
+                    break
+        with self.lock:
+            self._layout = (now, found)
+        return found
+
+    def view_proj(self):
+        """(matrix, flip, source, offset) as of this frame, or None.
+
+        Cached for 30 ms: the matrix changes with the camera, so a stale one is
+        a drifting box, and reading it once per bone per body would be absurd."""
+        now = time.monotonic()
+        with self.lock:
+            hit = self._vp
+            if hit and now - hit[0] < 0.03:
+                return hit[1]
+        vp = None
+        layout = self._view_layout()
+        if layout:
+            name, off, flip = layout
+            raw = self.p.read(self.p.client + off, 64)
+            if raw:
+                m = struct.unpack("<16f", raw)
+                if not any(v != v for v in m):
+                    vp = (m, flip, name, off)
+        with self.lock:
+            self._vp = (now, vp)
+        return vp
+
+    def world_to_screen(self, eye, ang, point, w, h):
+        """The one projection every caller uses.
+
+        The game's own matrix first. It is exact - it follows the scope, follows
+        an AWP's second stage, and has the recoil already in it because it is the
+        matrix the frame was drawn with, so nothing has to be subtracted.
+
+        The angle projection is the fallback for a build where no matrix
+        validates, so a stale offset degrades instead of going blind."""
+        vp = self.view_proj()
+        if vp:
+            p = project_matrix(point, vp[0], w, h, vp[1])
+            if p is not None:
+                return p
+        return project(eye, ang, point, w, h, tans=self.view_tans())
+
     def view_tans(self):
-        """(tan(hfov/2), tan(vfov/2)) for the camera as it is right now.
+        """(tan(hfov/2), tan(vfov/2)) for the fallback projection only.
 
-        The ESP projects from eye angles, which needs the *current* horizontal
-        field of view - and that is not a constant. Scoping narrows it from 106
-        degrees to about 40 or 15, so a fixed value renders every body at the
-        wide angle and the boxes shrink to specks floating over a zoomed model.
-
-        The projection matrix carries exactly this. A standard perspective
-        matrix puts `1/tan(hfov/2)` at [0][0] and `1/tan(vfov/2)` at [1][1], so
-        the tans are the reciprocals of the diagonal. Being diagonal entries,
-        a transposed matrix on some build does not matter - both layouts agree
-        there.
-
-        Falls back to the engine's Hor+ defaults if the matrix is unreadable or
-        nonsense, so a stale `dwViewMatrix` degrades to the old behaviour
-        instead of collapsing the overlay."""
+        Used when the matrix path is unavailable, and by `--fov` to report what
+        is going on. A projection-only matrix gives it directly from the
+        diagonal; the combined matrix cannot, because the view rotation is
+        multiplied in."""
         now = time.monotonic()
         with self.lock:
             hit = self._tans
             if hit and now - hit[0] < 0.05:
                 return hit[1]
-        tans = None
-        off = self.anchor("dwViewMatrix")
-        raw = self.p.read(self.p.client + off, 64) if off else None
-        if raw:
-            m = struct.unpack("<16f", raw)
-            th, tv = abs(m[0]), abs(m[5])
-            if 0.05 < th < 50.0 and 0.05 < tv < 50.0:
-                tans = (1.0 / th, 1.0 / tv)
-        if tans is None:
-            tans = (1.0 / 0.75, 0.75)      # 106 deg horizontal at 16:9
+        tans = (1.0 / 0.75, 0.75)      # 106 deg horizontal at 16:9
+        for _name, _off, m in self._matrix_candidates():
+            got = project_tans(m)
+            if got:
+                tans = got
+                break
         with self.lock:
             self._tans = (now, tans)
         return tans
+
 
     def read_punch(self, pawn: int):
         """Aim punch while firing, so the ESP does not climb with recoil."""

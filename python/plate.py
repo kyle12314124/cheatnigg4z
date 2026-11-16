@@ -11,6 +11,8 @@ nothing is injected, no driver, no hook.
     python plate.py --demo     synthetic bodies - no game needed
     python plate.py --verify   anchors against the live process
     python plate.py --anchors  every anchor candidate and which one won
+    python plate.py --fov      which matrix is the live camera, and the field of view
+    python plate.py --ceiling  how long one read frame actually takes
     python plate.py --scan     raw entity-list walk, chunk by chunk
     python plate.py --why      every candidate, with the reason it was dropped
     python plate.py --dump     every non-null slot, nothing filtered
@@ -36,10 +38,11 @@ from platecore.aim import Aim, aim_counts, aim_point_for, humanise, lead_point
 from platecore.config import BY_ATTR, FIELDS, Config
 from platecore.demo import DemoGame
 from platecore.esp import Renderer
-from platecore.game import AIM_BONES, BODY_BONES, Game
+from platecore.game import AIM_BONES, BODY_BONES, MATRIX_SOURCES, Game
 from platecore.mathx import (CHUNK_COUNT, PITCH_CANDIDATES, angles_to, clamp,
-                             dist3, health_colour, norm_deg, pitch_for,
-                             plausible, project)
+                             dist3, health_colour, matrix_axes, norm_deg,
+                             pitch_for, plausible, project, project_matrix,
+                             project_tans)
 from platecore.offsets import Offsets
 from platecore.proc import Proc, find_game_window, focus_window, key_down
 from platecore.ui import (VK_ESC, VK_F1, VK_F2, VK_X, Menu, Overlay, key_name)
@@ -103,6 +106,15 @@ def run_verify(game: Game):
               f"{'' if game.pitch else ' (not detected - check dwEntityList)'}")
         names = game.controller_names()
         print(f"  controllers with a name: {len(names)}")
+        vp = game.view_proj()
+        if vp:
+            m, flip, name, off = vp
+            print(f"  [PASS] view matrix                {name} @ 0x{off:X}"
+                  f"{' (transposed)' if flip else ''}")
+        else:
+            print("  [FAIL] view matrix                no candidate is the live "
+                  "camera - scoping will shrink the boxes (--fov explains)")
+            ok = False
     return 0 if ok else 1
 
 
@@ -229,6 +241,108 @@ def run_dump(game: Game):
 
 
 # ------------------------------------------------------------------ selftest
+
+def run_fov(game: Game):
+    """Watch the projection live. Point at a wall and scope while it prints.
+
+    Two things are reported and they answer different questions:
+
+    * which matrix won, or `none` - if it says none, no candidate projects a
+      point along its own forward onto the crosshair, so the overlay is drawing
+      with the angle fallback and scoping will still shrink the boxes;
+    * the horizontal field of view implied by that matrix, which must move when
+      you scope: about 106 degrees at hip fire, about 40 scoped, about 15 on the
+      AWP's second stage. A number that never moves is the wrong matrix."""
+    print("matrix candidates\n")
+    for name in MATRIX_SOURCES:
+        cands = game.off.candidates(name)
+        if not cands:
+            print(f"  {name:<14} absent from offsets.cfg")
+            continue
+        for off in cands:
+            raw = game.p.read(game.p.client + off, 64)
+            if not raw:
+                print(f"  {name:<14} 0x{off:<8X} read failed")
+                continue
+            m = struct.unpack("<16f", raw)
+            axes = matrix_axes(m)
+            tans = project_tans(m)
+            kind = ("projection-only, diag gives fov"
+                    if tans else "combined, projects directly")
+            print(f"  {name:<14} 0x{off:<8X} "
+                  f"m0 {m[0]:8.4f} m5 {m[5]:8.4f} "
+                  f"{'axes ok' if axes else 'axes dead':<9} {kind}")
+
+    layout = game.view_proj()
+    if layout is None:
+        print("\n  no candidate is the live camera - drawing with the angle "
+              "fallback.\n  scoping will still shrink the boxes. add the right "
+              "matrix offset to\n  dwViewProj in offsets.cfg.")
+        return 1
+    m, flip, name, off = layout
+    print(f"\n  using {name} @ 0x{off:X}{' (transposed)' if flip else ''}")
+    print("\n  watching for 10 seconds - scope now\n")
+    print("     hfov      vfov     hfov/vfov")
+    last = None
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        vp = game.view_proj()
+        if vp:
+            m, flip = vp[0], vp[1]
+            axes = matrix_axes(m, flip)
+            if axes:
+                fwd, right = axes
+                k, s = math.cos(math.radians(20.0)), math.sin(math.radians(20.0))
+                probe = ((fwd[0] * k + right[0] * s) * 512.0,
+                         (fwd[1] * k + right[1] * s) * 512.0,
+                         (fwd[2] * k + right[2] * s) * 512.0)
+                me, _team = game.local_player()
+                eye = game.eye_position(me) if me else None
+                if eye:
+                    p = project_matrix(
+                        (eye[0] + probe[0], eye[1] + probe[1], eye[2] + probe[2]),
+                        m, 1920, 1080, flip)
+                    if p and abs(p[0] / 1920 - 0.5) > 1e-3:
+                        th = math.tan(math.radians(20.0)) / (
+                            2.0 * (p[0] / 1920 - 0.5))
+                        th = abs(th)
+                        # A 16:9 frame with a Hor+ layout keeps the vertical
+                        # angle at three quarters of the horizontal tangent.
+                        tv = th * 0.75
+                        line = (f"  {2.0 * math.degrees(math.atan(th)):7.2f}   "
+                                f"{2.0 * math.degrees(math.atan(tv)):7.2f}   "
+                                f"{th / tv:6.3f}")
+                        if line != last:
+                            print(line)
+                            last = line
+        time.sleep(0.25)
+    return 0
+
+
+def run_ceiling(game: Game):
+    """How long one frame actually takes. Measure before optimising."""
+    me, team = game.local_player()
+    if not me:
+        print("ceiling: no local player resolved - join a round")
+        return 2
+    game.scan()
+    rounds = 60
+    best = 1e9
+    total = 0.0
+    for _ in range(rounds):
+        t0 = time.perf_counter()
+        game.snapshot(team, me, include_team=True, need_spotted=True,
+                      need_weapon=False, need_armour=False)
+        game.snap_cache.clear()
+        dt = (time.perf_counter() - t0) * 1000.0
+        best = min(best, dt)
+        total += dt
+    print(f"  {len(game.cands)} candidate(s)  {rounds} snapshots")
+    print(f"  best {best:.2f} ms   mean {total / rounds:.2f} ms per snapshot")
+    print(f"  a 60 fps frame is 16.7 ms; reads are "
+          f"{(total / rounds) / 16.7 * 100:.0f}% of it")
+    return 0
+
 
 def run_selftest() -> int:
     """No game required. Proves the maths, the config, the offset parser and the
@@ -379,9 +493,10 @@ def run_selftest() -> int:
     # Scoping. The field of view is not a constant: scoping narrows the
     # horizontal angle from 106 degrees to about 40, so a projection that
     # assumes the wide one shrinks every body to a speck over a zoomed model.
-    # Two things have to hold - a narrower view projects a body further from the
-    # centre, and the tans recovered from the view matrix agree with the
-    # fallback layout at the default aspect, or the reciprocal is backwards.
+    # The overlay now projects through the game's own matrix, so the checks that
+    # matter are: the two paths agree where they must, the matrix recovers the
+    # camera axes it was built from, and a transposed matrix is caught rather
+    # than drawn.
     pw, pheight = 1920, 1080
     probe_pt = (250.0, 100.0, 20.0)
     wide = project(eye0, ang0, probe_pt, pw, pheight)
@@ -402,6 +517,53 @@ def run_selftest() -> int:
     check(project(eye0, ang0, probe_pt, pw, pheight, tans=(0.0, 0.0))
           == project(eye0, ang0, probe_pt, pw, pheight),
           "nonsense tans fall back instead of dividing by zero", "")
+
+    # A hand-built world-to-projection matrix for a camera at the origin looking
+    # along +X: fwd (1,0,0), right (0,-1,0), up (0,0,1), tan(h/2)=th. The two
+    # projection paths must agree on it exactly, because that is the whole claim
+    # of the rewrite - and they only agree if the reciprocal is the right way up
+    # and the rows are the rows `matrix_axes` says they are.
+    th, tv = 1.3333, 1.0
+    view_m = [0.0 / th, -1.0 / th, 0.0, 0.0,
+              0.0, 0.0, 1.0 / tv, 0.0,
+              0.0, 0.0, 0.0, 0.0,
+              1.0, 0.0, 0.0, 0.0]
+    pm = project_matrix(probe_pt, view_m, pw, pheight)
+    pa = project(eye0, ang0, probe_pt, pw, pheight, tans=(th, tv))
+    check(pm is not None and pa is not None
+          and abs(pm[0] - pa[0]) < 0.01 and abs(pm[1] - pa[1]) < 0.01,
+          "matrix path agrees with the angle path",
+          f"{pm[0]:.1f},{pm[1]:.1f} vs {pa[0]:.1f},{pa[1]:.1f}")
+    axes = matrix_axes(view_m)
+    check(axes is not None and abs(axes[0][0] - 1.0) < 1e-6
+          and abs(axes[1][1] + 1.0) < 1e-6,
+          "matrix axes recover forward and right",
+          f"fwd {axes[0][0]:.2f},{axes[0][1]:.2f} "
+          f"right {axes[1][0]:.2f},{axes[1][1]:.2f}")
+
+    def transpose(m):
+        return [m[r * 4 + c] for c in range(4) for r in range(4)]
+
+    transposed = transpose(view_m)
+    pt = project_matrix(probe_pt, transposed, pw, pheight, flip=True)
+    check(pt is not None and abs(pt[0] - pm[0]) < 0.01
+          and abs(pt[1] - pm[1]) < 0.01,
+          "flip transposes back to the same pixel",
+          f"{pt[0]:.1f},{pt[1]:.1f}" if pt else "-")
+    wrong = project_matrix(probe_pt, transposed, pw, pheight)
+    check(wrong is None or abs(wrong[0] - pm[0]) > 1.0,
+          "a transposed matrix is not silently accepted",
+          f"{wrong[0]:.0f} vs {pm[0]:.0f}" if wrong else "refused")
+    check(project_matrix((-512.0, 0.0, 0.0), view_m, pw, pheight) is None,
+          "a point behind the camera is refused", "")
+    combined = list(view_m)
+    combined[3] = 5.0
+    check(project_tans(combined) is None,
+          "a combined matrix gives no diagonal fov", "")
+    check(project_tans([th, 0.0, 0.0, 0.0, 0.0, tv, 0.0, 0.0,
+                        0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -1.0, 0.0])
+          == (1.0 / th, 1.0 / tv),
+          "a projection-only matrix gives fov from the diagonal", "")
 
     # bind capture: the parts that can be checked without a keyboard
     from platecore.ui import MOUSE_KEYS, RESERVED_KEYS, scan_order
@@ -602,6 +764,10 @@ def main(argv):
     try:
         if "--anchors" in argv:
             return run_anchors(game)
+        if "--fov" in argv:
+            return run_fov(game)
+        if "--ceiling" in argv:
+            return run_ceiling(game)
         if "--verify" in argv:
             return run_verify(game)
         if "--scan" in argv:
