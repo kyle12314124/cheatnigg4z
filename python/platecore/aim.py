@@ -123,6 +123,7 @@ class Aim:
         self.dpp = 0.0
         self.focus_hook = None
         self.pin_hook = None          # put the hardware cursor back on the crosshair
+        self.keeper = None            # CursorKeeper, for the status counters
         self.can_move = None          # is the game the foreground window?
         self.moves_skipped = 0
         self.lead: dict[int, tuple] = {}

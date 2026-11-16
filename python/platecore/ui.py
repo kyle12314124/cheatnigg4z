@@ -413,6 +413,7 @@ class Menu:
         self.capture = None
         self.visible = False
         self.on_hide = None
+        self.on_show = None
         self.on_exit = None
         self.renderer = None
         self._last_status = 0.0
@@ -837,6 +838,8 @@ class Menu:
             self.win.deiconify()
             self.win.lift()
         self.visible = not self.visible
+        if self.visible and self.on_show:
+            self.on_show()      # the panel owns the mouse now, let the pointer go
         if not self.visible and self.on_hide:
             self.on_hide()      # closing the panel hands focus back to the game
 
@@ -899,6 +902,9 @@ class Menu:
             ("error", f"{aim.last_px:.1f} px", "moves", aim.moves),
             ("dx,dy", f"{aim.last_dx:+d},{aim.last_dy:+d}", "clicks", aim.clicks),
             ("dpp", dpp, "skipped", aim.moves_skipped),
+            ("cursor", (f"{aim.keeper.pins}p/{aim.keeper.skips}s"
+                        if getattr(aim, "keeper", None) else "-"),
+             "", ""),
         )
         text = "\n".join(
             f"{a:<9}{str(b):<11}{c:<9}{d}" if c else f"{a:<9}{b}"

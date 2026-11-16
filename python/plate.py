@@ -48,8 +48,9 @@ from platecore.mathx import (CHUNK_COUNT, PITCH_CANDIDATES, angles_to,
                              plausible, project, project_matrix, project_tans,
                              tans_from_matrix)
 from platecore.offsets import Offsets
-from platecore.proc import (Proc, client_centre, find_game_window, focus_window,
-                            foreground_is, key_down, pin_cursor)
+from platecore.proc import (CursorKeeper, Proc, client_centre, clip_cursor,
+                            find_game_window, focus_window, foreground_is,
+                            cursor_showing, key_down, pin_cursor)
 from platecore.ui import (VK_ESC, VK_F1, VK_F2, VK_X, Menu, Overlay, key_name)
 
 
@@ -567,6 +568,18 @@ def run_selftest() -> int:
     # window there is nothing to pin and nothing to ask about.
     check(client_centre(0) is None, "no window has no client centre", "")
     check(pin_cursor(0) is False, "no window means no cursor pinning", "")
+    check(clip_cursor(0, True) is False, "a clip needs a window", "")
+    check(clip_cursor(0, False) is False, "there is nothing to release", "")
+    check(isinstance(cursor_showing(), bool),
+          "cursor visibility reads as a bool", "GetCursorInfo")
+    # The keeper is the brake. Writing the pointer 250 times a second is what
+    # made the arrow appear more, because every SetCursorPos repaints the cursor;
+    # so the second call inside one MIN_GAP window must do nothing at all.
+    keeper = CursorKeeper()
+    keeper.tick(0)
+    check(keeper.tick(0) is False,
+          "the pointer is not touched twice inside the gap",
+          f"{keeper.MIN_GAP:.2f}s")
     check(foreground_is(0) is False, "pid 0 owns no foreground window", "")
 
     # Scoping. The field of view is not a constant: scoping narrows the
@@ -841,11 +854,14 @@ def run_overlay(cfg: Config, game):
     menu.on_hide = lambda: ensure_focus(True)
     menu.renderer = renderer
     aim.focus_hook = ensure_focus
-    # The pointer is only ours to move when the game owns the mouse; and after
-    # every move it goes back on the crosshair so a visible cursor cannot walk
-    # around the desktop with the aim.
+    # The pointer is ours to move only while the game owns the mouse, and even
+    # then only when it is actually visible - see CursorKeeper for why the first
+    # version of this made the arrow appear more instead of less.
+    keeper = CursorKeeper()
     aim.can_move = (lambda: bool(game_hwnd) and foreground_is(pid))
-    aim.pin_hook = (lambda: pin_cursor(game_hwnd))
+    aim.pin_hook = (lambda: keeper.tick(game_hwnd))
+    aim.keeper = keeper
+    menu.on_show = keeper.release
     overlay.root.after(300, lambda: ensure_focus(True))
 
     import threading
@@ -862,6 +878,7 @@ def run_overlay(cfg: Config, game):
     def shutdown():
         cfg.save()
         aim.stop.set()
+        keeper.release()        # a clip outlives the process otherwise
         if trace:
             trace.close()
         overlay.root.destroy()

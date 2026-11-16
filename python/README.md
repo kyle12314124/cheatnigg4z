@@ -321,6 +321,18 @@ raw 11  aim idx 20 px 12.4  aimable 5  dx +4,-1  dpp 0.0220  drops [dead x1]
    shows the distance between the recovered camera and your pawn's eye — while
    spectating it should be large, and the boxes should follow the spectated
    view.
+10. **The mouse cursor appears while the aim is moving.** A relative mouse move
+    is one input stream: it turns the view *and* walks the system pointer, and
+    CS2 only keeps that pointer invisible while it owns the mouse. The overlay
+    therefore refuses to move at all when it is not the foreground window
+    (`skipped` in STATUS climbs) and puts the pointer back on the crosshair at
+    most six times a second, only while the arrow is actually visible. STATUS
+    shows `cursor Np/Ms`: `p` counts the times the pointer was put back, `s` the
+    times it was correctly left alone. A high `p` with the arrow still visible
+    means the game is repainting it faster than any overlay can chase — turn
+    Windows pointer precision off and CS2 raw input on, because with
+    acceleration on the correction lands at a different angle than the one that
+    was computed and every miss re-sends a move.
 
 ## Layout
 

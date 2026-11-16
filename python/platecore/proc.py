@@ -282,6 +282,99 @@ def client_centre(hwnd: int):
     return (int(pt.x), int(pt.y))
 
 
+class CURSORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wt.DWORD), ("flags", wt.DWORD),
+                ("hCursor", wt.HANDLE), ("ptScreenPos", wt.POINT)]
+
+
+CURSOR_SHOWING = 0x00000001
+u32.GetCursorInfo.argtypes = [ctypes.POINTER(CURSORINFO)]
+u32.GetCursorInfo.restype = wt.BOOL
+u32.ClipCursor.argtypes = [ctypes.c_void_p]
+u32.ClipCursor.restype = wt.BOOL
+
+
+def cursor_showing() -> bool:
+    """Is the hardware pointer actually visible right now?
+
+    CS2 hides it by clearing the cursor, so the flag is the only honest answer
+    to "is there an arrow on the screen" - and it decides whether touching the
+    pointer would help or only make things worse."""
+    info = CURSORINFO()
+    info.cbSize = ctypes.sizeof(info)
+    if not u32.GetCursorInfo(ctypes.byref(info)):
+        return False
+    return bool(info.flags & CURSOR_SHOWING)
+
+
+def clip_cursor(hwnd: int, on: bool) -> bool:
+    """Keep the pointer inside the game's client area, or let it go.
+
+    A clip is the difference between "the arrow is visible but sitting still on
+    the crosshair" and "the arrow is visible and travelling across your second
+    monitor with the aim". Windows releases the clip on its own when another
+    window activates, so this is re-asserted, not installed once."""
+    if not hwnd:
+        return False
+    if not on:
+        return bool(u32.ClipCursor(None))
+    rect = wt.RECT()
+    if not u32.GetClientRect(wt.HWND(hwnd), ctypes.byref(rect)):
+        return False
+    tl = wt.POINT(rect.left, rect.top)
+    br = wt.POINT(rect.right, rect.bottom)
+    if not (u32.ClientToScreen(wt.HWND(hwnd), ctypes.byref(tl))
+            and u32.ClientToScreen(wt.HWND(hwnd), ctypes.byref(br))):
+        return False
+    clip = wt.RECT(tl.x, tl.y, br.x, br.y)
+    return bool(u32.ClipCursor(ctypes.byref(clip)))
+
+
+class CursorKeeper:
+    """Puts the pointer back on the crosshair - rarely, and only when it shows.
+
+    The first version of this called `SetCursorPos` after every correction, 250
+    times a second. That is what made the arrow appear *more*: every call posts
+    WM_SETCURSOR, and that message is precisely how a game that cleared its
+    cursor gets the arrow back. The thing that was supposed to hide the pointer
+    was feeding it.
+
+    So the rule is: ask first, act rarely.
+
+    - nothing at all while the cursor is hidden, because a hidden pointer cannot
+      be seen and moving it is pure message traffic
+    - at most one correction every `MIN_GAP` seconds while it is visible
+    - and while it is visible, the pointer is clipped into the game window, so
+      even a visible arrow cannot walk off to the desktop
+
+    `pins` and `skips` are counters for the status page: a rising `pins` with the
+    arrow still visible means the game is fighting back, and `skips` climbing
+    means the pointer is correctly left alone."""
+
+    MIN_GAP = 0.15
+
+    def __init__(self):
+        self.last = 0.0
+        self.pins = 0
+        self.skips = 0
+
+    def tick(self, hwnd: int) -> bool:
+        now = time.monotonic()
+        if now - self.last < self.MIN_GAP:
+            return False
+        self.last = now
+        if not cursor_showing():
+            self.skips += 1
+            clip_cursor(hwnd, False)
+            return False
+        self.pins += 1
+        clip_cursor(hwnd, True)
+        return pin_cursor(hwnd)
+
+    def release(self) -> None:
+        clip_cursor(0, False)
+
+
 def pin_cursor(hwnd: int) -> bool:
     """Park the hardware pointer back on the crosshair.
 
