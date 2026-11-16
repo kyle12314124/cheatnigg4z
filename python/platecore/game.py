@@ -423,10 +423,27 @@ class Game:
     def eye_angles(self, pawn: int):
         return self.p.vec3(pawn + self.off.m_angEyeAngles)
 
-    def spotted(self, pawn: int) -> int:
+    def spotted(self, pawn: int, mine: int = 0) -> int:
+        """1 if this body is visible to my team, and to *me* when we can tell.
+
+        `bSpotted` is set when **any** teammate sees the body, which is a
+        different question from "can I see it": an enemy spotted by a teammate
+        across the map passes that test from behind a wall. So when the mask
+        offset is configured and we know our own entity index, our own bit in
+        `bSpottedByMask` decides, and the team bit stays as the fallback for a
+        build with no mask.
+
+        That is the whole point of the `only when spotted` switch - if it read the
+        team bit it would behave exactly like no gate at all, which is what "the
+        toggle does nothing" looks like."""
         base = self.p.u64(pawn + self.off.m_entitySpottedState)
         if not base:
             return 0
+        mask = self.off.get("spotted_bSpottedByMask", 0xC)
+        if mine > 0 and mask:
+            word = self.p.u32(base + mask + (4 if mine > 32 else 0))
+            if word:
+                return 1 if word & (1 << ((mine - 1) % 32)) else 0
         return self.p.u8(base + self.off.spotted_bSpotted)
 
     def armour_of(self, pawn: int) -> int:
@@ -673,6 +690,15 @@ class Game:
         out: list[Entity] = []
         drops: list[tuple[int, str]] = []
 
+        # Our own entity index, so the spotted gate can ask about *our* bit in
+        # the visibility mask instead of the team's.
+        mine = 0
+        if me and need_spotted:
+            for c in self.cands:
+                if c.pawn == me:
+                    mine = c.index
+                    break
+
         for c in list(self.cands):
             if c.pawn == me:
                 continue                                  # never draw ourselves
@@ -725,7 +751,7 @@ class Game:
             e.last_seen = now
 
             if need_spotted:
-                e.spotted = self.spotted(c.pawn)
+                e.spotted = self.spotted(c.pawn, mine)
             if need_weapon:
                 e.weapon = self.weapon_of(c.pawn)
             if need_armour:

@@ -823,6 +823,10 @@ def run_selftest() -> int:
     # "the aim refuses everything", and it must be off unless asked for.
     class _GateOff:
         spotted_bSpotted = 0
+        m_entitySpottedState = 0
+
+        def get(self, _name, default=0):
+            return default
 
     class _GateGame:
         off = _GateOff()
@@ -840,6 +844,33 @@ def run_selftest() -> int:
     gate.cfg.aim_vis = False
     check(Aim._vision_gated(gate) is False,
           "the aim locks on everyone unless the gate is requested", "")
+    # And the mask decides, not the team bit: our own bit at index 5 with only
+    # bit 9 set is not us.
+    class _MaskProc:
+        def u64(self, *_a):
+            return 0x1000
+
+        def u32(self, addr, default=0):
+            return 1 << 9 if addr == 0x100C else 0
+
+        def u8(self, addr, default=0):
+            return 1                    # the team bit says yes
+
+    class _MaskGame(_GateGame):
+        p = _MaskProc()
+
+    spy = _MaskGame()
+    check(type(spy.p).__name__ == "_MaskProc", "the mask fixture is in place", "")
+    from platecore.game import Game as _G
+    probe = _G.__new__(_G)
+    probe.p, probe.off = spy.p, spy.off
+    probe.off.spotted_bSpottedByMask = 0xC
+    probe.off.spotted_bSpotted = 8
+    probe.off.m_entitySpottedState = 0x1EB8
+    check(probe.spotted(0x2000, 5) == 0,
+          "another player's bit does not make a body visible to us", "bit 9")
+    check(probe.spotted(0x2000, 10) == 1,
+          "our own bit makes it visible", "bit 9")
     defaults_vis = {f[0]: f[3] for f in FIELDS}
     check(defaults_vis.get("trigger_vis") is False
           and defaults_vis.get("aim_vis") is False,

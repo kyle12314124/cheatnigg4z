@@ -123,6 +123,7 @@ class Aim:
         self.dpp = 0.0
         self.focus_hook = None
         self._gate = False            # aim_vis actually in force this tick
+        self.seen_n = -1              # bodies passing the gate, -1 when it is off
         self.lead: dict[int, tuple] = {}
         self.hit_flash = 0.0          # monotonic time of the last trigger click
 
@@ -139,14 +140,21 @@ class Aim:
     def _vision_gated(self) -> bool:
         """Is the aim allowed to refuse a body it cannot see?
 
-        Only when the setting is on **and** the spotted offset is configured. The
-        flag it reads is the server's team-visibility bit, not our line of sight,
-        so on a build where that offset is missing it reads zero for everybody -
-        and a gate that refuses every body in the round is not a privacy feature,
-        it is an aimbot that never fires. A missing offset must never turn into
-        "never locks"."""
-        return bool(self.cfg.aim_vis) and bool(
-            getattr(self.g.off, "spotted_bSpotted", 0))
+        Only when the setting is on **and** the visibility data exists. The gate
+        reads our own bit in the spotted mask, so it means "can I see him", not
+        "has any teammate ever seen him" - which is the whole difference between a
+        gate that works and a switch that appears to do nothing.
+
+        When the build has none of those offsets the gate is ignored rather than
+        left refusing everybody: a gate that never passes is not a privacy
+        feature, it is an aimbot that never fires."""
+        if not bool(self.cfg.aim_vis):
+            return False
+        off = self.g.off
+        data = (getattr(off, "spotted_bSpotted", 0)
+                or off.get("spotted_bSpottedByMask", 0)
+                or getattr(off, "m_entitySpottedState", 0))
+        return bool(data)
 
     def pick(self, ents, eye, ang, w, h, fov_px):
         """The enemy closest to the crosshair, in pixels.
@@ -199,6 +207,7 @@ class Aim:
         ents, _drops = self.g.snapshot(team, me, include_team=False,
                                        need_spotted=need_vis)
         self.list_n = len(ents)
+        self.seen_n = sum(1 for e in ents if e.spotted) if self._gate else -1
 
         e, px = self.pick(ents, view[0], view[1], w, h, cfg.aim_fov_px)
         if e is None:

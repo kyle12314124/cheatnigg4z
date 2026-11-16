@@ -193,10 +193,10 @@ three were found the hard way:
 
 ## Menu
 
-F1 opens the panel: seven tabs, dark to match the overlay, resizable, and every
-page scrolls, so nothing is ever cut off at the bottom.
+F1 opens the panel: a rail down the left, cards on the right, dark to match the
+overlay, resizable, and every page scrolls, so nothing is ever cut off.
 
-| tab | holds |
+| page | holds |
 |---|---|
 | ESP | draw, info and filter — every box, bar, label and ray |
 | RADAR | radar on/off, corner, size, zoom, rotation |
@@ -204,14 +204,29 @@ page scrolls, so nothing is ever cut off at the bottom.
 | TRIGGER | triggerbot, bind, on-target px, gap, burst |
 | COLOURS | enemy, teammate, target, skeleton, text — six hex digits each |
 | MISC | watermark, crosshair, hit marker, sensitivity, flips |
-| STATUS | live fps, pitch, candidates, drawn, visible, aim error, dx/dy, dpp |
+| STATUS | four live tiles, then fps, pitch, candidates, drawn, visible, error |
 
+- **Navigation is a rail, not a tab row.** Seven pills in a row compete with the
+  switches underneath — the eye cannot tell which of them is a button and which
+  is state. Down the side, navigation has an axis of its own; the active entry
+  gets a violet bar and the accent glyph.
 - **Scrolling.** The mouse wheel scrolls the current page three rows per notch,
-  `PageUp`/`PageDown` scroll five, `Home`/`End` jump to the ends. The thin bar on
+  `PageUp`/`PageDown` scroll five, `Home`/`End` jump to the ends. The thin pill on
   the right is drawn only when the page actually overflows, and it can be
   dragged. Tk has no scrollable frame, so each page is a canvas holding a frame
   that is stretched to the panel's width — which is why rows stay full-width
   when the window is resized instead of shrinking to the left edge.
+- **Everything is a custom widget.** `tk.Scale`, `ttk.Scrollbar` and `ttk.Notebook`
+  all take their colours from the native Windows theme, which ignores custom
+  colours and leaves a themed panel half grey. So: a `round_rect` helper, and on
+  top of it a switch (stadium plus knob), a chip (rounded pill sized to its
+  text), a slider (thin track, filled portion, white knob) and a rail entry.
+  Toggles show state as a shape, not as the word "on" — position first, colour
+  second.
+- **Sections are cards.** A card is a one-pixel border with a caption and a
+  hairline under it; rows inside it are separated by hairline rules and tint on
+  hover. Tk cannot round a container, and a square card that lines up beats a
+  faked corner that does not.
 - A **bind row** captures by itself: click the row, release everything, then
   press the key or mouse button you want. It polls `GetAsyncKeyState`, so it
   works while the panel is not focused. Three details make it behave:
