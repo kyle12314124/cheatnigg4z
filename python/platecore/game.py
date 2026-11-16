@@ -22,8 +22,9 @@ import struct
 import threading
 import time
 
-from .mathx import (CHUNK_COUNT, PITCH_CANDIDATES, camera_from_matrix, dist3,
-                    matrix_axes, matrix_window_layout, norm_deg, plausible,
+from .mathx import (CHUNK_COUNT, PITCH_CANDIDATES, ang_delta,
+                    camera_from_matrix, dist3, matrix_axes,
+                    matrix_window_layout, norm_deg, pick_lens, plausible,
                     project, project_matrix, project_tans, tans_from_matrix)
 from .offsets import Offsets
 from .proc import Proc
@@ -74,6 +75,13 @@ WEAPONS = {
 # drawn with, or is the un-punched aim; the two look identical in one frame, so
 # the overlay measures which by watching the punch move (see PunchCal).
 PUNCH_AUTO, PUNCH_INCLUDED, PUNCH_SEPARATE = 0, 1, 2
+
+# The narrowest lens that can be a world camera. A viewmodel or scope-render
+# matrix shares our eye and our direction and differs only in field of view, so
+# a tiny lens is how an impostor gives itself away: the real world matrix reads
+# about 106 degrees hip fire and about 40 scoped, and nothing the world is drawn
+# with is narrower than this.
+MIN_HFOV = 25.0
 
 
 class Entity:
@@ -222,6 +230,7 @@ class Game:
         self._fov_src = "not read yet"
         self._layout_tier = "none"
         self.fov_override = 0.0     # esp.fov; 0 means "read it from the matrix"
+        self.matrix_camera = False  # esp.matrix_cam; the matrix owns the camera
         self.punch_mode = PUNCH_AUTO   # esp.punch; measured when automatic
         self.punch_cal = PunchCal()
         self.vmatrix = 0            # esp.vmatrix; an offset the scan proved
@@ -1146,13 +1155,43 @@ class Game:
                            "the lens is collapsed")
         return reasons
 
+    def _agrees(self, m, flip):
+        """(ok, why) - is this matrix *our* camera, not just *a* camera.
+
+        Shape alone cannot answer that, and this is what the panel proved: the
+        scan found eight matrix-shaped windows, picked one with a 17.5 degree
+        lens, and drew nothing at all, because a viewmodel or scope-render matrix
+        shares our eye and our direction and differs only in the lens.
+
+        So while we are alive the matrix has to sit within 200 units of our own
+        eye and look within 12 degrees of our own view. Punch, sprint smoothing
+        and interpolation all live inside that window. A shadow cascade, a
+        viewmodel and a stale frame all fail it."""
+        rays = self._probe_rays()
+        if rays is None:
+            return True, ""            # dead or spectating: nothing to compare
+        own_eye, _fwd, _right = rays
+        cam = camera_from_matrix(m, flip)
+        if cam is None:
+            return False, "no camera in the rows"
+        gap = dist3(cam[0], own_eye)
+        if gap > 200.0:
+            return False, f"eye is {gap:.0f}u from ours"
+        me, _team = self.local_player()
+        view = self.camera(me, 0) if me else None
+        if view is not None:
+            off = ang_delta(cam[1], view[1])
+            if off > 12.0:
+                return False, f"looks {off:.0f} deg away from our view"
+        return True, ""
+
     def _candidate_verdict(self, m, flip, pawn_eye, rays):
         """(tier, reasons) for one candidate matrix.
 
-        `strong` means every check passed. `weak` means it recovers a plausible
-        camera and a sane field of view but our own view did not confirm it -
-        used when the eye or angle offsets are the ones that are wrong, because
-        a slightly wrong confirmation still puts boxes on bodies. None means
+        `strong` means it agrees with our own eye and view and passes the ray
+        proof. `weak` means it recovers a plausible camera and a sane field of
+        view but one of those disagreed - kept only as a last resort, because a
+        slightly unconfirmed projection still beats drawing nothing. None means
         refused."""
         cam = camera_from_matrix(m, flip)
         if cam is None:
@@ -1161,8 +1200,13 @@ class Game:
         if not plausible(eye):
             return None, [f"eye {eye[0]:.0f} {eye[1]:.0f} {eye[2]:.0f} is not "
                           f"a plausible world position"]
-        if not tans_from_matrix(m, flip):
+        tans = tans_from_matrix(m, flip)
+        if not tans:
             return None, ["rows give no field of view"]
+        hfov = 2.0 * math.degrees(math.atan(tans[0]))
+        if hfov < MIN_HFOV:
+            return None, [f"a {hfov:.0f} deg lens is narrower than any world "
+                          f"camera - that is a viewmodel or scope matrix"]
         loose = []
         gap = dist3(eye, pawn_eye) if pawn_eye else 0.0
         if pawn_eye and gap > 120.0:
@@ -1299,6 +1343,9 @@ class Game:
 
         Nothing here depends on the field of view, so a scope does not read as a
         fault."""
+        ok, why = self._agrees(m, flip)
+        if not ok:
+            return False, why
         reasons = self._project_proof(m, flip, self._probe_rays())
         return (not reasons), (reasons[0] if reasons else "")
 
@@ -1327,11 +1374,22 @@ class Game:
     def view_proj(self):
         """(matrix, flip, source, address) as of this frame, or None.
 
-        Re-read every frame (the matrix moves with the camera, so a stale one is
-        a drifting box) and re-proved every frame (see `_live_check`). A matrix
-        that fails is thrown out on the spot and the overlay keeps drawing from
-        our own pawn, which is wrong about the scope but never wrong about where
-        the bodies are."""
+        Off by default. A matrix camera is only worth a box's position if the
+        matrix is provably ours, and three rounds of evidence say the module
+        carries several matrix-shaped windows that are not - a viewmodel pass, a
+        scope-render pass, a shadow cascade - and picking the wrong one moves
+        every box somewhere wrong, including into nothing at all.
+
+        What the overlay actually needs from the matrix is the **lens**, and
+        `view_tans()` takes that straight from the row lengths without trusting
+        any camera. So the boxes are projected from our own pawn - the one camera
+        we can verify - and the matrix only supplies the field of view. Turn
+        `esp.matrix_cam` on to hand the camera over as well; the death and
+        spectate view is what that buys.
+
+        Re-read every frame and re-proved every frame when it is on."""
+        if not self.matrix_camera:
+            return None
         now = time.monotonic()
         with self.lock:
             hit = self._vp
@@ -1434,23 +1492,20 @@ class Game:
             with self.lock:
                 self._tans = (now, tans)
             return tans
-        tans = None
-        src = None
+        options = []
         for _name, addr, m in self._matrix_candidates():
             if self._blacklisted(addr):
                 continue
-            got = tans_from_matrix(m) or tans_from_matrix(m, True)
-            if got:
-                tans, src = got, "view matrix"
-                break
+            options.append(tans_from_matrix(m) or tans_from_matrix(m, True))
+        tans, src = pick_lens(options, MIN_HFOV), "view matrix"
         if tans is None:
             for _name, addr, m in self._matrix_candidates():
                 if self._blacklisted(addr):
                     continue
                 got = project_tans(m)
                 if got:
-                    tans, src = got, "projection matrix"
-                    break
+                    options.append(got)
+            tans, src = pick_lens(options, MIN_HFOV), "projection matrix"
         if tans is None:
             tans = (1.0 / 0.75, 0.75)      # 106 deg horizontal at 16:9
             src = "fallback constant"

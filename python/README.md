@@ -128,12 +128,13 @@ Fields marked `*` need an optional offset from your own build — see below.
 | pawn scalars | one bulk read spanning `m_pGameSceneNode` .. `m_iTeamNum` |
 | origin | `scene node + snAbsOrigin` |
 | bones | the skeleton pointer is found by shape (pelvis on the origin, head 40–120 units up), then a 0x20-stride array |
-| camera | `view_camera()` — the eye position and angles are **recovered from the view-projection matrix**, not read from our own pawn. Same camera while alive, while scoped, and while dead or spectating, when the view belongs to a corpse or to whoever you are watching |
+| camera | `view_camera()` — the eye and the eye angle of **our own pawn**, plus the recoil punch. That is the only camera this overlay draws from by default: it is the one that can be verified, and a matrix that is not ours cannot move a box out of place. `esp.matrix_cam` hands the camera to the matrix as well, which is what follows your spectate view after you die |
 | matrix proof | two rays along **our own** eye angle: one 500 units straight ahead, which must land near the centre column, and one 120 units to the right of it, which must land somewhere else. That second ray is what tells a real lens from a collapsed one — a bogus matrix puts every bone on the same pixel and the whole overlay becomes a dot at the crosshair. Field-of-view independent, so it passes through a scope. The chosen matrix is **re-proved every frame**; one that fails is blacklisted for five seconds and the overlay draws from our own pawn instead |
 | fallback finder | if no offset in `offsets.cfg` is the live camera, the overlay **scans client.dll in readable slices**: unit-length third row, orthogonal first two rows, a 20–160° lens, both storage orders — then takes a **second snapshot 120 ms later**, because a live matrix follows the camera and a constant table does not. `--findmatrix` runs the same scan and writes `esp.vmatrix`. A projection-only matrix is kept too: no camera in it, but it carries the field of view |
 | recoil punch | `m_angEyeAngles` is the **un-punched** aim; the frame is drawn from those angles **plus** the punch. So `view_camera()` adds it, and both the boxes and the solver read that one camera — no second place can disagree about the recoil. `PunchCal` watches the deltas while you spray and flips itself to "already in the angles" if that is what your build does. `esp.punch` forces either |
 | field of view | the ratio of the matrix row lengths — `|row3| / |row0|` and `|row3| / |row1|` — is `tan(hfov/2)` and `tan(vfov/2)`. No camera, no validation, no eye read, so scoping is corrected even on a build where the camera cannot be recovered. `esp.fov` overrides it by hand |
-| projection | through that matrix — the one the frame was drawn with, so scope zoom, viewmodel scale and recoil are exact by construction. Falls back to the angle projection only when no candidate proves itself |
+| projection | angle projection from our own pawn, with the **lens taken from the matrix rows**. A wrong matrix can then only be wrong about the zoom, never about where a body is |
+| lens choice | the world is drawn with the **widest** matrix on the card, so of every matrix-shaped window the widest one wins. A viewmodel or scope-render pass shares our eye and our direction and differs only in being tighter, and anything below a 25&deg; horizontal lens is refused outright — that is how a 17.5&deg; impostor turned 13 bodies into zero boxes |
 
 Two things exist because they were the failure mode:
 
@@ -331,10 +332,11 @@ raw 11  aim idx 20 px 12.4  aimable 5  dx +4,-1  dpp 0.0220  drops [dead x1]
     writes the punched view into the eye angles that addition lifts every box by
     the punch. F1 &rarr; STATUS shows `punch in` or `punch +punch`. Set
     **recoil punch** on the ESP tab to force the other one.
-11. Every box collapsed into one dot at the crosshair: a matrix that is not the
-    camera. The overlay now catches this itself — the chosen matrix is re-proved
-    every frame and thrown out on failure — and `faults` in STATUS counts the
-    times it happened.
+11. Boxes in the wrong place, or **no boxes at all while bodies are listed**:
+    turn **matrix camera** off (it is off by default). The lens still comes from
+    the matrix, so the scope still tracks, but the camera is your own pawn and
+    cannot be wrong. `faults` in STATUS counts the times a matrix was thrown out
+    for not being the camera.
 
 ## Layout
 

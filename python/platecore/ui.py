@@ -746,12 +746,17 @@ class Menu:
         self._slider(page, "ghost_ms", "ghost box")
         self._slider(page, "fov_override", "fov override")
         self._enum(page, "punch", "recoil punch")
+        self._toggle(page, "matrix_cam", "matrix camera")
         self._note(page, "fov override 0 = read the field of view from the view "
                          "matrix, which follows the scope by itself. set it to a "
                          "number only if the matrix will not validate: 106 hip "
                          "fire, 40 scoped, 15 awp.\n"
                          "recoil punch is measured by the overlay while you "
-                         "spray - leave it automatic unless the boxes climb.")
+                         "spray - leave it automatic unless the boxes climb.\n"
+                         "matrix camera off = boxes drawn from your own pawn (the "
+                         "camera that can be verified) with the lens from the "
+                         "matrix. on = the matrix owns the camera too, which is "
+                         "what follows your spectate view after you die.")
 
     def _page_radar(self):
         page = self._page("radar")

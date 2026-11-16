@@ -291,6 +291,41 @@ def matrix_window_ok(f, i: int) -> bool:
     return matrix_window_layout(f, i) is not None
 
 
+def pick_lens(options, floor: float = 25.0):
+    """The widest lens at or above `floor`, from a list of (th, tv) pairs.
+
+    The widest wins because the world is drawn with the widest matrix on the
+    card: viewmodel and scope-render passes narrow the lens and keep the camera,
+    so they always look like a *tighter* version of the real thing. When every
+    candidate is below the floor, nothing on the card is the world camera and
+    None is returned rather than a lens that would shrink every box.
+    """
+    best = None
+    for tans in options:
+        if not tans:
+            continue
+        hfov = 2.0 * math.degrees(math.atan(tans[0]))
+        if hfov < floor:
+            continue
+        if best is None or tans[0] > best[0]:
+            best = tans
+    return best
+
+
+def ang_delta(a, b) -> float:
+    """Degrees between two (pitch, yaw) view angles, ignoring roll.
+
+    Two matrices can share a camera position and still not be the one the world
+    was drawn with - a viewmodel or scope-render matrix sits at the same eye with
+    a narrower lens - so direction has to be compared, not assumed."""
+    pa, ya = math.radians(a[0]), math.radians(a[1])
+    pb, yb = math.radians(b[0]), math.radians(b[1])
+    va = (math.cos(pa) * math.cos(ya), math.cos(pa) * math.sin(ya), -math.sin(pa))
+    vb = (math.cos(pb) * math.cos(yb), math.cos(pb) * math.sin(yb), -math.sin(pb))
+    dot = va[0] * vb[0] + va[1] * vb[1] + va[2] * vb[2]
+    return math.degrees(math.acos(max(-1.0, min(1.0, dot))))
+
+
 def dedupe_windows(indexes, span: int = 16):
     """Drop windows that overlap one already kept.
 

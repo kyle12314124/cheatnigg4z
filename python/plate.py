@@ -43,10 +43,10 @@ from platecore.demo import DemoGame
 from platecore.esp import Renderer
 from platecore.game import (AIM_BONES, BODY_BONES, PUNCH_AUTO, PUNCH_INCLUDED,
                             PUNCH_SEPARATE, Game, PunchCal)
-from platecore.mathx import (CHUNK_COUNT, PITCH_CANDIDATES, angles_to,
+from platecore.mathx import (CHUNK_COUNT, PITCH_CANDIDATES, ang_delta, angles_to,
                              camera_from_matrix, clamp, dedupe_windows, dist3,
                              health_colour, matrix_axes, matrix_window_ok,
-                             norm_deg, pitch_for, plausible, project,
+                             norm_deg, pick_lens, pitch_for, plausible, project,
                              project_matrix, project_tans, tans_from_matrix)
 from platecore.offsets import Offsets
 from platecore.proc import Proc, find_game_window, focus_window, key_down
@@ -798,6 +798,22 @@ def run_selftest() -> int:
     noise = array("f", [0.5] * 64)
     check(not matrix_window_ok(noise, 0), "the scan ignores noise", "")
 
+    # Which lens to believe. The world is drawn with the widest matrix on the
+    # card, so a narrower window that shares our camera - a viewmodel pass, a
+    # scope-render pass - is always a tighter version of the real thing, and one
+    # that is narrower than any world camera is not a camera at all.
+    check(pick_lens([(0.154, 0.115), (1.3333, 1.0), (0.36, 0.27)])[0] == 1.3333,
+          "the widest lens wins",
+          f"{pick_lens([(0.154, 0.115), (1.3333, 1.0), (0.36, 0.27)])[0]:.4f}")
+    check(pick_lens([(0.154, 0.115), (0.36, 0.27)])[0] == 0.36,
+          "a scoped lens is still used when it is all there is",
+          f"{pick_lens([(0.154, 0.115), (0.36, 0.27)])[0]:.4f}")
+    check(pick_lens([(0.154, 0.115)]) is None,
+          "a lens narrower than any world camera is refused",
+          f"{2.0 * math.degrees(math.atan(0.154)):.1f} deg")
+    check(abs(ang_delta((0.0, 10.0, 0.0), (0.0, 40.0, 0.0)) - 30.0) < 1e-6,
+          "two view angles compare as an angle", "30.0 deg")
+
     # bind capture: the parts that can be checked without a keyboard
     from platecore.ui import MOUSE_KEYS, RESERVED_KEYS, scan_order
     order = scan_order()
@@ -974,6 +990,7 @@ def run_overlay(cfg: Config, game):
             else:
                 overlay.clear()
             game.fov_override = float(cfg.fov_override)
+            game.matrix_camera = bool(cfg.matrix_cam)
             game.vmatrix = int(cfg.vmatrix)
             # Recoil off means "do not model the punch at all", which is also the
             # one convention that cannot make the boxes climb.
