@@ -201,7 +201,7 @@ three were found the hard way:
 
 F1 opens the panel: a rail down the left, cards on the right, dark to match the
 overlay, resizable, and every page scrolls, so nothing is ever cut off. It opens
-landscape — `792x540` — and the header is the title bar, so the whole window has
+landscape — `594x406` — and the header is the title bar, so the whole window has
 the same soft corner on all four sides.
 
 | page | holds |

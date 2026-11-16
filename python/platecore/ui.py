@@ -101,19 +101,19 @@ def apply_fonts(tk):
     mono = _family(tk, "Cascadia Mono", "Cascadia Code", "Consolas",
                    "Courier New")
     UI.update({
-        "font": (text, 9),
-        "small": (text, 9),
-        "tiny": (text, 8),
-        "navfont": (text, 9),
-        "navon": (head, 9, "bold"),
-        "caps": (head, 8, "bold"),
-        "title": (head, 15),
-        "brand": (head, 17),
-        "headfont": (head, 13),
-        "sub": (light, 9),
-        "mono": (mono, 9),
-        "mono_s": (mono, 8),
-        "mono_l": (mono, 15, "bold"),
+        "font": (text, 8),
+        "small": (text, 8),
+        "tiny": (text, 7),
+        "navfont": (text, 8),
+        "navon": (head, 8, "bold"),
+        "caps": (head, 7, "bold"),
+        "title": (head, 12),
+        "brand": (head, 13),
+        "headfont": (head, 11),
+        "sub": (light, 8),
+        "mono": (mono, 8),
+        "mono_s": (mono, 7),
+        "mono_l": (mono, 12, "bold"),
     })
     _FONTS_APPLIED = True
 
@@ -400,7 +400,7 @@ class Slider:
         self.on_change = on_change
         self.value = float(value)
         self.dragging = False
-        self.canvas = tk.Canvas(parent, height=18, bg=UI["panel"],
+        self.canvas = tk.Canvas(parent, height=15, bg=UI["panel"],
                                 highlightthickness=0, bd=0, cursor="hand2")
         self.canvas.pack(fill="x")
         self.canvas.bind("<Configure>", lambda _e: self.redraw())
@@ -427,7 +427,7 @@ class Slider:
         if knob > x0 + 1:
             round_rect(c, x0, y - 2, knob, y + 2, 2, fill=UI["accent"],
                        outline="")
-        r = 5.0 if not self.dragging else 6.0
+        r = 4.0 if not self.dragging else 5.0
         c.create_oval(knob - r, y - r, knob + r, y + r,
                       fill="#f4f7ff", outline="")
 
@@ -534,9 +534,9 @@ class Card:
     modern panel wants anyway, so the constraint costs nothing.
     """
 
-    PAD = 12
+    PAD = 9
 
-    def __init__(self, tk, parent, bg, radius=10):
+    def __init__(self, tk, parent, bg, radius=8):
         self.tk = tk
         self.bg = bg
         self.radius = radius
@@ -572,7 +572,7 @@ class Switch:
     switch is the same information in the shape people already read as state, and
     the knob position says it before the colour does."""
 
-    W, H = 38, 20
+    W, H = 32, 17
 
     def __init__(self, tk, parent, value, on_change, bg):
         self.value = bool(value)
@@ -611,9 +611,9 @@ class Switch:
         # A stadium with a knob: the knob is the light circle, and where it sits
         # says the state before the colour does. Drawn on the canvas rather than
         # composed from frames because a frame stack cannot be elliptical.
-        round_rect(c, 1, 4, self.W - 1, height - 4, (height - 8) // 2,
+        round_rect(c, 1, 3, self.W - 1, height - 3, (height - 6) // 2,
                    fill=track, outline="")
-        r = 7
+        r = 6
         cy = height // 2
         cx = (self.W - 2 - r - 2) if self.value else (2 + r + 2)
         c.create_oval(cx - r + 1, cy - r + 1, cx + r - 1, cy + r - 1,
@@ -627,7 +627,7 @@ class Chip:
     `text` and `fg` so the sync loop can keep treating it like the label it
     replaced."""
 
-    H = 22
+    H = 18
 
     def __init__(self, tk, parent, text, on_click=None, bg=None, fg=None,
                  chevron=False):
@@ -675,10 +675,10 @@ class Chip:
     def _measure(self):
         try:
             font = self.tk.font.Font(font=UI["small"])
-            base = font.measure(self.text) + 24
+            base = font.measure(self.text) + 18
         except Exception:
-            base = 9 * len(self.text) + 24
-        return base + (16 if self.chevron else 0)
+            base = 7 * len(self.text) + 18
+        return base + (12 if self.chevron else 0)
 
     def paint(self):
         c = self.c
@@ -714,7 +714,7 @@ class NavItem:
     the eye never has to work out which pills are clickable and which are state.
     """
 
-    HEIGHT = 34
+    HEIGHT = 26
 
     def __init__(self, tk, parent, glyph, text, on_click, width):
         self.tk = tk
@@ -725,10 +725,10 @@ class NavItem:
         self.bar.pack(side="left", fill="y")
         self.glyph = tk.Label(self.hold, text=glyph, bg=UI["nav"],
                               fg=UI["dim"], font=UI["small"], width=2)
-        self.glyph.pack(side="left", padx=(8, 0))
+        self.glyph.pack(side="left", padx=(6, 0))
         self.lbl = tk.Label(self.hold, text=text, bg=UI["nav"], fg=UI["dim"],
                             font=UI["navfont"], anchor="w")
-        self.lbl.pack(side="left", fill="x", expand=True, padx=(6, 6))
+        self.lbl.pack(side="left", fill="x", expand=True, padx=(5, 4))
         for widget in (self.hold, self.bar, self.glyph, self.lbl):
             widget.bind("<Button-1>", lambda _e: on_click())
         for widget in (self.hold, self.glyph, self.lbl):
@@ -774,21 +774,21 @@ class ScrollPage:
     look this file exists to avoid.
     """
 
-    BAR = 9
+    BAR = 8
 
     def __init__(self, tk, parent, bg):
         self.tk = tk
         self._over = False
         self.outer = tk.Frame(parent, bg=bg)
         self.canvas = tk.Canvas(self.outer, bg=bg, highlightthickness=0, bd=0,
-                                yscrollincrement=16)
+                                yscrollincrement=12)
         self.bar = tk.Canvas(self.outer, width=self.BAR, bg=bg,
                              highlightthickness=0, bd=0)
         self.inner = tk.Frame(self.canvas, bg=bg)
         self.win = self.canvas.create_window((0, 0), window=self.inner,
                                              anchor="nw")
         self.canvas.pack(side="left", fill="both", expand=True)
-        self.bar.pack(side="right", fill="y", padx=(2, 3), pady=6)
+        self.bar.pack(side="right", fill="y", padx=(1, 2), pady=4)
         self.inner.bind("<Configure>", lambda _e: self._content())
         self.canvas.bind("<Configure>", lambda _e: self._width())
         self.bar.bind("<Button-1>", self._jump)
@@ -856,7 +856,7 @@ class Menu:
     GLYPHS = {"esp": "◆", "radar": "▲", "aim": "◎", "trig": "⌖",
               "col": "◈", "misc": "≡", "status": "▤"}
 
-    RAIL = 138
+    RAIL = 104
 
     def __init__(self, tk, cfg, aim, game):
         apply_fonts(tk)
@@ -883,8 +883,8 @@ class Menu:
         self.win = tk.Toplevel()
         self.win.title(BRAND)
         self.win.attributes("-topmost", True)
-        self.win.geometry("792x540+28+28")
-        self.win.minsize(660, 430)
+        self.win.geometry("594x406+28+28")
+        self.win.minsize(470, 330)
         self.win.configure(bg=UI["bg"])
         self.win.withdraw()
         self.win.protocol("WM_DELETE_WINDOW", self.toggle)
@@ -958,7 +958,7 @@ class Menu:
         """A canvas, because a gradient is the only depth a plain-tk window can
         get: sixty-four one-pixel lines, drawn once, cheap enough to redraw on
         every resize."""
-        self.head = self.tk.Canvas(self.win, height=64, bg=UI["head2"],
+        self.head = self.tk.Canvas(self.win, height=48, bg=UI["head2"],
                                    highlightthickness=0, bd=0)
         self.head.pack(fill="x")
         self.head.bind("<Configure>", lambda _e: self._paint_head())
@@ -970,24 +970,24 @@ class Menu:
         c = self.head
         c.delete("all")
         width = c.winfo_width() or 1
-        height = 64
+        height = 48
         top = "#1e2431"
         for y in range(height):
             c.create_line(0, y, width, y, fill=mix(top, UI["head"],
                                                    y / (height - 1)))
         c.create_line(0, height - 1, width, height - 1, fill=UI["line"])
-        c.create_line(0, height - 2, 116, height - 2, fill=UI["accent"],
+        c.create_line(0, height - 2, 86, height - 2, fill=UI["accent"],
                       width=2)
-        c.create_text(16, 28, text=BRAND, anchor="w", fill=UI["text"],
+        c.create_text(13, 21, text=BRAND, anchor="w", fill=UI["text"],
                       font=UI["brand"])
-        c.create_text(17, 50, text="cs2 external · read only", anchor="w",
+        c.create_text(14, 37, text="cs2 external · read only", anchor="w",
                       fill=UI["dim"], font=UI["sub"])
-        c.create_text(width - 40, 28, text="F1 open · x close · F2 exit",
+        c.create_text(width - 30, 21, text="F1 open · x close · F2 exit",
                       anchor="e", fill=UI["dim"], font=UI["tiny"])
-        self._head_fps = c.create_text(width - 40, 50, text="", anchor="e",
+        self._head_fps = c.create_text(width - 30, 37, text="", anchor="e",
                                        fill=UI["accent2"], font=UI["mono_s"])
-        close = c.create_text(width - 18, 27, text="×", anchor="e",
-                              fill=UI["dim"], font=(UI["brand"][0], 15))
+        close = c.create_text(width - 12, 20, text="×", anchor="e",
+                              fill=UI["dim"], font=(UI["brand"][0], 12))
         c.tag_bind(close, "<Button-1>", lambda _e: self.toggle())
         c.tag_bind(close, "<Enter>",
                    lambda _e: c.itemconfigure(close, fill=UI["text"]))
@@ -999,18 +999,18 @@ class Menu:
         rail.pack(side="left", fill="y")
         rail.pack_propagate(False)
         self.tk.Label(rail, text="PANEL", bg=UI["nav"], fg=UI["dim"],
-                      font=UI["caps"], anchor="w").pack(fill="x", padx=20,
-                                                        pady=(14, 6))
+                      font=UI["caps"], anchor="w").pack(fill="x", padx=14,
+                                                        pady=(10, 4))
         for key, title in self.TABS:
             item = NavItem(self.tk, rail, self.GLYPHS.get(key, "·"), title,
                            lambda k=key: self.show(k), self.RAIL)
             item.hold.pack(fill="x")
             self.tabs[key] = item
         self.tk.Frame(rail, bg=UI["line"], height=1).pack(
-            fill="x", padx=16, pady=(14, 0), side="bottom")
+            fill="x", padx=12, pady=(10, 0), side="bottom")
         self.tk.Label(rail, text=f"v{__version__}", bg=UI["nav"], fg=UI["dim"],
                       font=UI["tiny"], anchor="w").pack(
-            fill="x", padx=20, pady=(8, 14), side="bottom")
+            fill="x", padx=14, pady=(6, 10), side="bottom")
 
     def _footer(self):
         self.tk.Frame(self.win, bg=UI["line"], height=1).pack(
@@ -1018,13 +1018,13 @@ class Menu:
         foot = self.tk.Frame(self.win, bg=UI["head"])
         foot.pack(fill="x", side="bottom")
         inner = self.tk.Frame(foot, bg=UI["head"])
-        inner.pack(fill="x", padx=16, pady=10)
+        inner.pack(fill="x", padx=12, pady=7)
         self.tk.Label(inner, text="saved on F2 or exit", bg=UI["head"],
                       fg=UI["dim"], font=UI["tiny"]).pack(side="left")
         Chip(self.tk, inner, "exit", self._exit, bg=UI["head"],
              fg=UI["dim"]).c.pack(side="right")
         Chip(self.tk, inner, "defaults", self.reset, bg=UI["head"],
-             fg=UI["text"]).c.pack(side="right", padx=6)
+             fg=UI["text"]).c.pack(side="right", padx=5)
         save = Chip(self.tk, inner, "save", self._save, bg=UI["head"],
                     fg=UI["text"])
         save.set_active(True)
@@ -1035,14 +1035,14 @@ class Menu:
     def _page(self, key, columns=2):
         page = ScrollPage(self.tk, self.body, UI["bg"])
         self.pages[key] = page
-        self.tk.Frame(page.inner, bg=UI["bg"], height=6).pack(fill="x")
+        self.tk.Frame(page.inner, bg=UI["bg"], height=4).pack(fill="x")
         wrap = self.tk.Frame(page.inner, bg=UI["bg"])
-        wrap.pack(fill="x", padx=8)
+        wrap.pack(fill="x", padx=6)
         cols = []
         for i in range(columns):
             col = self.tk.Frame(wrap, bg=UI["bg"])
             col.grid(row=0, column=i, sticky="new",
-                     padx=(0 if i == 0 else 7, 0))
+                     padx=(0 if i == 0 else 5, 0))
             wrap.columnconfigure(i, weight=1, uniform="cardcol")
             cols.append(col)
         self._cols = tuple(cols)
@@ -1095,14 +1095,14 @@ class Menu:
         host = self._cols[self._col_i]
         self._col_i += 1
         card = Card(self.tk, host, UI["bg"])
-        card.outer.pack(fill="x", pady=(0, 7))
+        card.outer.pack(fill="x", pady=(0, 5))
         body = card.inner
         head = self.tk.Frame(body, bg=UI["panel"])
         head.pack(fill="x")
         self.tk.Label(head, text=text.upper(), bg=UI["panel"], fg=UI["dim"],
                       font=UI["caps"]).pack(side="left")
         self.tk.Frame(body, bg=UI["line"], height=1).pack(
-            fill="x", pady=(8, 2))
+            fill="x", pady=(6, 2))
         self._card = body
         self._row_n = 0
         return body
@@ -1110,7 +1110,7 @@ class Menu:
     def _host(self, parent):
         return getattr(self, "_card", parent) or parent
 
-    def _row(self, parent, text="", top=2):
+    def _row(self, parent, text="", top=1):
         host = self._host(parent)
         if getattr(self, "_row_n", 0):
             self.tk.Frame(host, bg=UI["line"], height=1).pack(fill="x")
@@ -1120,8 +1120,8 @@ class Menu:
         row.columnconfigure(1, weight=1)
         if text:
             self.tk.Label(row, text=text, bg=UI["panel"], fg=UI["text"],
-                          font=UI["font"], anchor="w", padx=6,
-                          pady=4).grid(row=0, column=0, sticky="w")
+                          font=UI["font"], anchor="w", padx=5,
+                          pady=3).grid(row=0, column=0, sticky="w")
         row.bind("<Enter>", lambda _e: self._tint(row, UI["row"]))
         row.bind("<Leave>", lambda _e: self._tint(row, UI["panel"]))
         return row
@@ -1152,8 +1152,8 @@ class Menu:
         host = self._host(parent)
         lbl = self.tk.Label(host, text=text, bg=host.cget("bg"), fg=UI["dim"],
                             font=UI["tiny"], anchor="w", justify="left",
-                            wraplength=170)
-        lbl.pack(fill="x", pady=(0, 8))
+                            wraplength=150)
+        lbl.pack(fill="x", pady=(0, 6))
         key = id(host)
         notes = getattr(self, "_wraps", None)
         if notes is None:
@@ -1169,7 +1169,7 @@ class Menu:
     def _rewrap(self, key, width):
         for lbl in getattr(self, "_wraps", {}).get(key, ()):
             try:
-                lbl.configure(wraplength=max(120, width - 6))
+                lbl.configure(wraplength=max(90, width - 6))
             except Exception:
                 pass
 
@@ -1322,7 +1322,7 @@ class Menu:
 
     def _colour(self, parent, attr, text):
         row = self._row(parent, text)
-        swatch = self.tk.Canvas(row, width=30, height=13, bg=UI["panel"],
+        swatch = self.tk.Canvas(row, width=24, height=11, bg=UI["panel"],
                                 highlightthickness=0, bd=0, cursor="hand2")
         swatch.grid(row=0, column=2, sticky="e")
         entry = self.tk.Entry(row, width=7, bg=UI["panel"], fg=UI["text"],
@@ -1338,7 +1338,7 @@ class Menu:
             except Exception:
                 colour = UI["panel2"]
             swatch.delete("all")
-            round_rect(swatch, 1, 1, 29, 12, 4, fill=colour,
+            round_rect(swatch, 1, 1, 23, 10, 3, fill=colour,
                        outline=UI["line"])
 
         def commit(_event=None):
@@ -1365,9 +1365,9 @@ class Menu:
         head = self.tk.Frame(page, bg=UI["bg"])
         wrap = getattr(self, "_wrap", None)
         if wrap is not None:
-            head.pack(fill="x", padx=16, pady=(4, 12), before=wrap)
+            head.pack(fill="x", padx=12, pady=(2, 8), before=wrap)
         else:
-            head.pack(fill="x", padx=16, pady=(4, 12))
+            head.pack(fill="x", padx=12, pady=(2, 8))
         self.tk.Label(head, text=title, bg=UI["bg"], fg=UI["text"],
                       font=UI["headfont"], anchor="w").pack(
             fill="x")
@@ -1505,7 +1505,11 @@ class Menu:
         self._page_head(page, "Status", "live readout, at a glance")
 
         tiles = self.tk.Frame(page, bg=UI["bg"])
-        tiles.pack(fill="x", padx=12, pady=(0, 10))
+        wrap = getattr(self, "_wrap", None)
+        if wrap is not None:
+            tiles.pack(fill="x", padx=8, pady=(0, 6), before=wrap)
+        else:
+            tiles.pack(fill="x", padx=8, pady=(0, 6))
         self.tiles = {}
         for i, (key, caption) in enumerate((("fps", "fps"), ("bodies", "bodies"),
                                             ("visible", "visible"),
@@ -1517,15 +1521,15 @@ class Menu:
             cell = card.inner
             value = self.tk.Label(cell, text="-", bg=UI["panel"], fg=UI["text"],
                                   font=UI["mono_l"])
-            value.pack(pady=(9, 0))
+            value.pack(pady=(6, 0))
             self.tk.Label(cell, text=caption, bg=UI["panel"], fg=UI["dim"],
-                          font=UI["caps"]).pack(pady=(0, 9))
+                          font=UI["caps"]).pack(pady=(0, 6))
             self.tiles[key] = value
 
         card = self._section(page, "Readout")
         self.status = self.tk.Label(card, text="", anchor="nw", justify="left",
                                     bg=UI["panel"], fg=UI["text"],
-                                    font=UI["mono"], padx=13, pady=9)
+                                    font=UI["mono"], padx=10, pady=7)
         self.status.pack(fill="x")
         self.notes = self.tk.Label(page, text="", anchor="nw", justify="left",
                                    bg=UI["bg"], fg=UI["warn"], font=UI["small"],
