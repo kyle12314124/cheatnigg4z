@@ -241,106 +241,33 @@ def tans_from_matrix(m, flip: bool = False):
     return (th, tv)
 
 
-def matrix_rows_ok(m) -> bool:
-    """Do these 16 floats have the shape of a view-projection matrix?
-
-    Rotation-free and cheap: a unit-ish third row (the view normal), two
-    non-degenerate first rows (right and up over the half-angle tangents), the
-    first row orthogonal to the third, and a lens between 20 and 160 degrees.
-
-    Deliberately says nothing about the camera, because a projection-only matrix
-    has no camera in it at all and is still worth finding - it carries the field
-    of view, which is the whole scoping problem."""
-    if len(m) < 16:
-        return False
-    z = m[12] * m[12] + m[13] * m[13] + m[14] * m[14]
-    if not 0.25 <= z <= 4.0:
-        return False
-    a = m[0] * m[0] + m[1] * m[1] + m[2] * m[2]
-    if not 1e-8 <= a <= 400.0:
-        return False
-    b = m[4] * m[4] + m[5] * m[5] + m[6] * m[6]
-    if not 1e-8 <= b <= 400.0:
-        return False
-    dot = m[0] * m[12] + m[1] * m[13] + m[2] * m[14]
-    if abs(dot) > 0.15 * (a * z) ** 0.5:
-        return False
-    return tans_from_matrix(m) is not None
-
-
-def matrix_window_layout(f, i: int):
-    """(matrix16, flip) for a matrix-shaped window, or None.
-
-    Both storage orders are tried, because that is the one thing that differs
-    between builds and it fails silently: a column-major matrix read row-major
-    has a third row of `(0, 0, 0, 1)` and looks like nothing at all."""
-    if i < 0 or i + 16 > len(f):
-        return None
-    m = tuple(f[i:i + 16])
-    if matrix_rows_ok(m):
-        return m, False
-    t = (m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13],
-         m[2], m[6], m[10], m[14], m[3], m[7], m[11], m[15])
-    if matrix_rows_ok(t):
-        return t, True
-    return None
-
-
 def matrix_window_ok(f, i: int) -> bool:
-    """Cheap shape test for the module scan."""
-    return matrix_window_layout(f, i) is not None
+    """Cheap shape test for a view-projection matrix starting at float index i.
 
+    Deliberately arithmetic only - no reads, no camera - so it can run over ten
+    million windows of a module in a few seconds:
 
-def pick_lens(options, floor: float = 25.0, ceiling: float = 130.0):
-    """The widest lens between `floor` and `ceiling`, from (th, tv) pairs.
+    * the third row is the view normal, so unit length;
+    * the first two rows are the right and up vectors over the half-angle
+      tangents, so neither is degenerate and neither is parallel to the third;
+    * the row lengths imply a lens between 20 and 160 degrees.
 
-    The widest wins because the world is drawn with the widest matrix on the
-    card: viewmodel and scope-render passes narrow the lens and keep the camera,
-    so they always look like a *tighter* version of the real thing.
-
-    The floor is what rejects them when nothing wider is on the card: a 17.5
-    degree lens turned thirteen bodies into zero boxes. The ceiling is the other
-    end - no lens CS2 draws the world with is wider than this, so anything past
-    it is a coincidental arrangement of floats, not a camera.
-    """
-    best = None
-    for tans in options:
-        if not tans:
-            continue
-        hfov = 2.0 * math.degrees(math.atan(tans[0]))
-        if hfov < floor or hfov > ceiling:
-            continue
-        if best is None or tans[0] > best[0]:
-            best = tans
-    return best
-
-
-def ang_delta(a, b) -> float:
-    """Degrees between two (pitch, yaw) view angles, ignoring roll.
-
-    Two matrices can share a camera position and still not be the one the world
-    was drawn with - a viewmodel or scope-render matrix sits at the same eye with
-    a narrower lens - so direction has to be compared, not assumed."""
-    pa, ya = math.radians(a[0]), math.radians(a[1])
-    pb, yb = math.radians(b[0]), math.radians(b[1])
-    va = (math.cos(pa) * math.cos(ya), math.cos(pa) * math.sin(ya), -math.sin(pa))
-    vb = (math.cos(pb) * math.cos(yb), math.cos(pb) * math.sin(yb), -math.sin(pb))
-    dot = va[0] * vb[0] + va[1] * vb[1] + va[2] * vb[2]
-    return math.degrees(math.acos(max(-1.0, min(1.0, dot))))
-
-
-def dedupe_windows(indexes, span: int = 16):
-    """Drop windows that overlap one already kept.
-
-    A matrix read one float out of phase can still pass the shape test through
-    the transposed reading - the same bytes seen crooked - so the scan has to
-    keep one and discard the neighbour rather than report both as candidates.
-    """
-    kept = []
-    for i in sorted(indexes):
-        if all(abs(i - k) >= span for k in kept):
-            kept.append(i)
-    return kept
+    That is narrow enough to leave a handful of candidates in a whole DLL."""
+    if i < 0 or i + 16 > len(f):
+        return False
+    z = f[i + 12] * f[i + 12] + f[i + 13] * f[i + 13] + f[i + 14] * f[i + 14]
+    if not 0.81 <= z <= 1.21:
+        return False
+    a = f[i] * f[i] + f[i + 1] * f[i + 1] + f[i + 2] * f[i + 2]
+    if not 1e-6 <= a <= 400.0:
+        return False
+    b = f[i + 4] * f[i + 4] + f[i + 5] * f[i + 5] + f[i + 6] * f[i + 6]
+    if not 1e-6 <= b <= 400.0:
+        return False
+    dot = (f[i] * f[i + 12] + f[i + 1] * f[i + 13] + f[i + 2] * f[i + 14])
+    if abs(dot) > 0.1 * (a ** 0.5):
+        return False
+    return tans_from_matrix(tuple(f[i:i + 16])) is not None
 
 
 def dist3(a, b) -> float:

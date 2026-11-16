@@ -162,9 +162,7 @@ class Aim:
             self.target = -1
             self.list_n = 0
             return
-        # The raw eye angle: the angle the game moves in response to mouse
-        # counts, so this is what degrees-per-count has to be learned against.
-        cam = self.g.camera(me, 0)
+        cam = self.g.camera(me, 0.0)          # raw eye angle, no recoil filter
         if cam is None:
             return
         eye, ang = cam
@@ -244,11 +242,19 @@ class Aim:
         if self.sent_ang is not None and ang == self.sent_ang:
             return
 
-        # The solver aims from the same camera the boxes are drawn with, always.
-        # There is exactly one view angle in this overlay now - the one the frame
-        # was drawn with - so the recoil cannot be counted twice and the boxes
-        # and the crosshair cannot disagree about where the body is.
-        solve_ang = view[1]
+        # The solver has to aim from the same camera the boxes are drawn with.
+        # The view matrix already contains the recoil punch, so adding it again
+        # would double it - which is exactly what a spray looked like: boxes
+        # tracking the true view, and the aim chasing them from a camera that
+        # was a whole punch behind.
+        if self.g.view_proj() is not None:
+            solve_ang = view[1]
+        elif cfg.aim_rcs:
+            punch = self.g.read_punch(me)
+            solve_ang = ((ang[0] + punch[0], ang[1] + punch[1], 0.0)
+                         if punch else ang)
+        else:
+            solve_ang = ang
 
         dpp = self.dpp or max(0.0005, cfg.sens * cfg.m_yaw)
         dx, dy, d_yaw, d_pitch = aim_counts(eye, solve_ang, target, dpp,

@@ -22,12 +22,11 @@ import struct
 import threading
 import time
 
-from .mathx import (CHUNK_COUNT, PITCH_CANDIDATES, ang_delta,
-                    camera_from_matrix, dist3, matrix_axes,
-                    matrix_window_layout, norm_deg, pick_lens, plausible,
-                    project, project_matrix, project_tans, tans_from_matrix)
+from .mathx import (CHUNK_COUNT, PITCH_CANDIDATES, camera_from_matrix, dist3,
+                    matrix_axes, matrix_window_ok, plausible, project,
+                    project_matrix, project_tans, tans_from_matrix)
 from .offsets import Offsets
-from .proc import Proc, find_module, list_modules
+from .proc import Proc
 
 # Bone indices as this build orders them: pelvis, spine chain, legs 17-22.
 PELVIS, SPINE1, SPINE2, SPINE3, NECK, HEAD = 0, 2, 3, 4, 5, 6
@@ -71,19 +70,6 @@ WEAPONS = {
 }
 
 
-# Aim punch conventions. `m_angEyeAngles` either is the view the frame was
-# drawn with, or is the un-punched aim; the two look identical in one frame, so
-# the overlay measures which by watching the punch move (see PunchCal).
-PUNCH_AUTO, PUNCH_INCLUDED, PUNCH_SEPARATE = 0, 1, 2
-
-# The narrowest lens that can be a world camera. A viewmodel or scope-render
-# matrix shares our eye and our direction and differs only in field of view, so
-# a tiny lens is how an impostor gives itself away: the real world matrix reads
-# about 106 degrees hip fire and about 40 scoped, and nothing the world is drawn
-# with is narrower than this.
-MIN_HFOV = 25.0
-
-
 class Entity:
     """One body on the server, as far as a read-only external can know it."""
 
@@ -115,88 +101,6 @@ class Entity:
         self.last_seen = 0.0
 
 
-class PunchCal:
-    """Work out, from the game itself, whether the eye angles already carry the
-    aim punch.
-
-    Guessing this is what produced three rounds of "still the same". The two
-    conventions are indistinguishable in a single frame, but not across two:
-
-    * if `m_angEyeAngles` is the view the frame was drawn with, it moves with
-      the punch, so a stationary mouse still shows the eye angle moving by the
-      same amount as the punch;
-    * if it is the un-punched aim, the eye angle holds still while the punch
-      grows.
-
-    Feeding consecutive pairs of (eye yaw, punch yaw) while shots are being
-    fired therefore decides it in a few frames, and the answer is measured on
-    the build rather than assumed.
-
-    The starting point is `PUNCH_SEPARATE`, i.e. the punch is added: in CS2 the
-    frame is drawn from `m_angEyeAngles + punch`, so the eye angles on their own
-    are the *un-punched* aim. Skipping the addition draws the boxes from a camera
-    looking lower than the screen, which lifts every box relative to the body it
-    belongs to - the exact "recoil pushes the esp up and the aim follows the esp"
-    report. The measurement only ever moves away from that when the deltas say
-    the angles already carry it.
-    """
-
-    # how close the two deltas must be to count as "moving together"
-    TOL = 0.45
-    QUIET = 0.03          # degrees; smaller than this is noise, not movement
-    MIN_SAMPLES = 6
-    DECIDE = 3
-
-    def __init__(self):
-        self.same = 0          # eye moved by the punch
-        self.still = 0         # eye held still while the punch moved
-        self.samples = 0
-        self._last = None
-        self._at = 0.0
-        self.mode = PUNCH_SEPARATE
-
-    def feed(self, ang, punch, now: float = None):
-        """(mode) after one observation. `punch` is None when not firing.
-
-        Rate-limited to one sample per 6 ms so the renderer and the aim thread
-        cannot both feed the same frame and read the pair as two tiny deltas."""
-        now = time.monotonic() if now is None else now
-        if punch is None:
-            self._last = None
-            return self.mode
-        if now - self._at < 0.006:
-            return self.mode
-        self._at = now
-        cur = (ang[1], punch[1])
-        prev, self._last = self._last, cur
-        if prev is None:
-            return self.mode
-        d_ang = norm_deg(cur[0] - prev[0])
-        d_punch = norm_deg(cur[1] - prev[1])
-        if abs(d_punch) <= self.QUIET:
-            return self.mode
-        self.samples += 1
-        tol = self.TOL * abs(d_punch) + self.QUIET
-        if abs(d_ang - d_punch) <= tol:
-            self.same += 1
-        elif abs(d_ang) <= tol:
-            self.still += 1
-        if self.samples >= self.MIN_SAMPLES:
-            if self.same >= self.DECIDE and self.same > 2 * self.still:
-                self.mode = PUNCH_INCLUDED
-            elif self.still >= self.DECIDE and self.still > 2 * self.same:
-                self.mode = PUNCH_SEPARATE
-        if self.samples > 600:          # let it change its mind on a new weapon
-            self.same //= 2
-            self.still //= 2
-            self.samples //= 2
-        return self.mode
-
-    def name(self) -> str:
-        return ("already in eye angles" if self.mode == PUNCH_INCLUDED
-                else "added by the overlay")
-
-
 class Game:
     def __init__(self, proc: Proc, off: Offsets):
         self.p = proc
@@ -220,26 +124,15 @@ class Game:
         self.bomb = None            # (blow_at, defuse_at, defused, being_defused)
         self.bomb_at = 0.0
         self._tans = None           # (when, (tan_h, tan_v)) fallback projection
-        self._layout = None         # (when, (source, address, flip) or None)
-        self._vp = None             # (when, (matrix, flip, source, address))
+        self._layout = None         # (when, (source, offset, flip) or None)
+        self._vp = None             # (when, (matrix, flip, source, offset))
         self._cam = None            # (when, (eye, (pitch, yaw))) for the frame
-        self._probe = None          # (when, pawn eye, pawn origin)
-        self._rays = None           # (when, (eye, forward, right)) own view
-        self._bad = None            # (address, flip, until) - a matrix that lied
-        self._faults = 0
         self._fov_src = "not read yet"
         self._layout_tier = "none"
         self.fov_override = 0.0     # esp.fov; 0 means "read it from the matrix"
-        self.matrix_camera = False  # esp.matrix_cam; the matrix owns the camera
-        self.punch_mode = PUNCH_AUTO   # esp.punch; measured when automatic
-        self.punch_cal = PunchCal()
         self.vmatrix = 0            # esp.vmatrix; an offset the scan proved
-        self.vmatrix_list = []       # [(offset, flip)] - the scan's shortlist
         self._scan_thread = None
         self._scan_done = False
-        self._scan_again = 0.0      # earliest time a dead find may be re-scanned
-        self._scan_state = "idle"
-        self._scan_offset = 0
 
     # -- anchors ----------------------------------------------------------
 
@@ -846,393 +739,136 @@ class Game:
 
     # -- camera -----------------------------------------------------------
 
-    def camera(self, pawn: int, punch=None):
-        """(eye, the view angle the frame was drawn with).
-
-        `punch` selects the convention: None believes the calibration, 0 means
-        "eye angles as they are", 1 means "the punch has to be added". The
-        default used to be a blind subtraction, which is how a spray ended up
-        with boxes climbing: if CS2 already writes the punched view into
-        `m_angEyeAngles`, subtracting or adding the punch again moves the overlay
-        exactly as far as the punch and in the same direction.
-
-        Both the boxes and the aim solver read this one camera, so whatever the
-        convention turns out to be, they agree with each other and with the
-        frame on screen."""
+    def camera(self, pawn: int, recoil_scale: float = 1.0):
         eye = self.eye_position(pawn)
         if eye is None:
             return None
         ang = self.eye_angles(pawn)
-        raw = self.read_punch(pawn)
-        mode = self.punch_cal.feed(ang, raw)
-        if punch in (0, -1):
-            return eye, ang                      # raw angles, asked for
-        if punch == 1:
-            add = True
-        elif self.punch_mode == PUNCH_AUTO:
-            add = (mode == PUNCH_SEPARATE)
-        else:
-            add = (self.punch_mode == PUNCH_SEPARATE)
-        if add and raw:
-            ang = (ang[0] + raw[0], ang[1] + raw[1], 0.0)
+        if recoil_scale:
+            punch = self.read_punch(pawn)
+            if punch:
+                ang = (ang[0] - punch[0] * recoil_scale,
+                       ang[1] - punch[1] * recoil_scale, 0.0)
         return eye, ang
 
-    def punch_trim(self) -> str:
-        """Short punch state for the panel and the trace."""
-        if self.punch_mode == PUNCH_INCLUDED:
-            return "in, forced"
-        if self.punch_mode == PUNCH_SEPARATE:
-            return "+punch, forced"
-        if self.punch_cal.samples < PunchCal.MIN_SAMPLES:
-            return "+punch (auto, no spray seen)" if self.punch_cal.mode == \
-                PUNCH_SEPARATE else "in (auto, no spray seen)"
-        return "in" if self.punch_cal.mode == PUNCH_INCLUDED else "+punch"
-
-    def _found_offsets(self):
-        """Module offsets the scan picked, best first.
-
-        A shortlist rather than one number, because a scan hit can stop being a
-        matrix a moment later - a transient window in a page something else
-        writes - and a single stored offset turns that into a permanently dead
-        feature with no way back."""
-        if self.vmatrix_list:
-            return list(self.vmatrix_list)
-        if self.vmatrix:
-            return [(self.p.client + int(self.vmatrix), False)]
-        return []
-
     def _matrix_candidates(self):
-        """Every (source, absolute address, 16 floats) that reads as a matrix.
+        """Every (source, offset, 16 floats) that reads as a live matrix.
 
-        Loose on purpose: a matrix can look perfectly sane and still be the wrong
-        one, so the decision is made by testing it further down. Only NaN and
-        all-zero reads are refused here.
+        Loose on purpose. A matrix can look perfectly sane and still be the
+        wrong one, so the decision is made by testing it further down, not by
+        inspecting numbers here. Only NaN and all-zero reads are refused.
 
-        Addresses are absolute, because a candidate can be inline (client + off)
-        or behind a pointer anywhere in the process, and reading the wrong base
-        afterwards was silently re-reading the anchor instead of the matrix.
-
-        Three sources, in order: the module offsets this process found by
-        scanning (a shortlist, not a single guess), the `offsets.cfg` anchors
-        inline, and those anchors as a pointer."""
-        for off, _flip in self._found_offsets():
-            addr = int(off)
-            raw = self.p.read(addr, 64)
+        Three sources, in order: a matrix this process already found by scanning
+        the module, the `offsets.cfg` anchors, and those anchors read as a
+        pointer rather than inline. Scoping does not have to depend on an offset
+        being right if the scan can find the matrix itself."""
+        if self.vmatrix:
+            off = int(self.vmatrix)
+            raw = self.p.read(self.p.client + off, 64)
             if raw:
                 m = struct.unpack("<16f", raw)
                 if not any(v != v for v in m) and any(m):
-                    yield "found", addr, m
+                    yield "found", off, m
         for name in MATRIX_SOURCES:
             for off in self.off.candidates(name):
-                where = self.p.client + off
-                raw = self.p.read(where, 64)
+                raw = self.p.read(self.p.client + off, 64)
                 if raw:
                     m = struct.unpack("<16f", raw)
                     if not any(v != v for v in m) and any(m):
-                        yield name, where, m
-                target = self.p.u64(where)
-                # A pointer to the matrix can live in the module as easily as on
-                # the heap, and the old heap-only window threw those away.
-                if HEAP_LO <= target < 0x800000000000:
+                        yield name, off, m
+                target = self.p.u64(self.p.client + off)
+                if HEAP_LO <= target < HEAP_HI:
                     raw = self.p.read(target, 64)
                     if raw:
                         m = struct.unpack("<16f", raw)
                         if not any(v != v for v in m) and any(m):
                             yield name, target, m
 
-    def scan_module_floats(self, base: int = 0, size: int = 0,
-                           chunk: int = 4 << 20):
-        """(float index, floats) for each readable slice of a module.
-
-        A single read of the whole module cannot work: `read()` refuses anything
-        over 16 MB, and one unmapped page anywhere in a range fails the whole
-        call. Slices overlap by fifteen floats so a matrix lying across a
-        boundary is still seen whole."""
-        base = base or self.p.client
-        size = size or self.p.client_size
-        step = chunk - 60
-        off = 0
-        while off < size:
-            want = min(chunk, size - off)
-            raw = self.p.read(base + off, want)
-            if raw:
-                f = array.array("f")
-                f.frombytes(raw[: len(raw) // 4 * 4])
-                yield off // 4, f
-            off += step
-
-    def scan_targets(self):
-        """[(name, base, size)] for the modules worth scanning, best first.
-
-        The matrix is a renderer structure, so `client.dll` first (that is where
-        `dwViewMatrix` normally lives), then the rendering modules, then nothing.
-        Scanning every module in the process would take half a minute and find
-        the same thing."""
-        try:
-            mods = list_modules(self.p.pid)
-        except Exception:
-            mods = []
-        wanted = ("client.dll", "engine2.dll", "scenesystem.dll",
-                  "materialsystem2.dll", "rendersystemdx11.dll")
-        by_name = {name.lower(): (name, base, size) for name, base, size in mods}
-        out = [by_name[w] for w in wanted if w in by_name]
-        if not out and mods:
-            out = mods[:3]
-        return out
-
     def find_matrix(self, deep: bool = False, limit: int = 8):
         """Scan client.dll for the live view-projection matrix.
 
         This exists because an offset can be wrong while the matrix is right
-        there in the module, and rebuilding around a bad number wastes a session.
-        The shape test is narrow (unit third row, orthogonal first row, a 20-160
-        degree lens) but a constant table can still pass it by luck, so the scan
-        takes **two snapshots** and prefers the windows that moved between them:
-        a live view matrix follows the camera, a lookalike does not.
+        there in the module, and rebuilding around a bad number is a waste of a
+        session. The signature is narrow enough to be decisive:
 
-        Survivors are ranked by whether our own feet project below the crosshair,
-        which is a fact about the world rather than about the matrix.
+        * the third row is the view normal, so it is unit length;
+        * the first two rows are orthogonal to it and to each other;
+        * the recovered lens lands between 20 and 160 degrees horizontal;
+        * the recovered camera is a plausible world position.
 
-        Returns (module_offset, flip, matrix), best first."""
-        def snapshot():
-            found = {}
-            for name, base, size in self.scan_targets():
-                for foff, f in self.scan_module_floats(base, size):
-                    step = 1 if deep else 4
-                    for i in range(0, len(f) - 16, step):
-                        got = matrix_window_layout(f, i)
-                        if got is not None:
-                            found[(base, foff + i)] = got
-            return found
+        Survivors are then ranked by the same test the anchors get: our own feet
+        must project below the crosshair.
 
-        first = snapshot()
-        if not first:
+        Alignment 16 first, then every 4 bytes if that finds nothing - a matrix
+        is essentially always 16-byte aligned, and the second pass costs four
+        times as much."""
+        raw = self.p.read(self.p.client, self.p.client_size)
+        if not raw:
             return []
-        time.sleep(0.12)
-        second = snapshot()
-        pawn_eye, _origin = self._pawn_probe()
-        rays = self._probe_rays()
+        floats = array.array("f")
+        floats.frombytes(raw[: len(raw) // 4 * 4])
+        n = len(floats)
+        step = 1 if deep else 4
+        # The unit-length row-3 check is four in five of the rejections, so it
+        # runs inline over every window and the full shape test only sees the
+        # survivors. Ten million windows then cost a second instead of a minute.
+        hits = []
+        for i in range(0, n - 16, step):
+            x, y, z = floats[i + 12], floats[i + 13], floats[i + 14]
+            if 0.81 <= x * x + y * y + z * z <= 1.21 \
+                    and matrix_window_ok(floats, i):
+                hits.append((i, tuple(floats[i:i + 16])))
+        pawn_eye, pawn_origin = self._pawn_probe()
         scored = []
-        for (base, idx), (m, flip) in first.items():
-            again = second.get((base, idx))
-            moved = again is not None and any(
-                abs(a - b) > 1e-4 for a, b in zip(m, again[0]))
-            # the second snapshot's values win when both agree on the shape
-            m2, flip2 = (again if again is not None else (m, flip))
-            tier, _reasons = self._candidate_verdict(m2, flip2, pawn_eye, rays)
-            if tier is None:
-                # A projection-only matrix has no camera in it but still carries
-                # the field of view, which is the whole scoping problem. Keep it
-                # as the last resort: it fixes the lens and leaves the camera on
-                # our own pawn.
-                if tans_from_matrix(m2, flip2) is None:
-                    continue
-                rank = 3
-            else:
-                rank = 0 if tier == "strong" else 2
-            if not moved:
-                rank += 1             # static lookalike; still usable, lower
-            # Among equally proven candidates the widest lens wins: that is the
-            # matrix the world is drawn with, and it is the one the field of view
-            # has to come from.
-            tans = tans_from_matrix(m2, flip2) or (0.0, 0.0)
-            scored.append((rank, -tans[0], base + idx * 4, flip2, m2))
-        scored.sort(key=lambda row: row[:2])
-        out, seen = [], []
-        for _rank, _w, addr, flip, m in scored:
-            if any(abs(addr - k) < 64 for k in seen):
-                continue          # the same matrix read out of phase
-            seen.append(addr)
-            out.append((addr, flip, m))
-        return out[:limit]
+        for off, m in hits:
+            for flip in (False, True):
+                tier, _reasons = self._candidate_verdict(m, flip, pawn_eye,
+                                                         pawn_origin)
+                if tier == "strong":
+                    scored.append((0, off, flip, m))
+                    break
+                if tier == "weak":
+                    scored.append((1, off, flip, m))
+                    break
+        scored.sort(key=lambda row: row[0])
+        return [(off, flip, m) for _t, off, flip, m in scored[:limit]]
 
     def start_matrix_scan(self):
-        """Look for the view-projection matrix in the background.
+        """Look for the matrix in the background, once, when the anchors fail.
 
-        Two seconds of scanning does not belong on the render thread. The whole
-        ranked shortlist is kept, not just the winner: a scan hit can stop being
-        a matrix a second later, and having the runner-up on hand means the
-        overlay never has to go a whole scan without a lens."""
+        Ten to thirty seconds of scanning is not something to do on the render
+        thread, and it is only worth doing when nothing in `offsets.cfg` is the
+        live camera. When it finds one the next frame uses it."""
         if self._scan_thread is not None and self._scan_thread.is_alive():
             return
         if self._scan_done:
             return
 
         def work():
-            self._scan_state = "scanning"
             try:
                 hits = self.find_matrix()
             except Exception:
                 hits = []
             if hits:
-                self.vmatrix_list = [(addr, flip) for addr, flip, _m in hits]
-                # only an offset inside client.dll can be persisted; a hit in
-                # another module moves with that module's load address
-                self.vmatrix = (hits[0][0] - self.p.client
-                                if self.p.in_module(hits[0][0]) else 0)
+                off, flip, _m = hits[0]
+                self.vmatrix = off
                 with self.lock:
                     self._layout = None
                     self._vp = None
                     self._cam = None
-                    self._tans = None
-                self._scan_state = f"found {len(hits)}"
-                self._scan_offset = hits[0][0]
-                self._scan_again = time.monotonic() + 20.0
-            else:
-                self._scan_state = "no match"
-                self._scan_offset = 0
-                self._scan_again = time.monotonic() + 60.0
             self._scan_done = True
 
         self._scan_thread = threading.Thread(target=work, daemon=True)
         self._scan_thread.start()
 
-    def ensure_scan(self):
-        """Start the module scan, or re-run it once its offsets go stale.
-
-        This has to live on the *lens* path, not the camera path. With
-        `esp.matrix_cam` off - the default - `view_proj()` returns before it ever
-        touches `_view_layout()`, so the scan was never started: the panel said
-        `scan idle` forever, the lens never left the fallback constant, and the
-        one thing the matrix is now trusted for never arrived."""
-        if not self._scan_done:
-            self.start_matrix_scan()
-        else:
-            self.maybe_rescan()
-
-    def scan_state(self) -> str:
-        """Scan progress, short enough for a panel cell: `scan found 0x2247D90`
-        used to overflow into the next column and read as one word."""
-        return self._scan_state
-
-    def scan_detail(self) -> str:
-        """Scan progress with the offset, for the trace and the CLI."""
-        if self._scan_offset:
-            return f"{self._scan_state} @ 0x{self._scan_offset:X}"
-        return self._scan_state
-
-    def maybe_rescan(self):
-        """Re-scan when every offset we hold has stopped being a matrix.
-
-        Without this a bad pick is permanent: the scan runs once, the offset
-        points at something else a second later, and the panel says
-        `found 0x...` next to `matrix none` forever. Rate-limited, because a
-        scan walks 40 MB."""
-        now = time.monotonic()
-        if not self._scan_done or now < self._scan_again:
-            return
-        if self._scan_thread is not None and self._scan_thread.is_alive():
-            return
-        self._scan_done = False
-        self.vmatrix_list = []
-        self.vmatrix = 0
-        self._scan_state = "rescan"
-        with self.lock:
-            self._layout = None
-            self._tans = None
-        self.start_matrix_scan()
-
-    def _probe_rays(self):
-        """(eye, forward, right) from our own eye angles, while alive.
-
-        This is the honest way to prove a matrix without trusting its camera:
-        a point 500 units along our own view and a second one 120 units to the
-        right of it are inside the frustum by construction, and a real lens puts
-        the first near the centre column and the second clearly to the right of
-        it.
-
-        The previous version used our own *origin*, which is almost directly
-        under the eye - so it projects to the edge of the frustum or behind the
-        camera, and a perfectly good matrix was refused for failing a test that
-        could never pass. That is what `matrix none` was: the matrix was fine and
-        the proof was wrong. It is also why the same check could never catch a
-        collapsed projection.
-
-        None while dead, when there is nothing to prove against."""
-        now = time.monotonic()
-        with self.lock:
-            hit = self._rays
-            if hit and now - hit[0] < 0.008:
-                return hit[1]
-        rays = None
-        me, _team = self.local_player()
-        if me:
-            scalars = self.read_pawn(me)
-            eye = self.eye_position(me) if scalars and scalars[1] > 0 \
-                and scalars[2] == 0 else None
-            if eye:
-                ang = self.eye_angles(me)
-                pitch = math.radians(ang[0])
-                yaw = math.radians(ang[1])
-                cp = math.cos(pitch)
-                fwd = (cp * math.cos(yaw), cp * math.sin(yaw),
-                       -math.sin(pitch))
-                right = (-math.sin(yaw), math.cos(yaw), 0.0)
-                rays = (eye, fwd, right)
-        with self.lock:
-            self._rays = (now, rays)
-        return rays
-
-    def _project_proof(self, m, flip, rays):
-        """Why this matrix cannot be the camera, from the two probe rays.
-
-        Empty means it passed. Nothing here depends on the field of view, so it
-        is equally valid hip fire and through a scope."""
-        if rays is None:
-            return []
-        eye, fwd, right = rays
-        ahead = tuple(eye[i] + fwd[i] * 500.0 for i in range(3))
-        side = tuple(ahead[i] + right[i] * 120.0 for i in range(3))
-        p1 = project_matrix(ahead, m, 1920, 1080, flip)
-        p2 = project_matrix(side, m, 1920, 1080, flip)
-        if p1 is None or p2 is None:
-            return ["our own line of sight projects behind the camera"]
-        reasons = []
-        if abs(p1[0] / 1920.0 - 0.5) > 0.20:
-            reasons.append(f"the view centre lands at x {p1[0] / 1920.0:.2f}")
-        if (p2[0] - p1[0]) / 1920.0 < 0.01:
-            reasons.append("120 units to the right lands on the same pixel, so "
-                           "the lens is collapsed")
-        return reasons
-
-    def _agrees(self, m, flip):
-        """(ok, why) - is this matrix *our* camera, not just *a* camera.
-
-        Shape alone cannot answer that, and this is what the panel proved: the
-        scan found eight matrix-shaped windows, picked one with a 17.5 degree
-        lens, and drew nothing at all, because a viewmodel or scope-render matrix
-        shares our eye and our direction and differs only in the lens.
-
-        So while we are alive the matrix has to sit within 200 units of our own
-        eye and look within 12 degrees of our own view. Punch, sprint smoothing
-        and interpolation all live inside that window. A shadow cascade, a
-        viewmodel and a stale frame all fail it."""
-        rays = self._probe_rays()
-        if rays is None:
-            return True, ""            # dead or spectating: nothing to compare
-        own_eye, _fwd, _right = rays
-        cam = camera_from_matrix(m, flip)
-        if cam is None:
-            return False, "no camera in the rows"
-        gap = dist3(cam[0], own_eye)
-        if gap > 200.0:
-            return False, f"eye is {gap:.0f}u from ours"
-        me, _team = self.local_player()
-        view = self.camera(me, 0) if me else None
-        if view is not None:
-            off = ang_delta(cam[1], view[1])
-            if off > 12.0:
-                return False, f"looks {off:.0f} deg away from our view"
-        return True, ""
-
-    def _candidate_verdict(self, m, flip, pawn_eye, rays):
+    def _candidate_verdict(self, m, flip, pawn_eye, pawn_origin):
         """(tier, reasons) for one candidate matrix.
 
-        `strong` means it agrees with our own eye and view and passes the ray
-        proof. `weak` means it recovers a plausible camera and a sane field of
-        view but one of those disagreed - kept only as a last resort, because a
-        slightly unconfirmed projection still beats drawing nothing. None means
-        refused."""
+        `strong` means every check passed. `weak` means it recovers a plausible
+        camera and a sane field of view but our own body did not confirm it -
+        used when the eye or origin offsets are the ones that are wrong, because
+        a slightly wrong confirmation is better than no projection at all.
+        None means refused."""
         cam = camera_from_matrix(m, flip)
         if cam is None:
             return None, ["rows are singular"]
@@ -1240,18 +876,21 @@ class Game:
         if not plausible(eye):
             return None, [f"eye {eye[0]:.0f} {eye[1]:.0f} {eye[2]:.0f} is not "
                           f"a plausible world position"]
-        tans = tans_from_matrix(m, flip)
-        if not tans:
+        if not tans_from_matrix(m, flip):
             return None, ["rows give no field of view"]
-        hfov = 2.0 * math.degrees(math.atan(tans[0]))
-        if hfov < MIN_HFOV:
-            return None, [f"a {hfov:.0f} deg lens is narrower than any world "
-                          f"camera - that is a viewmodel or scope matrix"]
         loose = []
         gap = dist3(eye, pawn_eye) if pawn_eye else 0.0
         if pawn_eye and gap > 120.0:
             loose.append(f"eye is {gap:.0f}u from our pawn")
-        loose += self._project_proof(m, flip, rays)
+        if pawn_origin:
+            p = project_matrix(pawn_origin, m, 1920, 1080, flip)
+            if p is None:
+                loose.append("our own body is behind the camera")
+            elif abs(p[0] / 1920 - 0.5) > 0.25:
+                loose.append(f"our own body lands at x {p[0] / 1920:.2f}")
+            elif p[1] / 1080 < 0.52:
+                loose.append(f"our own body lands at y {p[1] / 1080:.2f}, above "
+                             f"the crosshair")
         if not loose:
             return "strong", []
         if pawn_eye and gap > 400.0:
@@ -1261,39 +900,16 @@ class Game:
     def _pawn_probe(self):
         """(pawn eye, pawn origin) while alive, else (None, None).
 
-        After death neither is the camera - the corpse is not what the frame was
-        drawn from - so the checks that need them are skipped and the decision
-        made while alive stands.
-
-        Cached for 8 ms: this runs in the per-frame matrix proof as well as in
-        selection, and a handful of reads per frame is enough."""
-        now = time.monotonic()
-        with self.lock:
-            hit = self._probe
-            if hit and now - hit[0] < 0.008:
-                return hit[1], hit[2]
+        After death neither is the camera - the corpse is not what the frame
+        was drawn from - so the checks that need them are skipped and the
+        decision made while alive stands."""
         me, _team = self.local_player()
-        eye = origin = None
-        if me:
-            scalars = self.read_pawn(me)
-            if scalars and scalars[1] > 0 and scalars[2] == 0:
-                eye, origin = self.eye_position(me), self.origin_of(me)
-        with self.lock:
-            self._probe = (now, eye, origin)
-        return eye, origin
-
-    def _blacklisted(self, addr: int) -> bool:
-        """A matrix this process already threw out for not being the camera.
-
-        Time-limited, because the address may be a different matrix after a
-        level change."""
-        bad = self._bad
-        if not bad:
-            return False
-        if time.monotonic() >= bad[2]:
-            self._bad = None
-            return False
-        return addr == bad[0]
+        if not me:
+            return None, None
+        scalars = self.read_pawn(me)
+        if not scalars or scalars[1] <= 0 or scalars[2] != 0:
+            return None, None
+        return self.eye_position(me), self.origin_of(me)
 
     def _view_layout(self):
         """(source, offset, flip) for the matrix that is the live camera.
@@ -1314,40 +930,32 @@ class Game:
         with self.lock:
             hit = self._layout
         if hit and hit[1]:
-            _name, addr, _flip = hit[1]
-            raw = self.p.read(addr, 64)
+            _name, off, _flip = hit[1]
+            raw = self.p.read(self.p.client + off, 64)
             if raw and any(struct.unpack("<16f", raw)):
                 return hit[1]
         if hit and not hit[1] and now - hit[0] < 1.0:
             return None
-        pawn_eye, _origin = self._pawn_probe()
-        rays = self._probe_rays()
+        pawn_eye, pawn_origin = self._pawn_probe()
         found, weak, tier_used = None, None, None
-        for name, addr, m in self._matrix_candidates():
-            if self._blacklisted(addr):
-                continue
+        for name, off, m in self._matrix_candidates():
             for flip in (False, True):
                 tier, _reasons = self._candidate_verdict(m, flip, pawn_eye,
-                                                         rays)
+                                                         pawn_origin)
                 if tier == "strong":
-                    found, tier_used = (name, addr, flip), "strong"
+                    found, tier_used = (name, off, flip), "strong"
                     break
                 if tier == "weak" and weak is None:
-                    weak = (name, addr, flip)
+                    weak = (name, off, flip)
             if found:
                 break
         if found is None and weak:
             found, tier_used = weak, "weak"
         if found is None and not self._scan_done:
             self.start_matrix_scan()
-        elif found is None:
-            self.maybe_rescan()
-        # A matrix found by the scan is only worth keeping if it can still be
-        # read; a stale one is re-tested rather than trusted forever.
         with self.lock:
             self._layout = (now, found)
-            self._layout_tier = tier_used or ("scanning" if not self._scan_done
-                                              else "none")
+            self._layout_tier = tier_used or "none"
         return found
 
     def layout_tier(self) -> str:
@@ -1359,77 +967,21 @@ class Game:
 
         This is the `--fov` answer: a build where the matrix is not found needs
         to say *which* check failed, not just that nothing worked."""
-        pawn_eye, _origin = self._pawn_probe()
-        rays = self._probe_rays()
+        pawn_eye, pawn_origin = self._pawn_probe()
         rows = []
         for name, off, m in self._matrix_candidates():
             for flip in (False, True):
                 tier, reasons = self._candidate_verdict(m, flip, pawn_eye,
-                                                        rays)
+                                                        pawn_origin)
                 rows.append((name, off, flip, camera_from_matrix(m, flip),
                              tier, reasons))
         return rows
 
-    def _live_check(self, m, flip):
-        """(ok, why) for the matrix chosen right now, this frame.
-
-        Selection runs once; a matrix that was ours can stop being ours - a
-        rebuild, a spectate switch, a candidate that slipped in as "weak". If it
-        is not the camera, every bone lands on nearly the same pixel and the
-        whole overlay collapses into a dot at the crosshair, so this re-proves
-        the lens every frame with two rays along our own view: one straight
-        ahead, which must stay near the centre column, and one 120 units to the
-        right, which must land somewhere else.
-
-        Nothing here depends on the field of view, so a scope does not read as a
-        fault."""
-        ok, why = self._agrees(m, flip)
-        if not ok:
-            return False, why
-        reasons = self._project_proof(m, flip, self._probe_rays())
-        return (not reasons), (reasons[0] if reasons else "")
-
-    def matrix_fault(self, why: str):
-        """Blacklist the current layout for a few seconds and drop to the pawn.
-
-        A wrong matrix must never be able to hold the picture. Falling back costs
-        the scope tracking for a moment; keeping it costs every box on screen."""
-        now = time.monotonic()
-        with self.lock:
-            layout = self._layout[1] if self._layout else None
-            if layout:
-                _name, addr, flip = layout
-                self._bad = (addr, flip, now + 5.0)
-            self._layout = (now, None)
-            self._vp = None
-            self._cam = None
-            self._tans = None
-            self._layout_tier = f"fault: {why}"
-        self._faults += 1
-
-    def faults(self) -> int:
-        """How many times a matrix was thrown out for not being the camera."""
-        return self._faults
-
     def view_proj(self):
-        """(matrix, flip, source, address) as of this frame, or None.
+        """(matrix, flip, source, offset) as of this frame, or None.
 
-        Off by default. A matrix camera is only worth a box's position if the
-        matrix is provably ours, and three rounds of evidence say the module
-        carries several matrix-shaped windows that are not - a viewmodel pass, a
-        scope-render pass, a shadow cascade - and picking the wrong one moves
-        every box somewhere wrong, including into nothing at all.
-
-        What the overlay actually needs from the matrix is the **lens**, and
-        `view_tans()` takes that straight from the row lengths without trusting
-        any camera. So the boxes are projected from our own pawn - the one camera
-        we can verify - and the matrix only supplies the field of view. Turn
-        `esp.matrix_cam` on to hand the camera over as well; the death and
-        spectate view is what that buys.
-
-        Re-read every frame and re-proved every frame when it is on."""
-        if not self.matrix_camera:
-            return None
+        Cached for 30 ms: the matrix changes with the camera, so a stale one is
+        a drifting box, and reading it once per bone per body would be absurd."""
         now = time.monotonic()
         with self.lock:
             hit = self._vp
@@ -1438,16 +990,12 @@ class Game:
         vp = None
         layout = self._view_layout()
         if layout:
-            name, addr, flip = layout
-            raw = self.p.read(addr, 64)
+            name, off, flip = layout
+            raw = self.p.read(self.p.client + off, 64)
             if raw:
                 m = struct.unpack("<16f", raw)
                 if not any(v != v for v in m):
-                    ok, why = self._live_check(m, flip)
-                    if ok:
-                        vp = (m, flip, name, addr)
-                    else:
-                        self.matrix_fault(why)
+                    vp = (m, flip, name, off)
         with self.lock:
             self._vp = (now, vp)
         return vp
@@ -1486,7 +1034,7 @@ class Game:
             cam = camera_from_matrix(vp[0], vp[1])
         if cam is None:
             me, _team = self.local_player()
-            cam = self.camera(me) if me else None
+            cam = self.camera(me, -1.0) if me else None
         with self.lock:
             self._cam = (now, cam)
         return cam
@@ -1523,11 +1071,6 @@ class Game:
             hit = self._tans
             if hit and now - hit[0] < 0.05:
                 return hit[1]
-        # The lens is the whole point of the matrix now, so the scan that finds
-        # it starts here rather than from the camera path - which, with the
-        # matrix camera off, never runs at all.
-        if not self._scan_done:
-            self.ensure_scan()
         if self.fov_override > 1.0:
             # A manual lens, for a build where no matrix validates. The vertical
             # angle keeps the engine's Hor+ ratio so the overlay is not stretched.
@@ -1537,25 +1080,23 @@ class Game:
             with self.lock:
                 self._tans = (now, tans)
             return tans
-        options = []
-        for _name, addr, m in self._matrix_candidates():
-            if self._blacklisted(addr):
-                continue
-            options.append(tans_from_matrix(m) or tans_from_matrix(m, True))
-        tans, src = pick_lens(options, MIN_HFOV), "view matrix"
+        tans = None
+        for _name, _off, m in self._matrix_candidates():
+            got = tans_from_matrix(m)
+            if got:
+                tans = got
+                break
         if tans is None:
-            for _name, addr, m in self._matrix_candidates():
-                if self._blacklisted(addr):
-                    continue
+            for _name, _off, m in self._matrix_candidates():
                 got = project_tans(m)
                 if got:
-                    options.append(got)
-            tans, src = pick_lens(options, MIN_HFOV), "projection matrix"
+                    tans = got
+                    break
         if tans is None:
             tans = (1.0 / 0.75, 0.75)      # 106 deg horizontal at 16:9
-            src = "fallback constant"
-            self.ensure_scan()
-        self._fov_src = src
+            self._fov_src = "fallback constant"
+        else:
+            self._fov_src = "view matrix"
         with self.lock:
             self._tans = (now, tans)
         return tans

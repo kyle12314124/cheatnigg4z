@@ -413,7 +413,5 @@ class Renderer:
             f"dx {self.aim.last_dx:+d},{self.aim.last_dy:+d}  "
             f"dpp {self.aim.dpp:.4f}  "
             f"fov {self.g.fov_source()} {self.g.layout_tier()}  "
-            f"punch {self.g.punch_trim()}  "
-            f"scan {self.g.scan_detail()}  faults {self.g.faults()}  "
             f"hfov {2.0 * math.degrees(math.atan(self.g.view_tans()[0])):.0f}  "
             f"drops [{summary}]")
