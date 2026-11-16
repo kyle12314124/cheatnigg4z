@@ -101,6 +101,36 @@ def find_pid(name: str) -> int:
     return pid
 
 
+def list_modules(pid: int):
+    """[(name, base, size)] for every module in a process, largest first.
+
+    The view matrix is a renderer structure, and a build is free to keep it in
+    `engine2.dll` or `scenesystem.dll` rather than `client.dll`. A scan that only
+    ever looked at `client.dll` could therefore report `no match` on a build where
+    the matrix is right there - just not where the dump said.
+    """
+    snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32,
+                                        pid)
+    if snap == INVALID_HANDLE_VALUE:
+        return []
+    entry = MODULEENTRY32W()
+    entry.dwSize = ctypes.sizeof(entry)
+    out = []
+    try:
+        ok = k32.Module32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            name = entry.szModule
+            base = int(entry.modBaseAddr or 0)
+            size = int(entry.modBaseSize)
+            if base and size:
+                out.append((name, base, size))
+            ok = k32.Module32NextW(snap, ctypes.byref(entry))
+    finally:
+        k32.CloseHandle(snap)
+    out.sort(key=lambda m: -m[2])
+    return out
+
+
 def find_module(pid: int, name: str):
     """(base, size) of a module in a process, (0, 0) if it is not loaded yet."""
     snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32,

@@ -4,4 +4,4 @@ Standard library only: ctypes talks to kernel32/user32, tkinter draws. Nothing
 is written to the game, nothing is injected, no driver, no hook.
 """
 
-__version__ = "4.9"
+__version__ = "5.0"

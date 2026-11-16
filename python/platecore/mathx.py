@@ -291,21 +291,24 @@ def matrix_window_ok(f, i: int) -> bool:
     return matrix_window_layout(f, i) is not None
 
 
-def pick_lens(options, floor: float = 25.0):
-    """The widest lens at or above `floor`, from a list of (th, tv) pairs.
+def pick_lens(options, floor: float = 25.0, ceiling: float = 130.0):
+    """The widest lens between `floor` and `ceiling`, from (th, tv) pairs.
 
     The widest wins because the world is drawn with the widest matrix on the
     card: viewmodel and scope-render passes narrow the lens and keep the camera,
-    so they always look like a *tighter* version of the real thing. When every
-    candidate is below the floor, nothing on the card is the world camera and
-    None is returned rather than a lens that would shrink every box.
+    so they always look like a *tighter* version of the real thing.
+
+    The floor is what rejects them when nothing wider is on the card: a 17.5
+    degree lens turned thirteen bodies into zero boxes. The ceiling is the other
+    end - no lens CS2 draws the world with is wider than this, so anything past
+    it is a coincidental arrangement of floats, not a camera.
     """
     best = None
     for tans in options:
         if not tans:
             continue
         hfov = 2.0 * math.degrees(math.atan(tans[0]))
-        if hfov < floor:
+        if hfov < floor or hfov > ceiling:
             continue
         if best is None or tans[0] > best[0]:
             best = tans

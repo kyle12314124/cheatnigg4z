@@ -358,14 +358,16 @@ def run_fov(game: Game):
 
 
 def run_findmatrix(game: Game, cfg=None):
-    """Scan the module for the view-projection matrix, and keep the one that
-    proves itself.
+    """Scan the rendering modules for the view-projection matrix, and keep the
+    one that proves itself.
 
-    This is the answer to a stale `dwViewMatrix` anchor: the matrix is in the
-    module either way, so find it by shape instead of by a number that a patch
-    invalidated. Writes the winner to `plate.ini` as `esp.vmatrix`."""
-    print(f"scanning client.dll - {game.p.client_size / 1048576:.1f} MB, "
-          f"this takes a few seconds\n")
+    This is the answer to a stale `dwViewMatrix` anchor: the matrix is in one of
+    the modules either way, so find it by shape instead of by a number that a
+    patch invalidated. Writes the winner to `plate.ini` as `esp.vmatrix` when it
+    lives in client.dll."""
+    print(f"scanning for the view matrix across "
+          f"{', '.join(name for name, _b, _s in game.scan_targets()) or 'no modules'}"
+          f"\n")
     t0 = time.monotonic()
     hits = game.find_matrix()
     took = time.monotonic() - t0
@@ -374,14 +376,19 @@ def run_findmatrix(game: Game, cfg=None):
               f"module is not readable in one piece on this build.")
         return 1
     print(f"  {len(hits)} candidate(s) in {took:.1f}s\n")
-    print(f"  {'offset':<12} {'flip':<6} {'hfov':>7}  camera")
-    for off, flip, m in hits:
+
+    def where(addr):
+        return (f"client.dll+0x{addr - game.p.client:X}"
+                if game.p.in_module(addr) else f"0x{addr:X} other module")
+
+    print(f"  {'location':<22} {'flip':<6} {'hfov':>7}  camera")
+    for addr, flip, m in hits:
         cam = camera_from_matrix(m, flip)
-        tans = tans_from_matrix(m, flip)
+        tans = tans_from_matrix(m, flip) or tans_from_matrix(m, True)
         hfov = 2.0 * math.degrees(math.atan(tans[0])) if tans else 0.0
         eye = (f"eye {cam[0][0]:7.0f} {cam[0][1]:7.0f} {cam[0][2]:6.0f}"
                if cam else "projection only - fov without a camera")
-        print(f"  0x{off:<10X} {str(flip):<6} {hfov:6.1f}  {eye}")
+        print(f"  {where(addr):<22} {str(flip):<6} {hfov:6.1f}  {eye}")
 
     # A scan hit is not a verdict. Re-read it half a second later and print the
     # two facts that decide it: did the bytes stay a matrix, and how far is the
@@ -390,11 +397,11 @@ def run_findmatrix(game: Game, cfg=None):
     time.sleep(0.5)
     me, _team = game.local_player()
     pawn_eye = game.eye_position(me) if me else None
-    print(f"  {'offset':<12} {'still':<8} {'hfov':>7}  gap to our eye")
-    for off, flip, _m in hits:
-        raw = game.p.read(game.p.client + off, 64)
+    print(f"  {'location':<22} {'still':<8} {'hfov':>7}  gap to our eye")
+    for addr, flip, _m in hits:
+        raw = game.p.read(addr, 64)
         if not raw:
-            print(f"  0x{off:<10X} {'unreadable':<8}")
+            print(f"  {where(addr):<22} {'unreadable':<8}")
             continue
         m = struct.unpack("<16f", raw)
         tans = tans_from_matrix(m, flip) or tans_from_matrix(m, not flip)
@@ -402,19 +409,22 @@ def run_findmatrix(game: Game, cfg=None):
         hfov = 2.0 * math.degrees(math.atan(tans[0])) if tans else 0.0
         gap = (f"{dist3(cam[0], pawn_eye):.0f}u" if cam and pawn_eye
                else ("-" if cam else "no camera"))
-        print(f"  0x{off:<10X} {'yes' if tans else 'NO':<8} {hfov:6.1f}  {gap}")
+        print(f"  {where(addr):<22} {'yes' if tans else 'NO':<8} {hfov:6.1f}  "
+              f"{gap}")
     print("    'NO' means the bytes there are not a matrix any more - something "
           "else writes\n    that page, so the hit was transient and the overlay "
           "should rescan.")
 
-    off, flip, _m = hits[0]
-    print(f"\n  best: 0x{off:X}{' (transposed)' if flip else ''}")
-    if cfg is not None:
-        cfg.vmatrix = float(off)
+    addr, flip, _m = hits[0]
+    tans = tans_from_matrix(_m, flip) or tans_from_matrix(_m, True)
+    print(f"\n  best: {where(addr)}{' (transposed)' if flip else ''}   hfov "
+          f"{2.0 * math.degrees(math.atan(tans[0])):.1f} deg")
+    if cfg is not None and game.p.in_module(addr):
+        cfg.vmatrix = float(addr - game.p.client)
         cfg.save()
-        print(f"  written to plate.ini as esp.vmatrix={off}")
+        print(f"  written to plate.ini as esp.vmatrix={int(cfg.vmatrix)}")
     else:
-        print(f"  add it to plate.ini as esp.vmatrix={off}")
+        print("  the overlay re-finds this itself on the next run.")
     return 0
 
 
@@ -781,16 +791,21 @@ def run_selftest() -> int:
     check(not matrix_window_ok(buf, 0), "the scan ignores zeros", "")
     check(dedupe_windows([16, 17, 40]) == [16, 40],
           "a matrix read out of phase is not reported twice",
-          str(dedupe_windows([16, 40])))
+          str(dedupe_windows([16, 17, 40])))
     # The scan's shortlist outranks a single stored offset: a hit can stop
     # being a matrix a second later, and one dead number must not be the only
-    # thing the overlay has.
+    # thing the overlay has. Entries are absolute addresses now, because a hit
+    # can live in engine2.dll as easily as in client.dll.
+    class _P:                     # just enough Proc for the offset arithmetic
+        client = 0x1000
+
     probe = Game.__new__(Game)
+    probe.p = _P()
     probe.vmatrix, probe.vmatrix_list = 0x100, []
-    check(Game._found_offsets(probe) == [(0x100, False)],
+    check(Game._found_offsets(probe) == [(0x1100, False)],
           "a stored offset is used when there is no shortlist", "")
-    probe.vmatrix_list = [(0x200, True)]
-    check(Game._found_offsets(probe) == [(0x200, True)],
+    probe.vmatrix_list = [(0x200000, True)]
+    check(Game._found_offsets(probe) == [(0x200000, True)],
           "the scan's shortlist outranks a single offset", "")
     probe.vmatrix, probe.vmatrix_list = 0, []
     check(Game._found_offsets(probe) == [],
@@ -811,6 +826,9 @@ def run_selftest() -> int:
     check(pick_lens([(0.154, 0.115)]) is None,
           "a lens narrower than any world camera is refused",
           f"{2.0 * math.degrees(math.atan(0.154)):.1f} deg")
+    check(pick_lens([(4.0, 3.0), (1.3333, 1.0)])[0] == 1.3333,
+          "a lens wider than any world camera is refused",
+          f"{2.0 * math.degrees(math.atan(4.0)):.1f} deg")
     check(abs(ang_delta((0.0, 10.0, 0.0), (0.0, 40.0, 0.0)) - 30.0) < 1e-6,
           "two view angles compare as an angle", "30.0 deg")
 

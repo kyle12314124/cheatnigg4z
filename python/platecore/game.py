@@ -27,7 +27,7 @@ from .mathx import (CHUNK_COUNT, PITCH_CANDIDATES, ang_delta,
                     matrix_window_layout, norm_deg, pick_lens, plausible,
                     project, project_matrix, project_tans, tans_from_matrix)
 from .offsets import Offsets
-from .proc import Proc
+from .proc import Proc, find_module, list_modules
 
 # Bone indices as this build orders them: pelvis, spine chain, legs 17-22.
 PELVIS, SPINE1, SPINE2, SPINE3, NECK, HEAD = 0, 2, 3, 4, 5, 6
@@ -884,7 +884,8 @@ class Game:
         if self.punch_mode == PUNCH_SEPARATE:
             return "+punch, forced"
         if self.punch_cal.samples < PunchCal.MIN_SAMPLES:
-            return f"auto, {self.punch_cal.samples} sample(s)"
+            return "+punch (auto, no spray seen)" if self.punch_cal.mode == \
+                PUNCH_SEPARATE else "in (auto, no spray seen)"
         return "in" if self.punch_cal.mode == PUNCH_INCLUDED else "+punch"
 
     def _found_offsets(self):
@@ -897,7 +898,7 @@ class Game:
         if self.vmatrix_list:
             return list(self.vmatrix_list)
         if self.vmatrix:
-            return [(int(self.vmatrix), False)]
+            return [(self.p.client + int(self.vmatrix), False)]
         return []
 
     def _matrix_candidates(self):
@@ -915,7 +916,7 @@ class Game:
         scanning (a shortlist, not a single guess), the `offsets.cfg` anchors
         inline, and those anchors as a pointer."""
         for off, _flip in self._found_offsets():
-            addr = self.p.client + int(off)
+            addr = int(off)
             raw = self.p.read(addr, 64)
             if raw:
                 m = struct.unpack("<16f", raw)
@@ -939,24 +940,45 @@ class Game:
                         if not any(v != v for v in m) and any(m):
                             yield name, target, m
 
-    def scan_module_floats(self, chunk: int = 4 << 20):
-        """(float index, floats) for each readable slice of the module.
+    def scan_module_floats(self, base: int = 0, size: int = 0,
+                           chunk: int = 4 << 20):
+        """(float index, floats) for each readable slice of a module.
 
         A single read of the whole module cannot work: `read()` refuses anything
-        over 16 MB, and one unmapped page anywhere in a 41 MB range fails the
-        whole call. That is why the first version of the scanner silently found
-        nothing on every build. Slices overlap by fifteen floats so a matrix
-        lying across a boundary is still seen whole."""
+        over 16 MB, and one unmapped page anywhere in a range fails the whole
+        call. Slices overlap by fifteen floats so a matrix lying across a
+        boundary is still seen whole."""
+        base = base or self.p.client
+        size = size or self.p.client_size
         step = chunk - 60
         off = 0
-        while off < self.p.client_size:
-            want = min(chunk, self.p.client_size - off)
-            raw = self.p.read(self.p.client + off, want)
+        while off < size:
+            want = min(chunk, size - off)
+            raw = self.p.read(base + off, want)
             if raw:
                 f = array.array("f")
                 f.frombytes(raw[: len(raw) // 4 * 4])
                 yield off // 4, f
             off += step
+
+    def scan_targets(self):
+        """[(name, base, size)] for the modules worth scanning, best first.
+
+        The matrix is a renderer structure, so `client.dll` first (that is where
+        `dwViewMatrix` normally lives), then the rendering modules, then nothing.
+        Scanning every module in the process would take half a minute and find
+        the same thing."""
+        try:
+            mods = list_modules(self.p.pid)
+        except Exception:
+            mods = []
+        wanted = ("client.dll", "engine2.dll", "scenesystem.dll",
+                  "materialsystem2.dll", "rendersystemdx11.dll")
+        by_name = {name.lower(): (name, base, size) for name, base, size in mods}
+        out = [by_name[w] for w in wanted if w in by_name]
+        if not out and mods:
+            out = mods[:3]
+        return out
 
     def find_matrix(self, deep: bool = False, limit: int = 8):
         """Scan client.dll for the live view-projection matrix.
@@ -974,14 +996,13 @@ class Game:
         Returns (module_offset, flip, matrix), best first."""
         def snapshot():
             found = {}
-            for base, f in self.scan_module_floats():
-                step = 1 if deep else 4
-                for i in range(0, len(f) - 16, step):
-                    got = matrix_window_layout(f, i)
-                    if got is not None:
-                        found[base + i] = got
-                # A matrix is essentially always 16-byte aligned, so step 4
-                # covers every alignment in one pass; `deep` walks each float.
+            for name, base, size in self.scan_targets():
+                for foff, f in self.scan_module_floats(base, size):
+                    step = 1 if deep else 4
+                    for i in range(0, len(f) - 16, step):
+                        got = matrix_window_layout(f, i)
+                        if got is not None:
+                            found[(base, foff + i)] = got
             return found
 
         first = snapshot()
@@ -992,8 +1013,8 @@ class Game:
         pawn_eye, _origin = self._pawn_probe()
         rays = self._probe_rays()
         scored = []
-        for idx, (m, flip) in first.items():
-            again = second.get(idx)
+        for (base, idx), (m, flip) in first.items():
+            again = second.get((base, idx))
             moved = again is not None and any(
                 abs(a - b) > 1e-4 for a, b in zip(m, again[0]))
             # the second snapshot's values win when both agree on the shape
@@ -1011,23 +1032,26 @@ class Game:
                 rank = 0 if tier == "strong" else 2
             if not moved:
                 rank += 1             # static lookalike; still usable, lower
-            scored.append((rank, idx * 4, flip2, m2))
-        scored.sort(key=lambda row: row[0])
+            # Among equally proven candidates the widest lens wins: that is the
+            # matrix the world is drawn with, and it is the one the field of view
+            # has to come from.
+            tans = tans_from_matrix(m2, flip2) or (0.0, 0.0)
+            scored.append((rank, -tans[0], base + idx * 4, flip2, m2))
+        scored.sort(key=lambda row: row[:2])
         out, seen = [], []
-        for rank, byte_off, flip, m in scored:
-            if any(abs(byte_off - k) < 64 for k in seen):
+        for _rank, _w, addr, flip, m in scored:
+            if any(abs(addr - k) < 64 for k in seen):
                 continue          # the same matrix read out of phase
-            seen.append(byte_off)
-            out.append((byte_off, flip, m))
+            seen.append(addr)
+            out.append((addr, flip, m))
         return out[:limit]
 
     def start_matrix_scan(self):
-        """Look for the matrix in the background, when nothing else is the camera.
+        """Look for the view-projection matrix in the background.
 
-        Two seconds of scanning does not belong on the render thread, and it is
-        only worth doing when nothing in `offsets.cfg` is the live camera. The
-        whole ranked shortlist is kept, not just the winner: a scan hit can stop
-        being a matrix a second later, and having the runner-up on hand means the
+        Two seconds of scanning does not belong on the render thread. The whole
+        ranked shortlist is kept, not just the winner: a scan hit can stop being
+        a matrix a second later, and having the runner-up on hand means the
         overlay never has to go a whole scan without a lens."""
         if self._scan_thread is not None and self._scan_thread.is_alive():
             return
@@ -1041,8 +1065,11 @@ class Game:
             except Exception:
                 hits = []
             if hits:
-                self.vmatrix_list = [(off, flip) for off, flip, _m in hits]
-                self.vmatrix = hits[0][0]
+                self.vmatrix_list = [(addr, flip) for addr, flip, _m in hits]
+                # only an offset inside client.dll can be persisted; a hit in
+                # another module moves with that module's load address
+                self.vmatrix = (hits[0][0] - self.p.client
+                                if self.p.in_module(hits[0][0]) else 0)
                 with self.lock:
                     self._layout = None
                     self._vp = None
@@ -1059,6 +1086,19 @@ class Game:
 
         self._scan_thread = threading.Thread(target=work, daemon=True)
         self._scan_thread.start()
+
+    def ensure_scan(self):
+        """Start the module scan, or re-run it once its offsets go stale.
+
+        This has to live on the *lens* path, not the camera path. With
+        `esp.matrix_cam` off - the default - `view_proj()` returns before it ever
+        touches `_view_layout()`, so the scan was never started: the panel said
+        `scan idle` forever, the lens never left the fallback constant, and the
+        one thing the matrix is now trusted for never arrived."""
+        if not self._scan_done:
+            self.start_matrix_scan()
+        else:
+            self.maybe_rescan()
 
     def scan_state(self) -> str:
         """Scan progress, short enough for a panel cell: `scan found 0x2247D90`
@@ -1483,6 +1523,11 @@ class Game:
             hit = self._tans
             if hit and now - hit[0] < 0.05:
                 return hit[1]
+        # The lens is the whole point of the matrix now, so the scan that finds
+        # it starts here rather than from the camera path - which, with the
+        # matrix camera off, never runs at all.
+        if not self._scan_done:
+            self.ensure_scan()
         if self.fov_override > 1.0:
             # A manual lens, for a build where no matrix validates. The vertical
             # angle keeps the engine's Hor+ ratio so the overlay is not stretched.
@@ -1509,7 +1554,7 @@ class Game:
         if tans is None:
             tans = (1.0 / 0.75, 0.75)      # 106 deg horizontal at 16:9
             src = "fallback constant"
-            self.maybe_rescan()
+            self.ensure_scan()
         self._fov_src = src
         with self.lock:
             self._tans = (now, tans)

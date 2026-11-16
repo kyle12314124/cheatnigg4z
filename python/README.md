@@ -130,7 +130,7 @@ Fields marked `*` need an optional offset from your own build — see below.
 | bones | the skeleton pointer is found by shape (pelvis on the origin, head 40–120 units up), then a 0x20-stride array |
 | camera | `view_camera()` — the eye and the eye angle of **our own pawn**, plus the recoil punch. That is the only camera this overlay draws from by default: it is the one that can be verified, and a matrix that is not ours cannot move a box out of place. `esp.matrix_cam` hands the camera to the matrix as well, which is what follows your spectate view after you die |
 | matrix proof | two rays along **our own** eye angle: one 500 units straight ahead, which must land near the centre column, and one 120 units to the right of it, which must land somewhere else. That second ray is what tells a real lens from a collapsed one — a bogus matrix puts every bone on the same pixel and the whole overlay becomes a dot at the crosshair. Field-of-view independent, so it passes through a scope. The chosen matrix is **re-proved every frame**; one that fails is blacklisted for five seconds and the overlay draws from our own pawn instead |
-| fallback finder | if no offset in `offsets.cfg` is the live camera, the overlay **scans client.dll in readable slices**: unit-length third row, orthogonal first two rows, a 20–160° lens, both storage orders — then takes a **second snapshot 120 ms later**, because a live matrix follows the camera and a constant table does not. `--findmatrix` runs the same scan and writes `esp.vmatrix`. A projection-only matrix is kept too: no camera in it, but it carries the field of view |
+| fallback finder | if no offset in `offsets.cfg` is the live camera, the overlay **scans `client.dll` and the rendering modules** (`engine2.dll`, `scenesystem.dll`, `materialsystem2.dll`, `rendersystemdx11.dll`) in readable slices: unit-length third row, orthogonal first two rows, a 20–160° lens, both storage orders — then takes a **second snapshot 120 ms later**, because a live matrix follows the camera and a constant table does not. `--findmatrix` runs the same scan and writes `esp.vmatrix` |
 | recoil punch | `m_angEyeAngles` is the **un-punched** aim; the frame is drawn from those angles **plus** the punch. So `view_camera()` adds it, and both the boxes and the solver read that one camera — no second place can disagree about the recoil. `PunchCal` watches the deltas while you spray and flips itself to "already in the angles" if that is what your build does. `esp.punch` forces either |
 | field of view | the ratio of the matrix row lengths — `|row3| / |row0|` and `|row3| / |row1|` — is `tan(hfov/2)` and `tan(vfov/2)`. No camera, no validation, no eye read, so scoping is corrected even on a build where the camera cannot be recovered. `esp.fov` overrides it by hand |
 | projection | angle projection from our own pawn, with the **lens taken from the matrix rows**. A wrong matrix can then only be wrong about the zoom, never about where a body is |
@@ -319,10 +319,13 @@ raw 11  aim idx 20 px 12.4  aimable 5  dx +4,-1  dpp 0.0220  drops [dead x1]
    that `esp.on 1` in `plate.ini`.
 8. Boxes right at hip fire but tiny the moment you scope: the field of view is
    coming from the fallback constant, so the overlay is drawing with the
-   wide-angle lens. F1 &rarr; STATUS reads `fov <source> <tier>`: `fallback
-   constant` means no matrix validated and `matrix none` means none was even
-   found. Run `--findmatrix` in a round; if it finds nothing, set `esp.fov`
-   (106 hip fire, 40 scoped, 15 AWP) and the boxes size correctly immediately.
+   wide-angle lens. F1 &rarr; STATUS reads `fov <source> matrix <state>`:
+   `fallback constant` means no lens was found. The scan starts on its own and
+   walks `client.dll` plus the rendering modules — `scan` should read
+   `scanning`, then `found N`. If it reads `no match`, the matrix is not a plain
+   float array on your build: run `python plate.py --findmatrix` and send the
+   output, and meanwhile set `esp.fov` (106 hip fire, 40 scoped, 15 AWP) which
+   fixes the boxes immediately.
 9. Boxes drawn from your own corpse after you die: `--fov` prints the distance
    between the recovered camera and your pawn's eye — while spectating it should
    be large, and the boxes should follow the spectated view.

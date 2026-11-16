@@ -47,6 +47,7 @@ class DemoGame:
         self.ctrls = []
         self.raw_client = 4
         self.names = {}
+        self.matrix_camera = False
 
     @property
     def pitch_in_use(self) -> int:
