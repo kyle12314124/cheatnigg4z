@@ -241,6 +241,35 @@ def tans_from_matrix(m, flip: bool = False):
     return (th, tv)
 
 
+def matrix_window_ok(f, i: int) -> bool:
+    """Cheap shape test for a view-projection matrix starting at float index i.
+
+    Deliberately arithmetic only - no reads, no camera - so it can run over ten
+    million windows of a module in a few seconds:
+
+    * the third row is the view normal, so unit length;
+    * the first two rows are the right and up vectors over the half-angle
+      tangents, so neither is degenerate and neither is parallel to the third;
+    * the row lengths imply a lens between 20 and 160 degrees.
+
+    That is narrow enough to leave a handful of candidates in a whole DLL."""
+    if i < 0 or i + 16 > len(f):
+        return False
+    z = f[i + 12] * f[i + 12] + f[i + 13] * f[i + 13] + f[i + 14] * f[i + 14]
+    if not 0.81 <= z <= 1.21:
+        return False
+    a = f[i] * f[i] + f[i + 1] * f[i + 1] + f[i + 2] * f[i + 2]
+    if not 1e-6 <= a <= 400.0:
+        return False
+    b = f[i + 4] * f[i + 4] + f[i + 5] * f[i + 5] + f[i + 6] * f[i + 6]
+    if not 1e-6 <= b <= 400.0:
+        return False
+    dot = (f[i] * f[i + 12] + f[i + 1] * f[i + 13] + f[i + 2] * f[i + 14])
+    if abs(dot) > 0.1 * (a ** 0.5):
+        return False
+    return tans_from_matrix(tuple(f[i:i + 16])) is not None
+
+
 def dist3(a, b) -> float:
     return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 +
                      (a[2] - b[2]) ** 2)

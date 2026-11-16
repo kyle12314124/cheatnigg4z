@@ -46,6 +46,7 @@ python plate.py --demo      synthetic bodies on the real overlay - no game neede
 python plate.py --verify    anchors against the live process, one line each
 python plate.py --anchors   every anchor candidate and which one won
 python plate.py --fov       which matrix is the live camera, and the live field of view
+python plate.py --findmatrix scan client.dll for the view matrix, and keep the winner
 python plate.py --ceiling   how long one read frame actually takes
 python plate.py --scan      raw entity-list walk, chunk by chunk
 python plate.py --why       every candidate with the reason it was dropped
@@ -99,8 +100,13 @@ all.
 **Radar** — circular, rotates with the view or stays north-up, one dot per body,
 placed in any corner (`radar.*`).
 
-**Aimbot** — head / neck / chest / pelvis, fov circle, smooth, settle, step
-ceiling, lead, humanise, spotted-only, recoil compensation, focus guard.
+**Aim & recoil** — the solver aims from the **same camera the boxes are drawn
+with**. When the view matrix is live that camera already contains the spray
+punch, so nothing is added twice; the correction becomes zero where the box is,
+which is why a spray stops climbing. The matrix is re-read every frame, because
+a 30 ms cache at 144 fps is four frames of stale camera and looks like boxes
+detaching from bodies. Kinematics: head / neck / chest / pelvis, fov circle,
+smooth, settle, step ceiling, lead, humanise, spotted-only.
 
 **Triggerbot** — on-target px, minimum gap, burst count, spotted-only.
 
@@ -124,6 +130,7 @@ Fields marked `*` need an optional offset from your own build — see below.
 | bones | the skeleton pointer is found by shape (pelvis on the origin, head 40–120 units up), then a 0x20-stride array |
 | camera | `view_camera()` — the eye position and angles are **recovered from the view-projection matrix**, not read from our own pawn. Same camera while alive, while scoped, and while dead or spectating, when the view belongs to a corpse or to whoever you are watching |
 | matrix proof | the matrix carries its own camera axes, and our own feet sit directly under our own eye and below it. A candidate that proves both is used outright; one that only recovers a plausible camera and a sane field of view is used anyway rather than leaving the overlay with nothing. Once chosen it stands for the life of the process, so death changes nothing |
+| fallback finder | if no offset in `offsets.cfg` is the live camera, the overlay **scans client.dll for it in the background**: unit-length third row, orthogonal first two rows, a 20–160° lens, a plausible eye — then ranks survivors by whether our own feet project below the crosshair. `--findmatrix` runs the same scan and writes `esp.vmatrix` |
 | field of view | the ratio of the matrix row lengths — `|row3| / |row0|` and `|row3| / |row1|` — is `tan(hfov/2)` and `tan(vfov/2)`. No camera, no validation, no eye read, so scoping is corrected even on a build where the camera cannot be recovered. `esp.fov` overrides it by hand |
 | projection | through that matrix — the one the frame was drawn with, so scope zoom, viewmodel scale and recoil are exact by construction. Falls back to the angle projection only when no candidate proves itself |
 

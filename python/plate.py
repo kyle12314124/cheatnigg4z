@@ -34,6 +34,8 @@ import struct
 import sys
 import time
 
+from array import array
+
 from platecore import __version__
 from platecore.aim import Aim, aim_counts, aim_point_for, humanise, lead_point
 from platecore.config import BY_ATTR, FIELDS, Config
@@ -42,8 +44,8 @@ from platecore.esp import Renderer
 from platecore.game import AIM_BONES, BODY_BONES, Game
 from platecore.mathx import (CHUNK_COUNT, PITCH_CANDIDATES, angles_to,
                              camera_from_matrix, clamp, dist3, health_colour,
-                             matrix_axes, norm_deg, pitch_for, plausible,
-                             project, project_matrix, project_tans,
+                             matrix_axes, matrix_window_ok, norm_deg, pitch_for,
+                             plausible, project, project_matrix, project_tans,
                              tans_from_matrix)
 from platecore.offsets import Offsets
 from platecore.proc import Proc, find_game_window, focus_window, key_down
@@ -340,6 +342,42 @@ def run_fov(game: Game):
     return 0
 
 
+def run_findmatrix(game: Game, cfg=None):
+    """Scan the module for the view-projection matrix, and keep the one that
+    proves itself.
+
+    This is the answer to a stale `dwViewMatrix` anchor: the matrix is in the
+    module either way, so find it by shape instead of by a number that a patch
+    invalidated. Writes the winner to `plate.ini` as `esp.vmatrix`."""
+    print(f"scanning client.dll - {game.p.client_size / 1048576:.1f} MB, "
+          f"this takes a few seconds\n")
+    t0 = time.monotonic()
+    hits = game.find_matrix()
+    took = time.monotonic() - t0
+    if not hits:
+        print(f"  nothing matched in {took:.1f}s. no matrix-shaped rows, or the "
+              f"module is not readable in one piece on this build.")
+        return 1
+    print(f"  {len(hits)} candidate(s) in {took:.1f}s\n")
+    print(f"  {'offset':<12} {'flip':<6} {'hfov':>7}  eye")
+    for off, flip, m in hits:
+        cam = camera_from_matrix(m, flip)
+        tans = tans_from_matrix(m, flip)
+        hfov = 2.0 * math.degrees(math.atan(tans[0])) if tans else 0.0
+        eye = (f"{cam[0][0]:7.0f} {cam[0][1]:7.0f} {cam[0][2]:6.0f}"
+               if cam else "-")
+        print(f"  0x{off:<10X} {str(flip):<6} {hfov:6.1f}  {eye}")
+    off, flip, _m = hits[0]
+    print(f"\n  best: 0x{off:X}{' (transposed)' if flip else ''}")
+    if cfg is not None:
+        cfg.vmatrix = float(off)
+        cfg.save()
+        print(f"  written to plate.ini as esp.vmatrix={off}")
+    else:
+        print(f"  add it to plate.ini as esp.vmatrix={off}")
+    return 0
+
+
 def run_ceiling(game: Game):
     """How long one frame actually takes. Measure before optimising."""
     me, team = game.local_player()
@@ -412,6 +450,17 @@ def run_selftest() -> int:
 
     dxc, dyc, _, _ = aim_counts(eye0, (0.0, -45.0, 0.0), right_pt, 0.022)
     check(abs(dxc) < 1e-6 and abs(dyc) < 1e-6, "aim on target is a no-op", "")
+
+    # Recoil has to be solved from the punched view, not the raw eye angle. If
+    # the two disagree the correction is off by exactly the punch every frame,
+    # which is the crosshair chasing the box instead of landing on it.
+    raw = aim_counts(eye0, ang0, (10.0, 2.0, 0.0), 0.022, max_step=10000.0)
+    punched = aim_counts(eye0, (ang0[0] - 3.0, ang0[1] + 1.5, 0.0),
+                         (10.0, 2.0, 0.0), 0.022, max_step=10000.0)
+    check(abs(abs(raw[0]) - abs(punched[0]) - 1.5 / 0.022) < 2.0,
+          "the punched view removes exactly the recoil",
+          f"raw {raw[0]:+.0f} punched {punched[0]:+.0f} "
+          f"= {1.5 / 0.022:.0f} counts")
     dxbig, _, _, _ = aim_counts(eye0, ang0, right_pt, 0.022, max_step=90.0)
     check(abs(dxbig) <= 90.0 + 1e-9, "aim step ceiling holds", f"dx {dxbig:.0f}")
     dx45, _, _, _ = aim_counts(eye0, ang0, (10.0, -10.0, 0.0), 0.022,
@@ -636,6 +685,18 @@ def run_selftest() -> int:
     check(tans_from_matrix([0.0] * 16) is None,
           "a dead matrix gives no fov", "")
 
+    # The scan that finds the matrix by shape. Driven over a float buffer with
+    # the real matrix buried in it, because "it scanned 41 MB and found nothing"
+    # is indistinguishable from "the test is broken" without this.
+    buf = array("f", [0.0] * 64)
+    for k, v in enumerate(moved):
+        buf[16 + k] = v
+    check(matrix_window_ok(buf, 16), "the scan finds a real matrix", "")
+    check(not matrix_window_ok(buf, 0), "the scan ignores zeros", "")
+    check(not matrix_window_ok(buf, 17), "the scan ignores a shifted window", "")
+    noise = array("f", [0.5] * 64)
+    check(not matrix_window_ok(noise, 0), "the scan ignores noise", "")
+
     # bind capture: the parts that can be checked without a keyboard
     from platecore.ui import MOUSE_KEYS, RESERVED_KEYS, scan_order
     order = scan_order()
@@ -812,6 +873,7 @@ def run_overlay(cfg: Config, game):
             else:
                 overlay.clear()
             game.fov_override = float(cfg.fov_override)
+            game.vmatrix = int(cfg.vmatrix)
             if getattr(game, "pawn_locked", False) and game.pitch \
                     and int(cfg.ent_pitch) != game.pitch:
                 cfg.ent_pitch = float(game.pitch)     # remember it for next run
@@ -840,6 +902,7 @@ MODES = {
     "--verify": "anchors against the live process, one line each",
     "--anchors": "every anchor candidate and which one won",
     "--fov": "which matrix is the live camera, and the live field of view",
+    "--findmatrix": "scan client.dll for the view matrix, and keep the winner",
     "--ceiling": "how long one read frame actually takes",
     "--scan": "raw entity-list walk, chunk by chunk",
     "--why": "every candidate with the reason it was dropped",
@@ -894,6 +957,8 @@ def main(argv):
             return run_anchors(game)
         if "--fov" in argv:
             return run_fov(game)
+        if "--findmatrix" in argv:
+            return run_findmatrix(game, cfg)
         if "--ceiling" in argv:
             return run_ceiling(game)
         if "--verify" in argv:

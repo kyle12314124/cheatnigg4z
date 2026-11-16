@@ -242,14 +242,19 @@ class Aim:
         if self.sent_ang is not None and ang == self.sent_ang:
             return
 
-        # Recoil compensation: the bullet leaves along (view angle + punch), so
-        # solving against that sum is what makes a spray land on the body
-        # instead of climbing over the head.
-        solve_ang = ang
-        if cfg.aim_rcs:
+        # The solver has to aim from the same camera the boxes are drawn with.
+        # The view matrix already contains the recoil punch, so adding it again
+        # would double it - which is exactly what a spray looked like: boxes
+        # tracking the true view, and the aim chasing them from a camera that
+        # was a whole punch behind.
+        if self.g.view_proj() is not None:
+            solve_ang = view[1]
+        elif cfg.aim_rcs:
             punch = self.g.read_punch(me)
-            if punch:
-                solve_ang = (ang[0] + punch[0], ang[1] + punch[1], 0.0)
+            solve_ang = ((ang[0] + punch[0], ang[1] + punch[1], 0.0)
+                         if punch else ang)
+        else:
+            solve_ang = ang
 
         dpp = self.dpp or max(0.0005, cfg.sens * cfg.m_yaw)
         dx, dy, d_yaw, d_pitch = aim_counts(eye, solve_ang, target, dpp,

@@ -63,6 +63,7 @@ class Renderer:
         self.last_frame = stamp
         ov.clear()
         self.drawn = self.visible = 0
+        g.frame_start()          # fresh camera for this frame, recoil included
 
         me, team = g.local_player()
         if not me:

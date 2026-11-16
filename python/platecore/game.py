@@ -16,14 +16,15 @@ candidate pitch on how many plausible bodies it yields.
 
 from __future__ import annotations
 
+import array
 import math
 import struct
 import threading
 import time
 
 from .mathx import (CHUNK_COUNT, PITCH_CANDIDATES, camera_from_matrix, dist3,
-                    matrix_axes, plausible, project, project_matrix,
-                    project_tans, tans_from_matrix)
+                    matrix_axes, matrix_window_ok, plausible, project,
+                    project_matrix, project_tans, tans_from_matrix)
 from .offsets import Offsets
 from .proc import Proc
 
@@ -129,6 +130,9 @@ class Game:
         self._fov_src = "not read yet"
         self._layout_tier = "none"
         self.fov_override = 0.0     # esp.fov; 0 means "read it from the matrix"
+        self.vmatrix = 0            # esp.vmatrix; an offset the scan proved
+        self._scan_thread = None
+        self._scan_done = False
 
     # -- anchors ----------------------------------------------------------
 
@@ -754,9 +758,17 @@ class Game:
         wrong one, so the decision is made by testing it further down, not by
         inspecting numbers here. Only NaN and all-zero reads are refused.
 
-        Both storage shapes are offered: inline (the usual case for
-        `dwViewMatrix`) and as a pointer to the matrix, which costs one extra
-        read and covers a build that moved it into the game systems."""
+        Three sources, in order: a matrix this process already found by scanning
+        the module, the `offsets.cfg` anchors, and those anchors read as a
+        pointer rather than inline. Scoping does not have to depend on an offset
+        being right if the scan can find the matrix itself."""
+        if self.vmatrix:
+            off = int(self.vmatrix)
+            raw = self.p.read(self.p.client + off, 64)
+            if raw:
+                m = struct.unpack("<16f", raw)
+                if not any(v != v for v in m) and any(m):
+                    yield "found", off, m
         for name in MATRIX_SOURCES:
             for off in self.off.candidates(name):
                 raw = self.p.read(self.p.client + off, 64)
@@ -771,6 +783,83 @@ class Game:
                         m = struct.unpack("<16f", raw)
                         if not any(v != v for v in m) and any(m):
                             yield name, target, m
+
+    def find_matrix(self, deep: bool = False, limit: int = 8):
+        """Scan client.dll for the live view-projection matrix.
+
+        This exists because an offset can be wrong while the matrix is right
+        there in the module, and rebuilding around a bad number is a waste of a
+        session. The signature is narrow enough to be decisive:
+
+        * the third row is the view normal, so it is unit length;
+        * the first two rows are orthogonal to it and to each other;
+        * the recovered lens lands between 20 and 160 degrees horizontal;
+        * the recovered camera is a plausible world position.
+
+        Survivors are then ranked by the same test the anchors get: our own feet
+        must project below the crosshair.
+
+        Alignment 16 first, then every 4 bytes if that finds nothing - a matrix
+        is essentially always 16-byte aligned, and the second pass costs four
+        times as much."""
+        raw = self.p.read(self.p.client, self.p.client_size)
+        if not raw:
+            return []
+        floats = array.array("f")
+        floats.frombytes(raw[: len(raw) // 4 * 4])
+        n = len(floats)
+        step = 1 if deep else 4
+        # The unit-length row-3 check is four in five of the rejections, so it
+        # runs inline over every window and the full shape test only sees the
+        # survivors. Ten million windows then cost a second instead of a minute.
+        hits = []
+        for i in range(0, n - 16, step):
+            x, y, z = floats[i + 12], floats[i + 13], floats[i + 14]
+            if 0.81 <= x * x + y * y + z * z <= 1.21 \
+                    and matrix_window_ok(floats, i):
+                hits.append((i, tuple(floats[i:i + 16])))
+        pawn_eye, pawn_origin = self._pawn_probe()
+        scored = []
+        for off, m in hits:
+            for flip in (False, True):
+                tier, _reasons = self._candidate_verdict(m, flip, pawn_eye,
+                                                         pawn_origin)
+                if tier == "strong":
+                    scored.append((0, off, flip, m))
+                    break
+                if tier == "weak":
+                    scored.append((1, off, flip, m))
+                    break
+        scored.sort(key=lambda row: row[0])
+        return [(off, flip, m) for _t, off, flip, m in scored[:limit]]
+
+    def start_matrix_scan(self):
+        """Look for the matrix in the background, once, when the anchors fail.
+
+        Ten to thirty seconds of scanning is not something to do on the render
+        thread, and it is only worth doing when nothing in `offsets.cfg` is the
+        live camera. When it finds one the next frame uses it."""
+        if self._scan_thread is not None and self._scan_thread.is_alive():
+            return
+        if self._scan_done:
+            return
+
+        def work():
+            try:
+                hits = self.find_matrix()
+            except Exception:
+                hits = []
+            if hits:
+                off, flip, _m = hits[0]
+                self.vmatrix = off
+                with self.lock:
+                    self._layout = None
+                    self._vp = None
+                    self._cam = None
+            self._scan_done = True
+
+        self._scan_thread = threading.Thread(target=work, daemon=True)
+        self._scan_thread.start()
 
     def _candidate_verdict(self, m, flip, pawn_eye, pawn_origin):
         """(tier, reasons) for one candidate matrix.
@@ -862,6 +951,8 @@ class Game:
                 break
         if found is None and weak:
             found, tier_used = weak, "weak"
+        if found is None and not self._scan_done:
+            self.start_matrix_scan()
         with self.lock:
             self._layout = (now, found)
             self._layout_tier = tier_used or "none"
@@ -894,7 +985,7 @@ class Game:
         now = time.monotonic()
         with self.lock:
             hit = self._vp
-            if hit and now - hit[0] < 0.03:
+            if hit and now - hit[0] < 0.004:
                 return hit[1]
         vp = None
         layout = self._view_layout()
@@ -909,6 +1000,19 @@ class Game:
             self._vp = (now, vp)
         return vp
 
+    def frame_start(self):
+        """Drop the per-frame caches at the top of a draw.
+
+        The view matrix moves with the recoil, and at 144 fps a 30 ms cache is
+        four frames of stale camera - which reads as boxes detaching from the
+        bodies and climbing with the spray, and then as an aimbot chasing its
+        own overlay. The renderer asks for the camera once per frame, so it gets
+        a fresh one every frame."""
+        with self.lock:
+            self._vp = None
+            self._cam = None
+            self._tans = None
+
     def view_camera(self):
         """(eye, (pitch, yaw)) for the camera the frame was drawn with.
 
@@ -917,12 +1021,12 @@ class Game:
         when the camera belongs to a corpse or to whoever we are watching - the
         pawn's eye belonged to the wrong thing entirely.
 
-        Falls back to our own pawn's eye and eye angles, recoil-filtered, when no
-        matrix validates."""
+        Falls back to our own pawn's eye and eye angles, recoil-added, when no
+        matrix validates - the same convention the aim solver assumes."""
         now = time.monotonic()
         with self.lock:
             hit = self._cam
-            if hit and now - hit[0] < 0.03:
+            if hit and now - hit[0] < 0.004:
                 return hit[1]
         cam = None
         vp = self.view_proj()
@@ -930,7 +1034,7 @@ class Game:
             cam = camera_from_matrix(vp[0], vp[1])
         if cam is None:
             me, _team = self.local_player()
-            cam = self.camera(me, 1.0) if me else None
+            cam = self.camera(me, -1.0) if me else None
         with self.lock:
             self._cam = (now, cam)
         return cam

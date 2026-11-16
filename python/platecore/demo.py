@@ -71,6 +71,9 @@ class DemoGame:
     def view_tans(self):
         return (1.0 / 0.75, 0.75)
 
+    def frame_start(self):
+        pass
+
     def view_proj(self):
         return None
 
