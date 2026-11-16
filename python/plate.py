@@ -41,12 +41,13 @@ from platecore.aim import Aim, aim_counts, aim_point_for, humanise, lead_point
 from platecore.config import BY_ATTR, FIELDS, Config
 from platecore.demo import DemoGame
 from platecore.esp import Renderer
-from platecore.game import AIM_BONES, BODY_BONES, Game
+from platecore.game import (AIM_BONES, BODY_BONES, PUNCH_AUTO, PUNCH_INCLUDED,
+                            PUNCH_SEPARATE, Game, PunchCal)
 from platecore.mathx import (CHUNK_COUNT, PITCH_CANDIDATES, angles_to,
-                             camera_from_matrix, clamp, dist3, health_colour,
-                             matrix_axes, matrix_window_ok, norm_deg, pitch_for,
-                             plausible, project, project_matrix, project_tans,
-                             tans_from_matrix)
+                             camera_from_matrix, clamp, dedupe_windows, dist3,
+                             health_colour, matrix_axes, matrix_window_ok,
+                             norm_deg, pitch_for, plausible, project,
+                             project_matrix, project_tans, tans_from_matrix)
 from platecore.offsets import Offsets
 from platecore.proc import Proc, find_game_window, focus_window, key_down
 from platecore.ui import (VK_ESC, VK_F1, VK_F2, VK_X, Menu, Overlay, key_name)
@@ -130,6 +131,12 @@ def run_verify(game: Game):
             print("  [FAIL] view matrix                no candidate is the live "
                   "camera - scoping will shrink the boxes (--fov explains)")
             ok = False
+        print(f"  punch                             {game.punch_trim()}")
+        print(f"  fov source                        {game.fov_source()}  "
+              f"({2.0 * math.degrees(math.atan(game.view_tans()[0])):.1f} deg "
+              f"horizontal)")
+        print(f"  matrix scan                       {game.scan_state()}   "
+              f"faults {game.faults()}")
     return 0 if ok else 1
 
 
@@ -273,23 +280,31 @@ def run_fov(game: Game):
     print("matrix candidates\n")
     rows = game.layout_report()
     if not rows:
-        print("  no matrix offsets in offsets.cfg - add dwViewMatrix")
+        print("  no matrix offsets in offsets.cfg - add dwViewMatrix, or run "
+              "--findmatrix")
     for name, off, flip, cam, tier, reasons in rows:
         where = (f"eye {cam[0][0]:7.0f} {cam[0][1]:7.0f} {cam[0][2]:5.0f}"
                  if cam else "no camera")
         verdict = (tier.upper() if tier else "refused") + (
             "" if not reasons else ": " + "; ".join(reasons))
-        print(f"  {name:<14} 0x{off:<8X} {'T' if flip else ' '} "
+        # module-relative when the candidate is inside client.dll, because that
+        # is the number that goes in offsets.cfg as an anchor
+        label = (f"0x{off - game.p.client:X}" if game.p.in_module(off)
+                 else f"0x{off:X} heap")
+        print(f"  {name:<14} {label:<12} {'T' if flip else ' '} "
               f"{where:<28} {verdict}")
     print(f"\n  field of view source: {game.fov_source()}"
           f"   ({2.0 * math.degrees(math.atan(game.view_tans()[0])):.1f} deg "
           f"horizontal right now)")
+    print(f"  recoil punch: {game.punch_trim()}   matrix scan: "
+          f"{game.scan_state()}   faults: {game.faults()}")
 
     layout = game.view_proj()
     if layout is None:
         print("\n  no candidate is the live camera - drawing with the angle "
-              "fallback,\n  so scoping will still shrink the boxes. add the "
-              "right matrix offset\n  to dwViewProj in offsets.cfg.")
+              "fallback,\n  so scoping will still shrink the boxes. run "
+              "`--findmatrix` to scan\n  the module for the matrix instead of "
+              "trusting the offset.")
         return 1
     _m, flip, name, off = layout
     cam = game.view_camera()
@@ -359,13 +374,13 @@ def run_findmatrix(game: Game, cfg=None):
               f"module is not readable in one piece on this build.")
         return 1
     print(f"  {len(hits)} candidate(s) in {took:.1f}s\n")
-    print(f"  {'offset':<12} {'flip':<6} {'hfov':>7}  eye")
+    print(f"  {'offset':<12} {'flip':<6} {'hfov':>7}  camera")
     for off, flip, m in hits:
         cam = camera_from_matrix(m, flip)
         tans = tans_from_matrix(m, flip)
         hfov = 2.0 * math.degrees(math.atan(tans[0])) if tans else 0.0
-        eye = (f"{cam[0][0]:7.0f} {cam[0][1]:7.0f} {cam[0][2]:6.0f}"
-               if cam else "-")
+        eye = (f"eye {cam[0][0]:7.0f} {cam[0][1]:7.0f} {cam[0][2]:6.0f}"
+               if cam else "projection only - fov without a camera")
         print(f"  0x{off:<10X} {str(flip):<6} {hfov:6.1f}  {eye}")
     off, flip, _m = hits[0]
     print(f"\n  best: 0x{off:X}{' (transposed)' if flip else ''}")
@@ -685,6 +700,52 @@ def run_selftest() -> int:
     check(tans_from_matrix([0.0] * 16) is None,
           "a dead matrix gives no fov", "")
 
+    # The two-ray proof. This is the check that was wrong before and made a
+    # perfectly good matrix read as `none`: it proved the matrix against our own
+    # origin, which sits almost directly under the eye and therefore projects to
+    # the edge of the frustum or behind the camera. Two rays along our own view
+    # are inside the frustum by construction, and the sideways one is what tells
+    # a real lens from a collapsed one - the dot-at-the-crosshair in the
+    # screenshot.
+    rays = ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, -1.0, 0.0))
+    check(not Game._project_proof(None, view_m, False, rays),
+          "a real matrix passes the two-ray proof", "")
+    flat = [0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 1.0 / tv, 0.0,
+            0.0, 0.0, 0.0, 0.0,
+            1.0, 0.0, 0.0, 0.0]
+    why = Game._project_proof(None, flat, False, rays)
+    check(any("collapsed" in r for r in why),
+          "a collapsed lens is named, not drawn", why[0] if why else "-")
+    sideways = [view_m[0], view_m[1], view_m[2], 0.0,
+                view_m[4], view_m[5], view_m[6], 0.0,
+                view_m[8], view_m[9], view_m[10], 0.0,
+                0.0, 0.0, 0.0, 0.0]
+    why = Game._project_proof(None, sideways, False, rays)
+    check(bool(why), "a matrix with no forward is refused", why[0] if why else "-")
+
+    # The punch convention. Two consecutive frames tell the two readings of
+    # m_angEyeAngles apart, and getting it wrong is exactly what made the boxes
+    # climb during a spray: the eye angles do not carry the punch, so drawing
+    # from them alone lifts every box off the body.
+    cal = PunchCal()
+    check(cal.mode == PUNCH_SEPARATE,
+          "the punch is added until a spray says otherwise", cal.name())
+    for k in range(8):
+        cal.feed((0.0, k * 0.5, 0.0), (0.0, k * 0.5, 0.0), now=k * 0.02)
+    check(cal.mode == PUNCH_INCLUDED,
+          "a punch already in the eye angles is recognised", cal.name())
+    cal = PunchCal()
+    for k in range(8):
+        cal.feed((0.0, 5.0, 0.0), (0.0, k * 0.5, 0.0), now=k * 0.02)
+    check(cal.mode == PUNCH_SEPARATE,
+          "a punch outside the eye angles is recognised", cal.name())
+    cal = PunchCal()
+    for k in range(8):
+        cal.feed((0.0, 0.0, 0.0), None, now=k * 0.02)
+    check(cal.mode == PUNCH_SEPARATE and cal.samples == 0,
+          "no spray leaves the punch reading alone", cal.name())
+
     # The scan that finds the matrix by shape. Driven over a float buffer with
     # the real matrix buried in it, because "it scanned 41 MB and found nothing"
     # is indistinguishable from "the test is broken" without this.
@@ -693,7 +754,9 @@ def run_selftest() -> int:
         buf[16 + k] = v
     check(matrix_window_ok(buf, 16), "the scan finds a real matrix", "")
     check(not matrix_window_ok(buf, 0), "the scan ignores zeros", "")
-    check(not matrix_window_ok(buf, 17), "the scan ignores a shifted window", "")
+    check(dedupe_windows([16, 17, 40]) == [16, 40],
+          "a matrix read out of phase is not reported twice",
+          str(dedupe_windows([16, 17, 40])))
     noise = array("f", [0.5] * 64)
     check(not matrix_window_ok(noise, 0), "the scan ignores noise", "")
 
@@ -874,6 +937,10 @@ def run_overlay(cfg: Config, game):
                 overlay.clear()
             game.fov_override = float(cfg.fov_override)
             game.vmatrix = int(cfg.vmatrix)
+            # Recoil off means "do not model the punch at all", which is also the
+            # one convention that cannot make the boxes climb.
+            game.punch_mode = (PUNCH_INCLUDED if not cfg.aim_rcs
+                               else int(cfg.punch))
             if getattr(game, "pawn_locked", False) and game.pitch \
                     and int(cfg.ent_pitch) != game.pitch:
                 cfg.ent_pitch = float(game.pitch)     # remember it for next run

@@ -61,7 +61,7 @@ class DemoGame:
     def local_player(self):
         return 0x1000, 2
 
-    def camera(self, me: int, recoil_scale: float = 1.0):
+    def camera(self, me: int, punch=None):
         t = time.monotonic() - self.t0
         return (0.0, 0.0, 64.0), (0.0, 22.0 * math.sin(t * 0.35), 0.0)
 
@@ -83,9 +83,18 @@ class DemoGame:
     def fov_source(self):
         return "demo"
 
+    def punch_trim(self):
+        return "demo"
+
+    def scan_state(self):
+        return "demo"
+
+    def faults(self):
+        return 0
+
     def view_camera(self):
         me, _team = self.local_player()
-        return self.camera(me, 0.0) if me else None
+        return self.camera(me, 0) if me else None
 
     def world_to_screen(self, eye, ang, point, w, h):
         return project(eye, ang, point, w, h, tans=self.view_tans())

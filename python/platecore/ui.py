@@ -353,6 +353,7 @@ ENUMS = {
     "vis_mode": ["all", "fade", "seen only"],
     "aim_bone": ["head", "neck", "chest", "pelvis"],
     "radar_corner": ["top-left", "top-right", "bottom-left", "bottom-right"],
+    "punch": ["automatic", "already in eye angles", "add it"],
 }
 
 SLIDERS = {
@@ -744,10 +745,13 @@ class Menu:
         self._slider(page, "max_dist_m", "max distance")
         self._slider(page, "ghost_ms", "ghost box")
         self._slider(page, "fov_override", "fov override")
+        self._enum(page, "punch", "recoil punch")
         self._note(page, "fov override 0 = read the field of view from the view "
                          "matrix, which follows the scope by itself. set it to a "
                          "number only if the matrix will not validate: 106 hip "
-                         "fire, 40 scoped, 15 awp.")
+                         "fire, 40 scoped, 15 awp.\n"
+                         "recoil punch is measured by the overlay while you "
+                         "spray - leave it automatic unless the boxes climb.")
 
     def _page_radar(self):
         page = self._page("radar")
@@ -893,7 +897,8 @@ class Menu:
             ("drawn", r.drawn if r else 0, "visible", r.visible if r else 0),
             ("fov", g.fov_source(), "matrix", g.layout_tier()),
             ("hfov", f"{2.0 * math.degrees(math.atan(g.view_tans()[0])):.1f}",
-             "", ""),
+             "punch", g.punch_trim()),
+            ("scan", g.scan_state(), "faults", g.faults()),
             ("", "", "", ""),
             ("aim idx", aim.target, "aimable", aim.list_n),
             ("error", f"{aim.last_px:.1f} px", "moves", aim.moves),
