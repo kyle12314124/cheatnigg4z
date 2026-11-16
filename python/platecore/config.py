@@ -54,6 +54,7 @@ FIELDS = [
     ("aim_settle_px", "aim.settle_px", "float", 0.6),
     ("aim_max_step", "aim.max_step", "float", 90.0),
     ("aim_bone", "aim.bone", "int", 0),              # 0 head 1 neck 2 chest 3 pelvis
+    ("cursor_mode", "aim.cursor", "int", 0),         # 0 lock 1 pin 2 off
     ("aim_vis", "aim.vis", "bool", False),
     ("aim_rcs", "aim.rcs", "bool", True),
     ("aim_human", "aim.human", "float", 0.0),

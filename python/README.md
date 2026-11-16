@@ -321,21 +321,27 @@ raw 11  aim idx 20 px 12.4  aimable 5  dx +4,-1  dpp 0.0220  drops [dead x1]
    shows the distance between the recovered camera and your pawn's eye — while
    spectating it should be large, and the boxes should follow the spectated
    view.
-10. **The mouse cursor appears while the aim is moving.** A relative mouse move
-    is one input stream: it turns the view *and* walks the system pointer. CS2
-    hides its cursor only while the pointer is inside its window, so the arrow
-    appears the moment the pointer reaches the edge — and when a target is held,
-    which is the only time moves are sent at all. The overlay therefore keeps the
-    pointer **confined** to the client rect while aiming and puts it back on the
-    crosshair as soon as it drifts past 6 px, checked with the free
-    `GetCursorPos` rather than by writing the pointer every frame. It also
-    refuses to move at all when the game is not the foreground window
-    (`skipped` in STATUS climbs). STATUS shows `cursor 12p 4px`: `p` is
-    corrections, the number beside it is current drift. A drift figure that sits
-    near 6 px with the arrow visible means the game is re-centring the pointer
-    itself and the overlay is only following — turn Windows pointer precision
-    off and CS2 raw input on, because with acceleration on the correction lands
-    at a different angle than the one computed and every miss re-sends a move.
+10. **The white mouse arrow appears while the aim is moving.** A relative mouse
+    move is one input stream: it turns the view *and* walks the system pointer.
+    CS2 is windowed, and a windowed game shows its cursor the moment the pointer
+    leaves its window — which is why the arrow shows up exactly while a target is
+    held, since that is the only time moves are sent at all. **mouse cursor** on
+    the AIM tab controls what happens to it:
+    - `lock` (default): the pointer is clamped to a **single pixel** at the
+      crosshair while aiming. It cannot travel, so it cannot leave the window, so
+      the arrow never appears. Released automatically when the aim stops, when
+      the panel opens and on exit; the game's own `ClipCursor` overrides it,
+      which is what keeps the buy menu usable.
+    - `pin`: chase it — put the pointer back on the crosshair whenever it drifts
+      past 6 px, checked with the free `GetCursorPos`. Use this if `lock` fights
+      something in the game.
+    - `off`: leave the pointer alone entirely.
+
+    STATUS shows `cursor lock 42L drift 3px`: mode, how many times the clamp was
+    asserted, and the current distance from the crosshair. Also turn Windows
+    **enhance pointer precision off** and CS2 **raw input on** — with acceleration
+    on, a correction lands at a different angle than the one computed, so every
+    tick re-sends a move it did not need to send.
 
 ## Layout
 

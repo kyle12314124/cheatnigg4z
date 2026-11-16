@@ -352,6 +352,7 @@ ENUMS = {
     "box_style": ["full", "corners", "both"],
     "vis_mode": ["all", "fade", "seen only"],
     "aim_bone": ["head", "neck", "chest", "pelvis"],
+    "cursor_mode": ["lock", "pin", "off"],
     "radar_corner": ["top-left", "top-right", "bottom-left", "bottom-right"],
 }
 
@@ -781,6 +782,17 @@ class Menu:
         self._toggle(page, "aim_vis", "only when spotted")
         self._toggle(page, "aim_rcs", "recoil compensation")
         self._toggle(page, "aim_refocus", "grab focus while aiming")
+        self._enum(page, "cursor_mode", "mouse cursor")
+        self._note(page, "mouse cursor is the white arrow. a relative move turns "
+                         "the view and walks that arrow, and cs2 reveals it as "
+                         "soon as the arrow leaves the game window.\n"
+                         "lock = the arrow is held on a single pixel at the "
+                         "crosshair while you aim, so it cannot reach the edge "
+                         "and the game never shows it. release is automatic the "
+                         "moment the aim stops. this is the one that works.\n"
+                         "pin = the arrow is put back on the crosshair once it "
+                         "drifts 6 px. fallback if lock fights your buy menu.\n"
+                         "off = the arrow is left alone entirely.")
 
     def _page_trig(self):
         page = self._page("trig")
@@ -902,9 +914,10 @@ class Menu:
             ("error", f"{aim.last_px:.1f} px", "moves", aim.moves),
             ("dx,dy", f"{aim.last_dx:+d},{aim.last_dy:+d}", "clicks", aim.clicks),
             ("dpp", dpp, "skipped", aim.moves_skipped),
-            ("cursor", (f"{aim.keeper.pins}p {aim.keeper.drift:.0f}px"
+            ("cursor", (f"{aim.keeper.mode} {aim.keeper.locks}L"
                         if getattr(aim, "keeper", None) else "-"),
-             "", ""),
+             "drift", (f"{aim.keeper.drift:.0f}px"
+                       if getattr(aim, "keeper", None) else "")),
         )
         text = "\n".join(
             f"{a:<9}{str(b):<11}{c:<9}{d}" if c else f"{a:<9}{b}"

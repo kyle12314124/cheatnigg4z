@@ -297,6 +297,9 @@ def client_centre(hwnd: int):
     return (int(pt.x), int(pt.y))
 
 
+CURSOR_MODES = ("lock", "pin", "off")
+
+
 class CURSORINFO(ctypes.Structure):
     _fields_ = [("cbSize", wt.DWORD), ("flags", wt.DWORD),
                 ("hCursor", wt.HANDLE), ("ptScreenPos", wt.POINT)]
@@ -349,55 +352,65 @@ def clip_cursor(hwnd: int, on: bool) -> bool:
 
 
 class CursorKeeper:
-    """Puts the pointer back on the crosshair *before* it reaches the edge.
+    """Keeps the white arrow off the screen while the aim is moving.
 
-    Three attempts, three lessons.
+    Four attempts, four lessons, one arrow.
 
     One: `SetCursorPos` after every correction. 250 a second, and each one posts
-    WM_SETCURSOR, which is exactly how a game that cleared its cursor gets the
+    WM_SETCURSOR - which is exactly how a game that cleared its cursor gets the
     arrow back. The thing meant to hide the pointer was repainting it.
 
-    Two: leave it alone while hidden. Better, but it misses the actual trigger.
-    The arrow does not appear because the pointer was moved - it appears when the
-    pointer gets **out of the game's window**. CS2, windowed, shows its cursor the
-    moment the pointer leaves the client area, because it can no longer tell a
-    spectator move from a lost mouse. Relative aim moves drift the pointer the
-    same way as hand movement, so the arrow arrives a couple of seconds into a
-    track, and it arrives precisely when a target is held: that is when moves are
-    being sent at all.
+    Two: leave it alone while hidden. Better, but it misses the trigger.
 
-    Three, this: keep the pointer **confined** and keep it **near the centre**,
-    by distance rather than by clock. `GetCursorPos` is free - it posts nothing -
-    so asking every move costs nothing, and a correction only goes out when the
-    pointer has actually drifted past `MIN_DRIFT`. In a live track that is a
-    handful of calls a second instead of 250, and the pointer never gets near the
-    edge, so the game never decides the mouse was lost.
+    Three: chase the drift. Close - the arrow appears when the pointer leaves the
+    window - but chasing is still writing the pointer constantly, and every write
+    is a repaint.
 
-    While aiming the pointer is also clipped into the client rect, re-asserted a
-    few times a second because Windows drops a clip on every activation. `pins`,
-    `skips` and `drift` are counters for the status page."""
+    Four, this: don't let it move. `ClipCursor` to a **single pixel** at the
+    crosshair while aiming. A clipped pointer cannot travel, so it can never
+    leave the client area, so CS2 never decides the mouse was lost, so the arrow
+    never appears. The game still turns, because it reads raw input and a
+    relative move is delivered before the cursor is clamped.
+
+    Re-asserted four times a second rather than once, because Windows drops a
+    clip on every activation. Released automatically when the aim goes quiet, on
+    the panel, on exit - a clip outlives the process otherwise - and the game's
+    own `ClipCursor` call overrides ours anyway, which is what keeps the buy menu
+    usable.
+
+    `mode` is `lock` (clamp to a pixel), `pin` (chase the drift, the fallback if
+    a clamped pointer fights something in the game) or `off`."""
 
     MIN_DRIFT = 6.0        # px from the crosshair before it is put back
     CLIP_EVERY = 0.25      # s between clip re-assertions
-    IDLE_AFTER = 1.5       # s without a pin before the clip is released
+    IDLE_AFTER = 1.5       # s without a correction before the clip is released
 
     def __init__(self):
+        self.mode = "lock"
         self.pins = 0
         self.skips = 0
+        self.locks = 0
         self.drift = 0.0
         self._last_clip = 0.0
         self._last_tick = 0.0
         self._clipped = False
 
     def tick(self, hwnd: int) -> bool:
-        if not hwnd:
+        if not hwnd or self.mode == "off":
             return False
         now = time.monotonic()
         self._last_tick = now
         if now - self._last_clip >= self.CLIP_EVERY:
             self._last_clip = now
-            clip_cursor(hwnd, True)
-            self._clipped = True
+            if self.mode == "lock":
+                if lock_cursor(hwnd, True):
+                    self.locks += 1
+                    self._clipped = True
+                    return True
+            else:
+                self._clipped = bool(clip_cursor(hwnd, True))
+        # Drift is the fallback path: in `pin` it is the whole mechanism, and in
+        # `lock` it catches the case where the clamp was refused.
         centre = client_centre(hwnd)
         pos = cursor_pos()
         if centre is None or pos is None:
@@ -423,6 +436,24 @@ class CursorKeeper:
     def release(self) -> None:
         self._clipped = False
         clip_cursor(0, False)
+
+
+def lock_cursor(hwnd: int, on: bool) -> bool:
+    """Clamp the pointer to one pixel at the crosshair, or let it go.
+
+    One pixel is enough: the arrow cannot be seen moving because it cannot move,
+    and it cannot leave the window, which is the only thing that makes a windowed
+    game show its cursor at all. The clamp is the whole trick - chasing a drifting
+    pointer always loses, because every correction is another repaint."""
+    if not on:
+        return bool(u32.ClipCursor(None))
+    if not hwnd:
+        return False
+    centre = client_centre(hwnd)
+    if centre is None:
+        return False
+    one = wt.RECT(centre[0], centre[1], centre[0] + 1, centre[1] + 1)
+    return bool(u32.ClipCursor(ctypes.byref(one)))
 
 
 def pin_cursor(hwnd: int) -> bool:
