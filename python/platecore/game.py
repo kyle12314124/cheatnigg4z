@@ -137,18 +137,38 @@ class Game:
         return best
 
     def _valid(self, name: str, value: int) -> bool:
-        """Does this anchor produce something coherent right now?"""
+        """Does this anchor produce something coherent right now?
+
+        The entity list check is deliberately strict. A wrong offset still lands
+        inside client.dll and still hands back *some* heap pointer, so a single
+        plausible read proves nothing - the anchor only counts if it yields a
+        chunk table with more than one real chunk **and** a client-class object
+        in it. Accepting the loose test was how a stale anchor could hijack a
+        working build."""
         ptr = self.p.module_ptr(value)
         if not ptr or not (HEAP_LO <= ptr < HEAP_HI):
             return False
         if name in ("dwEntityList", "dwGameEntitySystem"):
-            real = 0
-            for ci in range(4):
+            chunks = []
+            for ci in range(CHUNK_COUNT):
                 chunk = self.p.u64(ptr + self.off.entChunkBase +
                                    self.off.entChunkStride * ci)
                 if HEAP_LO <= chunk < HEAP_HI:
-                    real += 1
-            return real >= 1
+                    chunks.append(chunk)
+                if len(chunks) >= 4:
+                    break
+            if len(chunks) < 2:
+                return False
+            for chunk in chunks[:2]:
+                for pitch in PITCH_CANDIDATES:
+                    raw = self.p.read(chunk, 64 * pitch)
+                    if raw is None:
+                        continue
+                    for slot in range(64):
+                        ent = struct.unpack_from("<Q", raw, slot * pitch)[0]
+                        if ent and self.p.in_module(self.p.u64(ent)):
+                            return True
+            return False
         if name in ("dwLocalPlayerPawn", "dwLocalPlayerController"):
             return self.looks_like_entity(ptr)
         return True
