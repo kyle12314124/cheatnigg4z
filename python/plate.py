@@ -135,7 +135,7 @@ def run_verify(game: Game):
         print(f"  fov source                        {game.fov_source()}  "
               f"({2.0 * math.degrees(math.atan(game.view_tans()[0])):.1f} deg "
               f"horizontal)")
-        print(f"  matrix scan                       {game.scan_state()}   "
+        print(f"  matrix scan                       {game.scan_detail()}   "
               f"faults {game.faults()}")
     return 0 if ok else 1
 
@@ -297,7 +297,7 @@ def run_fov(game: Game):
           f"   ({2.0 * math.degrees(math.atan(game.view_tans()[0])):.1f} deg "
           f"horizontal right now)")
     print(f"  recoil punch: {game.punch_trim()}   matrix scan: "
-          f"{game.scan_state()}   faults: {game.faults()}")
+          f"{game.scan_detail()}   faults: {game.faults()}")
 
     layout = game.view_proj()
     if layout is None:
@@ -382,6 +382,31 @@ def run_findmatrix(game: Game, cfg=None):
         eye = (f"eye {cam[0][0]:7.0f} {cam[0][1]:7.0f} {cam[0][2]:6.0f}"
                if cam else "projection only - fov without a camera")
         print(f"  0x{off:<10X} {str(flip):<6} {hfov:6.1f}  {eye}")
+
+    # A scan hit is not a verdict. Re-read it half a second later and print the
+    # two facts that decide it: did the bytes stay a matrix, and how far is the
+    # recovered eye from ours. That turns "found but refused" into one paste.
+    print("\n  re-reading after 500 ms")
+    time.sleep(0.5)
+    me, _team = game.local_player()
+    pawn_eye = game.eye_position(me) if me else None
+    print(f"  {'offset':<12} {'still':<8} {'hfov':>7}  gap to our eye")
+    for off, flip, _m in hits:
+        raw = game.p.read(game.p.client + off, 64)
+        if not raw:
+            print(f"  0x{off:<10X} {'unreadable':<8}")
+            continue
+        m = struct.unpack("<16f", raw)
+        tans = tans_from_matrix(m, flip) or tans_from_matrix(m, not flip)
+        cam = camera_from_matrix(m, flip) or camera_from_matrix(m, not flip)
+        hfov = 2.0 * math.degrees(math.atan(tans[0])) if tans else 0.0
+        gap = (f"{dist3(cam[0], pawn_eye):.0f}u" if cam and pawn_eye
+               else ("-" if cam else "no camera"))
+        print(f"  0x{off:<10X} {'yes' if tans else 'NO':<8} {hfov:6.1f}  {gap}")
+    print("    'NO' means the bytes there are not a matrix any more - something "
+          "else writes\n    that page, so the hit was transient and the overlay "
+          "should rescan.")
+
     off, flip, _m = hits[0]
     print(f"\n  best: 0x{off:X}{' (transposed)' if flip else ''}")
     if cfg is not None:
@@ -756,7 +781,20 @@ def run_selftest() -> int:
     check(not matrix_window_ok(buf, 0), "the scan ignores zeros", "")
     check(dedupe_windows([16, 17, 40]) == [16, 40],
           "a matrix read out of phase is not reported twice",
-          str(dedupe_windows([16, 17, 40])))
+          str(dedupe_windows([16, 40])))
+    # The scan's shortlist outranks a single stored offset: a hit can stop
+    # being a matrix a second later, and one dead number must not be the only
+    # thing the overlay has.
+    probe = Game.__new__(Game)
+    probe.vmatrix, probe.vmatrix_list = 0x100, []
+    check(Game._found_offsets(probe) == [(0x100, False)],
+          "a stored offset is used when there is no shortlist", "")
+    probe.vmatrix_list = [(0x200, True)]
+    check(Game._found_offsets(probe) == [(0x200, True)],
+          "the scan's shortlist outranks a single offset", "")
+    probe.vmatrix, probe.vmatrix_list = 0, []
+    check(Game._found_offsets(probe) == [],
+          "no offset at all offers no candidates", "")
     noise = array("f", [0.5] * 64)
     check(not matrix_window_ok(noise, 0), "the scan ignores noise", "")
 

@@ -225,9 +225,12 @@ class Game:
         self.punch_mode = PUNCH_AUTO   # esp.punch; measured when automatic
         self.punch_cal = PunchCal()
         self.vmatrix = 0            # esp.vmatrix; an offset the scan proved
+        self.vmatrix_list = []       # [(offset, flip)] - the scan's shortlist
         self._scan_thread = None
         self._scan_done = False
-        self._scan_state = "not started"
+        self._scan_again = 0.0      # earliest time a dead find may be re-scanned
+        self._scan_state = "idle"
+        self._scan_offset = 0
 
     # -- anchors ----------------------------------------------------------
 
@@ -875,6 +878,19 @@ class Game:
             return f"auto, {self.punch_cal.samples} sample(s)"
         return "in" if self.punch_cal.mode == PUNCH_INCLUDED else "+punch"
 
+    def _found_offsets(self):
+        """Module offsets the scan picked, best first.
+
+        A shortlist rather than one number, because a scan hit can stop being a
+        matrix a moment later - a transient window in a page something else
+        writes - and a single stored offset turns that into a permanently dead
+        feature with no way back."""
+        if self.vmatrix_list:
+            return list(self.vmatrix_list)
+        if self.vmatrix:
+            return [(int(self.vmatrix), False)]
+        return []
+
     def _matrix_candidates(self):
         """Every (source, absolute address, 16 floats) that reads as a matrix.
 
@@ -886,11 +902,11 @@ class Game:
         or behind a pointer anywhere in the process, and reading the wrong base
         afterwards was silently re-reading the anchor instead of the matrix.
 
-        Three sources, in order: a matrix this process already proved by
-        scanning, the `offsets.cfg` anchors inline, and those anchors as a
-        pointer."""
-        if self.vmatrix:
-            addr = self.p.client + int(self.vmatrix)
+        Three sources, in order: the module offsets this process found by
+        scanning (a shortlist, not a single guess), the `offsets.cfg` anchors
+        inline, and those anchors as a pointer."""
+        for off, _flip in self._found_offsets():
+            addr = self.p.client + int(off)
             raw = self.p.read(addr, 64)
             if raw:
                 m = struct.unpack("<16f", raw)
@@ -997,11 +1013,13 @@ class Game:
         return out[:limit]
 
     def start_matrix_scan(self):
-        """Look for the matrix in the background, once, when the anchors fail.
+        """Look for the matrix in the background, when nothing else is the camera.
 
-        Ten to thirty seconds of scanning is not something to do on the render
-        thread, and it is only worth doing when nothing in `offsets.cfg` is the
-        live camera. When it finds one the next frame uses it."""
+        Two seconds of scanning does not belong on the render thread, and it is
+        only worth doing when nothing in `offsets.cfg` is the live camera. The
+        whole ranked shortlist is kept, not just the winner: a scan hit can stop
+        being a matrix a second later, and having the runner-up on hand means the
+        overlay never has to go a whole scan without a lens."""
         if self._scan_thread is not None and self._scan_thread.is_alive():
             return
         if self._scan_done:
@@ -1014,24 +1032,56 @@ class Game:
             except Exception:
                 hits = []
             if hits:
-                off, flip, _m = hits[0]
-                self.vmatrix = off
+                self.vmatrix_list = [(off, flip) for off, flip, _m in hits]
+                self.vmatrix = hits[0][0]
                 with self.lock:
                     self._layout = None
                     self._vp = None
                     self._cam = None
                     self._tans = None
-                self._scan_state = f"found 0x{off:X}"
+                self._scan_state = f"found {len(hits)}"
+                self._scan_offset = hits[0][0]
+                self._scan_again = time.monotonic() + 20.0
             else:
-                self._scan_state = "nothing matched"
+                self._scan_state = "no match"
+                self._scan_offset = 0
+                self._scan_again = time.monotonic() + 60.0
             self._scan_done = True
 
         self._scan_thread = threading.Thread(target=work, daemon=True)
         self._scan_thread.start()
 
     def scan_state(self) -> str:
-        """Scan progress, for the panel: a silent scan looks like a dead one."""
+        """Scan progress, short enough for a panel cell: `scan found 0x2247D90`
+        used to overflow into the next column and read as one word."""
         return self._scan_state
+
+    def scan_detail(self) -> str:
+        """Scan progress with the offset, for the trace and the CLI."""
+        if self._scan_offset:
+            return f"{self._scan_state} @ 0x{self._scan_offset:X}"
+        return self._scan_state
+
+    def maybe_rescan(self):
+        """Re-scan when every offset we hold has stopped being a matrix.
+
+        Without this a bad pick is permanent: the scan runs once, the offset
+        points at something else a second later, and the panel says
+        `found 0x...` next to `matrix none` forever. Rate-limited, because a
+        scan walks 40 MB."""
+        now = time.monotonic()
+        if not self._scan_done or now < self._scan_again:
+            return
+        if self._scan_thread is not None and self._scan_thread.is_alive():
+            return
+        self._scan_done = False
+        self.vmatrix_list = []
+        self.vmatrix = 0
+        self._scan_state = "rescan"
+        with self.lock:
+            self._layout = None
+            self._tans = None
+        self.start_matrix_scan()
 
     def _probe_rays(self):
         """(eye, forward, right) from our own eye angles, while alive.
@@ -1206,6 +1256,8 @@ class Game:
             found, tier_used = weak, "weak"
         if found is None and not self._scan_done:
             self.start_matrix_scan()
+        elif found is None:
+            self.maybe_rescan()
         # A matrix found by the scan is only worth keeping if it can still be
         # read; a stale one is re-tested rather than trusted forever.
         with self.lock:
@@ -1402,6 +1454,7 @@ class Game:
         if tans is None:
             tans = (1.0 / 0.75, 0.75)      # 106 deg horizontal at 16:9
             src = "fallback constant"
+            self.maybe_rescan()
         self._fov_src = src
         with self.lock:
             self._tans = (now, tans)

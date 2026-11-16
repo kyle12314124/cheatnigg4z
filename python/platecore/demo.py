@@ -89,6 +89,9 @@ class DemoGame:
     def scan_state(self):
         return "demo"
 
+    def scan_detail(self):
+        return "demo"
+
     def faults(self):
         return 0
 
