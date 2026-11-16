@@ -342,6 +342,14 @@ raw 11  aim idx 20 px 12.4  aimable 5  dx +4,-1  dpp 0.0220  drops [dead x1]
       a running animation, so a walking body moves its head a pixel or two every
       frame; blending removes that shimmer. `0` is raw, `0.5` is the sweet spot,
       above `0.8` starts to feel soft.
+11. **The aim only locks once you can already see the enemy.** That is the
+    **only when spotted** switch on the AIM and TRIGGER tabs. It reads the
+    server's *team visibility* bit, not your line of sight, so with it on the
+    solver refuses any body the game has not marked spotted for your team — which
+    looks exactly like "the aimbot only works when he is in front of me". Both
+    switches default to **off**, and both are ignored automatically on a build
+    with no spotted offset, because a gate that refuses everybody is not a
+    privacy feature, it is an aimbot that never fires.
 
 ## Layout
 

@@ -71,7 +71,7 @@ FIELDS = [
     ("trigger_px", "trigger.px", "float", 6.0),
     ("trigger_delay_ms", "trigger.delay_ms", "float", 25.0),
     ("trigger_burst", "trigger.burst", "int", 0),
-    ("trigger_vis", "trigger.vis", "bool", True),
+    ("trigger_vis", "trigger.vis", "bool", False),
 
     # -- colours (rrggbb) -------------------------------------------------
     ("col_enemy", "col.enemy", "colour", "2ff375"),

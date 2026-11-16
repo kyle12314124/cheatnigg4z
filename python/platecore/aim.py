@@ -122,6 +122,7 @@ class Aim:
         self.last_dy = 0
         self.dpp = 0.0
         self.focus_hook = None
+        self._gate = False            # aim_vis actually in force this tick
         self.lead: dict[int, tuple] = {}
         self.hit_flash = 0.0          # monotonic time of the last trigger click
 
@@ -135,6 +136,18 @@ class Aim:
 
     # -- target selection -------------------------------------------------
 
+    def _vision_gated(self) -> bool:
+        """Is the aim allowed to refuse a body it cannot see?
+
+        Only when the setting is on **and** the spotted offset is configured. The
+        flag it reads is the server's team-visibility bit, not our line of sight,
+        so on a build where that offset is missing it reads zero for everybody -
+        and a gate that refuses every body in the round is not a privacy feature,
+        it is an aimbot that never fires. A missing offset must never turn into
+        "never locks"."""
+        return bool(self.cfg.aim_vis) and bool(
+            getattr(self.g.off, "spotted_bSpotted", 0))
+
     def pick(self, ents, eye, ang, w, h, fov_px):
         """The enemy closest to the crosshair, in pixels.
 
@@ -144,7 +157,7 @@ class Aim:
         cx, cy = w * 0.5, h * 0.5
         best, best_d = None, max(1.0, fov_px) ** 2
         for e in ents:
-            if self.cfg.aim_vis and not e.spotted:
+            if self._gate and not e.spotted:
                 continue
             point = aim_point_for(e, self.cfg.aim_bone)
             p = self.g.world_to_screen(eye, ang, point, w, h)
@@ -181,7 +194,8 @@ class Aim:
         w, h = cfg.screen_w, cfg.screen_h
         now = time.monotonic()
 
-        need_vis = cfg.aim_vis or (cfg.trigger_on and cfg.trigger_vis)
+        self._gate = self._vision_gated()
+        need_vis = self._gate or (cfg.trigger_on and cfg.trigger_vis)
         ents, _drops = self.g.snapshot(team, me, include_team=False,
                                        need_spotted=need_vis)
         self.list_n = len(ents)

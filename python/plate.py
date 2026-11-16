@@ -818,6 +818,33 @@ def run_selftest() -> int:
     check(not r._view_still((0.0, 0.0, 0.0), (0.0, 4.0)),
           "a four degree turn is not still", "")
 
+    # The spotted gate. `only when spotted` reads the server's team-visibility
+    # bit, which is not our line of sight - so it must never be able to turn into
+    # "the aim refuses everything", and it must be off unless asked for.
+    class _GateOff:
+        spotted_bSpotted = 0
+
+    class _GateGame:
+        off = _GateOff()
+
+    class _GateCfg:
+        aim_vis = True
+
+    gate = Aim.__new__(Aim)
+    gate.g, gate.cfg, gate._gate = _GateGame(), _GateCfg(), False
+    check(Aim._vision_gated(gate) is False,
+          "a missing spotted offset cannot gate the aim", "")
+    gate.g.off.spotted_bSpotted = 8
+    check(Aim._vision_gated(gate) is True,
+          "a configured spotted offset gates when asked", "")
+    gate.cfg.aim_vis = False
+    check(Aim._vision_gated(gate) is False,
+          "the aim locks on everyone unless the gate is requested", "")
+    defaults_vis = {f[0]: f[3] for f in FIELDS}
+    check(defaults_vis.get("trigger_vis") is False
+          and defaults_vis.get("aim_vis") is False,
+          "both spotted gates default to off", "off")
+
     print(f"\n  {'OK' if fails == 0 else 'PROBLEMS'} ({fails} failed)")
     return 0 if fails == 0 else 1
 

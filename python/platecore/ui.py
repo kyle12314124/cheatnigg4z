@@ -32,16 +32,17 @@ from .proc import (GWLP_WNDPROC, HTTRANSPARENT, WM_NCHITTEST, WNDPROC,
                    _WND_HOOKS, key_down, u32)
 
 UI = {
-    "bg": "#0b0d12",
-    "panel": "#151a23",
-    "panel2": "#1d2431",
-    "line": "#252d3b",
-    "line2": "#3b4658",
-    "text": "#e7ecf6",
-    "dim": "#7b8599",
+    "bg": "#0a0c11",
+    "panel": "#12161e",
+    "panel2": "#1a202b",
+    "line": "#232b38",
+    "line2": "#35405a",
+    "row": "#0f131a",
+    "text": "#eaf0fa",
+    "dim": "#78829a",
     "accent": "#3ef08d",
-    "accent2": "#6fb4ff",
-    "warn": "#ff4d63",
+    "accent2": "#7db4ff",
+    "warn": "#ff5a6e",
     "font": ("Segoe UI", 9),
     "small": ("Segoe UI", 8),
     "tiny": ("Segoe UI", 7),
@@ -309,12 +310,16 @@ class Slider:
         frac = 0.0 if span <= 0 else (self.value - self.lo) / span
         frac = max(0.0, min(1.0, frac))
         knob = x0 + frac * (x1 - x0)
-        c.create_line(x0, y, x1, y, fill=UI["panel2"], width=4)
-        if knob > x0:
-            c.create_line(x0, y, knob, y, fill=UI["accent2"], width=4)
-        c.create_oval(knob - 4.5, y - 4.5, knob + 4.5, y + 4.5,
-                      fill=UI["text"] if not self.dragging else UI["accent"],
-                      outline="")
+        round_rect(c, x0, y - 1, x1, y + 2, 2, fill=UI["panel2"], outline="")
+        if knob > x0 + 1:
+            round_rect(c, x0, y - 1, knob, y + 2, 2, fill=UI["accent"],
+                       outline="")
+        r = 5.0 if not self.dragging else 6.0
+        c.create_oval(knob - r, y - r, knob + r, y + r,
+                      fill=UI["bg"], outline=UI["accent"], width=2)
+        if self.dragging:
+            c.create_oval(knob - 2.0, y - 2.0, knob + 2.0, y + 2.0,
+                          fill=UI["accent"], outline="")
 
     def _from_event(self, event):
         x0, x1 = self._range()
@@ -393,6 +398,144 @@ NOTES = {
     "trigger_burst": "0 is a plain held trigger. above 0 fires that many clicks\nper press.",
     "sens": "the real ratio is measured at runtime, so these only seed it.",
 }
+
+
+def round_rect(canvas, x0, y0, x1, y1, r, **kw):
+    """A rounded rectangle on a Tk canvas.
+
+    Tk has no rounded shape, so this is the usual trick: a polygon through the
+    eight edge points, smoothed. `r` is clamped so a short pill does not fold in
+    on itself."""
+    r = max(0, min(r, (x1 - x0) * 0.5, (y1 - y0) * 0.5))
+    points = (x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r,
+              x1, y1 - r, x1, y1, x1 - r, y1,
+              x0 + r, y1, x0, y1, x0, y1 - r,
+              x0, y0 + r, x0, y0)
+    return canvas.create_polygon(points, smooth=True, **kw)
+
+
+class Switch:
+    """An on/off switch drawn as a stadium with a knob.
+
+    The word "on" in a coloured label is accurate and looks like a config file. A
+    switch is the same information in the shape people already read as state, and
+    the knob position says it before the colour does."""
+
+    W, H = 40, 20
+
+    def __init__(self, tk, parent, value, on_change, bg):
+        self.value = bool(value)
+        self.on_change = on_change
+        self.bg = bg
+        self.c = tk.Canvas(parent, width=self.W, height=self.H, bg=bg,
+                           highlightthickness=0, bd=0, cursor="hand2")
+        self._hover = False
+        self.c.bind("<Button-1>", self._click)
+        self.c.bind("<Enter>", lambda _e: self._set_hover(True))
+        self.c.bind("<Leave>", lambda _e: self._set_hover(False))
+        self.paint()
+
+    def _set_hover(self, on):
+        self._hover = on
+        self.paint()
+
+    def _click(self, _event=None):
+        self.value = not self.value
+        self.paint()
+        self.on_change(self.value)
+
+    def set_value(self, value):
+        if bool(value) != self.value:
+            self.value = bool(value)
+            self.paint()
+
+    def paint(self):
+        c = self.c
+        c.delete("all")
+        height = self.H
+        track = UI["accent"] if self.value else (
+            UI["line2"] if self._hover else UI["panel2"])
+        round_rect(c, 1, 3, self.W - 1, height - 3, (height - 6) // 2,
+                   fill=track, outline="")
+        r = (height - 10) // 2 + 2
+        cy = height // 2
+        cx = (self.W - 5 - r) if self.value else (5 + r)
+        c.create_oval(cx - r, cy - r, cx + r, cy + r,
+                      fill="#06120c" if self.value else UI["dim"], outline="")
+
+
+class Chip:
+    """A rounded label that behaves like a button: enums, binds, status values.
+
+    Sized to its text, recoloured on hover, and it answers `cget`/`config` for
+    `text` and `fg` so the sync loop can keep treating it like the label it
+    replaced."""
+
+    H = 22
+
+    def __init__(self, tk, parent, text, on_click=None, bg=None, fg=None):
+        self.tk = tk
+        self.text = text
+        self.fg = fg or UI["accent2"]
+        self.bg = bg or UI["bg"]
+        self.on_click = on_click
+        self._hover = False
+        self._active = False
+        self.c = tk.Canvas(parent, height=self.H, bg=self.bg,
+                           highlightthickness=0, bd=0,
+                           cursor="hand2" if on_click else "")
+        if on_click is not None:
+            self.c.bind("<Button-1>", lambda _e: on_click())
+            self.c.bind("<Enter>", lambda _e: self._set_hover(True))
+            self.c.bind("<Leave>", lambda _e: self._set_hover(False))
+        self.paint()
+
+    def set_active(self, on: bool):
+        self._active = bool(on)
+        self.paint()
+
+    # label compatibility, so sync() did not have to be rewritten
+    def cget(self, key):
+        if key == "text":
+            return self.text
+        if key == "fg":
+            return self.fg
+        return ""
+
+    def config(self, **kw):
+        if "text" in kw and kw["text"] != self.text:
+            self.text = kw["text"]
+            self.paint()
+        if "fg" in kw and kw["fg"] != self.fg:
+            self.fg = kw["fg"]
+            self.paint()
+
+    def _set_hover(self, on):
+        self._hover = on
+        self.paint()
+
+    def _measure(self):
+        try:
+            font = self.tk.font.Font(font=UI["small"])
+            return font.measure(self.text) + 24
+        except Exception:
+            return 9 * len(self.text) + 24
+
+    def paint(self):
+        c = self.c
+        width = max(28, self._measure())
+        c.configure(width=width)
+        c.delete("all")
+        if self._active:
+            fill, edge, ink = UI["accent"], "", "#06120c"
+        else:
+            fill = UI["panel2"] if self._hover else UI["panel"]
+            edge = UI["accent2"] if self._hover else UI["line"]
+            ink = self.fg
+        round_rect(c, 0, 1, width - 1, self.H - 1, (self.H - 2) // 2,
+                   fill=fill, outline=edge)
+        c.create_text(width // 2, self.H // 2, text=self.text, fill=ink,
+                      font=UI["small"])
 
 
 class ScrollPage:
@@ -532,46 +675,39 @@ class Menu:
 
     def _header(self):
         head = self.tk.Frame(self.win, bg=UI["bg"])
-        head.pack(fill="x", padx=14, pady=(12, 2))
-        dot = self.tk.Canvas(head, width=12, height=12, bg=UI["bg"],
-                             highlightthickness=0, bd=0)
-        dot.create_oval(2, 2, 10, 10, fill=UI["accent"], outline="")
-        dot.pack(side="left", padx=(0, 9))
+        head.pack(fill="x", padx=14, pady=(13, 3))
         self.tk.Label(head, text=BRAND, bg=UI["bg"], fg=UI["text"],
                       font=UI["brand"]).pack(side="left")
-        self.tk.Label(head, text="F1  ·  x close  ·  F2 exit", bg=UI["bg"],
-                      fg=UI["dim"], font=UI["tiny"]).pack(side="right")
-        self.tk.Frame(self.win, bg=UI["line"], height=1).pack(fill="x", padx=14,
-                                                             pady=(9, 0))
+        self.tk.Label(head, text="  cs2 external", bg=UI["bg"], fg=UI["accent"],
+                      font=("Segoe UI", 7, "bold")).pack(side="left",
+                                                         pady=(5, 0))
+        self.tk.Label(head, text="F1 · x · F2", bg=UI["bg"],
+                      fg=UI["dim"], font=UI["tiny"]).pack(side="right",
+                                                          pady=(5, 0))
 
     def _tabstrip(self):
         strip = self.tk.Frame(self.win, bg=UI["bg"])
-        strip.pack(fill="x", padx=8, pady=(7, 5))
+        strip.pack(fill="x", padx=10, pady=(8, 6))
         for key, title in self.TABS:
-            lbl = self.tk.Label(strip, text=title, bg=UI["bg"], fg=UI["dim"],
-                                font=UI["small"], padx=6, pady=4,
-                                cursor="hand2")
-            lbl.bind("<Button-1>", lambda _e, k=key: self.show(k))
-            lbl.bind("<Enter>", lambda _e, k=key: self._hover(k, True))
-            lbl.bind("<Leave>", lambda _e, k=key: self._hover(k, False))
-            lbl.pack(side="left", padx=1)
-            self.tabs[key] = lbl
-
-    def _hover(self, key, on):
-        if key == self.current:
-            return                  # the active pill keeps its own colours
-        self.tabs[key].config(fg=UI["text"] if on else UI["dim"])
+            chip = Chip(self.tk, strip, title, lambda k=key: self.show(k),
+                        fg=UI["dim"])
+            chip.c.pack(side="left", padx=1)
+            self.tabs[key] = chip
 
     def _footer(self):
+        self.tk.Frame(self.win, bg=UI["line"], height=1).pack(
+            fill="x", padx=14, pady=(0, 7), side="bottom")
         foot = self.tk.Frame(self.win, bg=UI["bg"])
-        foot.pack(fill="x", padx=14, pady=(6, 11), side="bottom")
+        foot.pack(fill="x", padx=14, pady=(0, 12), side="bottom")
         self.tk.Label(foot, text="saved on F2 or exit", bg=UI["bg"],
                       fg=UI["dim"], font=UI["tiny"]).pack(side="left")
-        self._button(foot, "exit", self._exit).pack(side="right")
-        self._button(foot, "defaults", self.reset).pack(side="right", padx=6)
-        self._button(foot, "save", self._save, accent=True).pack(side="right")
-        self.tk.Frame(self.win, bg=UI["line"], height=1).pack(
-            fill="x", padx=14, pady=(0, 6), side="bottom")
+        Chip(self.tk, foot, "exit", self._exit, fg=UI["dim"]).c.pack(
+            side="right")
+        Chip(self.tk, foot, "defaults", self.reset, fg=UI["text"]).c.pack(
+            side="right", padx=6)
+        save = Chip(self.tk, foot, "save", self._save, fg=UI["text"])
+        save.set_active(True)
+        save.c.pack(side="right")
 
     def _button(self, parent, text, cmd, accent=False):
         return self.tk.Button(
@@ -610,30 +746,49 @@ class Menu:
                 page.outer.pack(fill="both", expand=True)
             else:
                 page.outer.pack_forget()
-        for k, lbl in self.tabs.items():
-            on = k == key
-            lbl.config(fg="#07130c" if on else UI["dim"],
-                       bg=UI["accent"] if on else UI["bg"],
-                       font=("Segoe UI", 8, "bold") if on else UI["small"])
+        for k, chip in self.tabs.items():
+            chip.set_active(k == key)
         self.current = key
 
     def _section(self, parent, text):
         bar = self.tk.Frame(parent, bg=UI["bg"])
-        bar.pack(fill="x", padx=14, pady=(13, 4))
-        mark = self.tk.Frame(bar, bg=UI["accent"], width=3, height=11)
-        mark.pack(side="left", padx=(0, 7))
-        self.tk.Label(bar, text=text.upper(), bg=UI["bg"], fg=UI["dim"],
-                      font=("Segoe UI", 7, "bold"), anchor="w").pack(side="left")
+        bar.pack(fill="x", padx=14, pady=(15, 5))
+        dot = self.tk.Canvas(bar, width=8, height=8, bg=UI["bg"],
+                             highlightthickness=0, bd=0)
+        dot.create_oval(1, 1, 7, 7, fill=UI["accent"], outline="")
+        dot.pack(side="left", padx=(0, 8))
+        self.tk.Label(bar, text=text.upper(), bg=UI["bg"], fg=UI["text"],
+                      font=("Segoe UI", 7, "bold")).pack(side="left")
+        self.tk.Frame(bar, bg=UI["line"], height=1).pack(
+            side="left", fill="x", expand=True, padx=(10, 0))
 
-    def _row(self, parent, text="", top=2):
+    def _row(self, parent, text="", top=3):
         row = self.tk.Frame(parent, bg=UI["bg"])
-        row.pack(fill="x", padx=14, pady=(top, 0))
+        row.pack(fill="x", padx=9, pady=(top, 0))
         row.columnconfigure(1, weight=1)
         if text:
             self.tk.Label(row, text=text, bg=UI["bg"], fg=UI["text"],
-                          font=UI["font"], anchor="w").grid(row=0, column=0,
-                                                            sticky="w")
+                          font=UI["font"], anchor="w", padx=5,
+                          pady=3).grid(row=0, column=0, sticky="w")
+        row.bind("<Enter>", lambda _e: self._tint(row, UI["row"]))
+        row.bind("<Leave>", lambda _e: self._tint(row, UI["bg"]))
         return row
+
+    def _tint(self, row, colour):
+        """Recolour a row and its labels for hover.
+
+        The children are looked up when the event fires, not when the row is
+        built, so a control added a moment later is tinted too."""
+        try:
+            row.configure(bg=colour)
+        except Exception:
+            return
+        for child in row.winfo_children():
+            if isinstance(child, self.tk.Label):
+                try:
+                    child.configure(bg=colour)
+                except Exception:
+                    pass
 
     def _note(self, parent, text):
         self.tk.Label(parent, text=text, bg=UI["bg"], fg=UI["dim"],
@@ -645,51 +800,34 @@ class Menu:
     def _toggle(self, parent, attr, text):
         row = self._row(parent, text)
         var = self.tk.BooleanVar(value=bool(getattr(self.cfg, attr)))
-        lbl = self.tk.Label(row, font=("Segoe UI", 7, "bold"), padx=9, pady=2,
-                            width=5, anchor="center", cursor="hand2")
 
-        def paint():
-            on = bool(var.get())
-            lbl.config(text="ON" if on else "OFF",
-                       bg=UI["accent"] if on else UI["panel"],
-                       fg="#07130c" if on else UI["dim"])
+        def flip(value):
+            var.set(bool(value))
+            setattr(self.cfg, attr, bool(value))
 
-        def flip(_event=None):
-            var.set(not bool(var.get()))
-            setattr(self.cfg, attr, bool(var.get()))
-            paint()
-
-        lbl.grid(row=0, column=2, sticky="e")
-        lbl.bind("<Button-1>", flip)
-        lbl.bind("<Enter>", lambda _e: lbl.config(bg=UI["accent2"]
-                                                  if not var.get() else
-                                                  UI["accent"]))
-        lbl.bind("<Leave>", lambda _e: paint())
-        var.trace_add("write", lambda *_: paint())
-        paint()
+        switch = Switch(self.tk, row, bool(var.get()), flip, UI["bg"])
+        switch.c.grid(row=0, column=2, sticky="e")
+        var.trace_add("write", lambda *_: switch.set_value(bool(var.get())))
         self.vars[attr] = var
+        self.switches = getattr(self, "switches", {})
+        self.switches[attr] = switch
 
     def _enum(self, parent, attr, text):
         row = self._row(parent, text)
         values = ENUMS[attr]
-        lbl = self.tk.Label(row, bg=UI["panel"], fg=UI["accent2"],
-                            font=UI["small"], padx=9, pady=2, cursor="hand2")
-        lbl.grid(row=0, column=2, sticky="e")
 
-        def paint():
-            idx = int(getattr(self.cfg, attr)) % len(values)
-            lbl.config(text=f"{values[idx]}  ›")
-
-        def cycle(_event=None):
+        def cycle():
             idx = (int(getattr(self.cfg, attr)) + 1) % len(values)
             setattr(self.cfg, attr, idx)
-            paint()
+            chip.config(text=values[idx])
+            note = NOTES.get(attr)
+            if note:
+                pass
 
-        lbl.bind("<Button-1>", cycle)
-        lbl.bind("<Enter>", lambda _e: lbl.config(bg=UI["panel2"]))
-        lbl.bind("<Leave>", lambda _e: lbl.config(bg=UI["panel"]))
-        paint()
-        self.enum_labels[attr] = lbl
+        chip = Chip(self.tk, row, values[int(getattr(self.cfg, attr))
+                                        % len(values)], cycle)
+        chip.c.grid(row=0, column=2, sticky="e")
+        self.enum_labels[attr] = chip
         note = NOTES.get(attr)
         if note:
             self._note(parent, note)
@@ -719,23 +857,26 @@ class Menu:
 
     def _bind(self, parent, attr, text):
         row = self._row(parent, text, top=3)
-        lbl = self.tk.Label(row, text=key_name(int(getattr(self.cfg, attr))),
-                            bg=UI["panel"], fg=UI["accent2"], font=UI["mono"],
-                            padx=10, pady=1, cursor="hand2")
-        lbl.grid(row=0, column=2, sticky="e")
-        # The whole row is the target, not a three-character label: aiming a
-        # click at ten pixels of text while a game is running is a losing game.
-        for widget in (row, lbl):
-            widget.bind("<Button-1>", lambda _e: self._capture(attr, lbl))
+        chip = Chip(self.tk, row, key_name(int(getattr(self.cfg, attr))),
+                    self._noop, fg=UI["dim"])
+        chip.c.grid(row=0, column=2, sticky="e")
+        # The whole row is the target, not a three-character chip: aiming a
+        # click at twenty pixels of text while a game is running is a losing game.
+        for widget in (row,) + tuple(row.winfo_children()):
+            widget.bind("<Button-1>", lambda _e: self._capture(attr, chip))
             widget.configure(cursor="hand2")
-        lbl.bind("<Button-3>", lambda _e: self._clear_bind(attr, lbl))
-        self.bind_labels[attr] = lbl
+        chip.c.bind("<Button-1>", lambda _e: self._capture(attr, chip))
+        chip.c.bind("<Button-3>", lambda _e: self._clear_bind(attr, chip))
+        self.bind_labels[attr] = chip
         self._note(parent, "click, release everything, then press the key you "
                            "want. esc cancels, delete clears.")
 
-    def _clear_bind(self, attr, lbl):
+    def _noop(self):
+        pass
+
+    def _clear_bind(self, attr, chip):
         setattr(self.cfg, attr, 0)
-        lbl.config(text="none", fg=UI["dim"])
+        chip.config(text="none", fg=UI["dim"])
 
     def _capture(self, attr, lbl):
         """Click a row, release everything, press the key you want.
@@ -905,6 +1046,12 @@ class Menu:
 
         self._section(page, "Behaviour")
         self._toggle(page, "aim_vis", "only when spotted")
+        self._note(page, "off by default. on, the aim refuses every body the "
+                         "server has not marked spotted for your team - the flag "
+                         "is team visibility, not your line of sight, so the lock "
+                         "looks like it only works when the enemy is already in "
+                         "front of you. ignored automatically on a build with no "
+                         "spotted offset, because then it would refuse everybody.")
         self._toggle(page, "aim_rcs", "recoil compensation")
         self._toggle(page, "aim_refocus", "grab focus while aiming")
 
@@ -914,6 +1061,9 @@ class Menu:
         self._toggle(page, "trigger_on", "triggerbot")
         self._bind(page, "trigger_bind", "hold to fire")
         self._toggle(page, "trigger_vis", "only when spotted")
+        self._note(page, "same flag as the aim's. off by default so the trigger "
+                         "does not silently require the enemy to be already "
+                         "visible.")
         self._section(page, "Timing")
         self._slider(page, "trigger_px", "on target")
         self._slider(page, "trigger_delay_ms", "min gap")
