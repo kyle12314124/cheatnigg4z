@@ -23,6 +23,7 @@ Files next to this script:
     plate_trace.txt  one line a second while the overlay runs
 
 Keys: F1 menu on/off, x or ESC closes the menu, F2 exits and saves.
+      python plate.py --help lists every flag.
 """
 
 from __future__ import annotations
@@ -633,6 +634,15 @@ def run_selftest() -> int:
     check(len(FIELDS) == len(BY_ATTR), "config table has no duplicate attributes",
           f"{len(FIELDS)} fields")
 
+    # The CLI and the usage text are one list, so a flag cannot be documented
+    # and unhandled - which is how --help once fell through to the overlay and
+    # attached to a running game.
+    text = usage()
+    check(all(flag in text for flag in MODES),
+          "every mode is in the usage text", f"{len(MODES)} modes")
+    check(text.startswith(f"plate {__version__}"), "usage names the version",
+          __version__)
+
     print(f"\n  {'OK' if fails == 0 else 'PROBLEMS'} ({fails} failed)")
     return 0 if fails == 0 else 1
 
@@ -739,12 +749,48 @@ def run_overlay(cfg: Config, game):
 
 # ---------------------------------------------------------------------- main
 
+# Every flag the build answers. Anything else is refused *before* a process
+# handle is opened: an unrecognised option used to fall through to the overlay,
+# which meant a typo silently attached to a running game and started drawing.
+MODES = {
+    "--selftest": "maths, config, offsets - no game needed",
+    "--demo": "synthetic bodies on the real overlay - no game needed",
+    "--verify": "anchors against the live process, one line each",
+    "--anchors": "every anchor candidate and which one won",
+    "--fov": "which matrix is the live camera, and the live field of view",
+    "--ceiling": "how long one read frame actually takes",
+    "--scan": "raw entity-list walk, chunk by chunk",
+    "--why": "every candidate with the reason it was dropped",
+    "--dump": "every non-null slot, nothing filtered",
+    "--version": "print the version and exit",
+    "--help": "this list",
+}
+
+
+def usage() -> str:
+    lines = [f"plate {__version__} - CS2 read-only external overlay", "",
+             "  python plate.py            overlay + aim",
+             "  python plate.py --demo     drawing half, no game", ""]
+    for flag, text in MODES.items():
+        lines.append(f"  {flag:<12} {text}")
+    return "\n".join(lines)
+
+
 def main(argv):
     here = os.path.dirname(os.path.abspath(__file__))
     os.chdir(here)
     if "--version" in argv:
         print(f"plate {__version__}")
         return 0
+    if "--help" in argv or "-h" in argv or "/?" in argv:
+        print(usage())
+        return 0
+    unknown = [a for a in argv if a.startswith("-") and a not in MODES]
+    if unknown:
+        print(f"plate: unknown option {unknown[0]}")
+        print()
+        print(usage())
+        return 2
     off = load_offsets()
     if "--selftest" in argv:
         return run_selftest()
