@@ -306,4 +306,8 @@ def click(hold_ms: float = 12.0):
 
 
 def key_down(vk: int) -> bool:
+    # GetAsyncKeyState(0) reads the left mouse button on some builds, so a bind
+    # of 0 ("none") has to be refused here rather than trusted upstream.
+    if vk <= 0:
+        return False
     return bool(u32.GetAsyncKeyState(int(vk)) & 0x8000)

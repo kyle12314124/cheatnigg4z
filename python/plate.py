@@ -41,7 +41,7 @@ from platecore.mathx import (CHUNK_COUNT, PITCH_CANDIDATES, angles_to, clamp,
                              plausible, project)
 from platecore.offsets import Offsets
 from platecore.proc import Proc, find_game_window, focus_window, key_down
-from platecore.ui import VK_ESC, VK_F1, VK_F2, VK_X, Menu, Overlay
+from platecore.ui import (VK_ESC, VK_F1, VK_F2, VK_X, Menu, Overlay, key_name)
 
 
 def load_offsets() -> Offsets:
@@ -375,6 +375,20 @@ def run_selftest() -> int:
 
     check(len(AIM_BONES) == 4, "four aim bones offered", str(len(AIM_BONES)))
 
+    # bind capture: the parts that can be checked without a keyboard
+    from platecore.ui import MOUSE_KEYS, RESERVED_KEYS, scan_order
+    order = scan_order()
+    check(key_name(0) == "none", "bind 0 reads as none", "")
+    check(order[:len(MOUSE_KEYS)] == list(MOUSE_KEYS),
+          "capture scans mouse buttons first", str(order[:len(MOUSE_KEYS)]))
+    check(not (set(order) & RESERVED_KEYS),
+          "capture never grabs a reserved key",
+          ", ".join(key_name(v) for v in sorted(set(order) & RESERVED_KEYS)))
+    check(len(set(order)) == len(order), "capture scan has no duplicates",
+          f"{len(order)} keys")
+    check(key_down(0) is False, "bind 0 never reads as held", "")
+    check(key_down(VK_F1) in (True, False), "key_down is a bool", "")
+
     # Every call to one of our own module-level functions must match its
     # definition. This is the bug class that hides in the live path only: the
     # overlay entry point can be changed for --demo and left broken for a real
@@ -502,9 +516,12 @@ def run_overlay(cfg: Config, game):
         try:
             if edge(VK_F1, "f1"):
                 menu.toggle()
-            if edge(VK_X, "x") and menu.visible:
+            # While a bind row is listening, esc and x belong to it: the capture
+            # poll uses esc to cancel, and closing the panel out from under it
+            # would leave the row stuck on "press a key".
+            if edge(VK_X, "x") and menu.visible and not menu.capture:
                 menu.toggle()
-            if edge(VK_ESC, "esc") and menu.visible:
+            if edge(VK_ESC, "esc") and menu.visible and not menu.capture:
                 menu.toggle()
             if edge(VK_F2, "f2"):
                 shutdown()

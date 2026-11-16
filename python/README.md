@@ -193,9 +193,21 @@ screen at 412×560.
 | MISC | watermark, crosshair, hit marker, sensitivity, flips |
 | STATUS | live fps, pitch, candidates, drawn, visible, aim error, dx/dy, dpp |
 
-- A **bind row** captures by itself: click it, press the key or mouse button. It
-  polls `GetAsyncKeyState`, so it works while the panel is not focused, and it
-  ignores the click that started it.
+- A **bind row** captures by itself: click the row, release everything, then
+  press the key or mouse button you want. It polls `GetAsyncKeyState`, so it
+  works while the panel is not focused. Three details make it behave:
+
+  - it waits for a genuinely quiet keyboard and mouse before arming, so the
+    click that opened the row — and any key you were already resting on — can
+    never win the capture;
+  - it scans mouse buttons first, then digits and letters. Walking virtual-key
+    codes upward hands the bind to the lowest number that is down, which is
+    always the left mouse button;
+  - it has exits. `esc` cancels, `delete` clears, right-click on the row clears
+    it, and the row reverts after eight seconds untouched.
+
+  A bind of `none` means that feature never fires — which is also how you turn
+  the aimbot's mouse button off without turning the aimbot off.
 - **sliders** are canvas widgets, not `tk.Scale`. `tk.Scale` draws its thumb in
   the widget background colour, so on a dark panel the knob is invisible and
   there is nothing to grab.

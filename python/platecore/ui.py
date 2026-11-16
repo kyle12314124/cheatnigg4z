@@ -59,6 +59,8 @@ KEY_NAMES = {
 
 
 def key_name(vk: int) -> str:
+    if vk <= 0:
+        return "none"
     if vk in KEY_NAMES:
         return KEY_NAMES[vk]
     if 0x30 <= vk <= 0x39 or 0x41 <= vk <= 0x5A:
@@ -68,6 +70,35 @@ def key_name(vk: int) -> str:
     if 0x70 <= vk <= 0x7B:
         return f"F{vk - 0x6F}"
     return f"0x{vk:02X}"
+
+
+MOUSE_KEYS = (0x01, 0x02, 0x04, 0x05, 0x06)      # L, R, M, X1, X2
+RESERVED_KEYS = {VK_F1, VK_F2, VK_X, VK_ESC, 0x00}
+
+
+def scan_order():
+    """Virtual keys in the order a fresh press should win.
+
+    Mouse first, then the keys a person is most likely to reach for. Without an
+    order, a capture scan that walks 0x01 upward hands the bind to whichever
+    button happens to be lowest - which is the left mouse button, always.
+
+    Reserved keys are filtered at the end rather than at each range, because the
+    ranges themselves contain them: X is 0x58 and lives inside the letters, F1
+    and F2 are 0x70 and 0x71 inside the function keys."""
+    wanted = list(MOUSE_KEYS)
+    wanted += list(range(0x30, 0x3A))          # digits
+    wanted += list(range(0x41, 0x5B))          # letters
+    wanted += list(range(0x60, 0x6A))          # numpad
+    wanted += list(range(0x70, 0x7C))          # F1-F12
+    wanted += list(range(0x08, 0xFE))          # everything else
+    order, seen = [], set()
+    for vk in wanted:
+        if vk in RESERVED_KEYS or vk in seen:
+            continue
+        seen.add(vk)
+        order.append(vk)
+    return order
 
 
 def top_hwnd(widget) -> int:
@@ -571,8 +602,82 @@ class Menu:
                             bg=UI["panel"], fg=UI["accent2"], font=UI["mono"],
                             padx=10, pady=1, cursor="hand2")
         lbl.grid(row=0, column=2, sticky="e")
-        lbl.bind("<Button-1>", lambda _e: self._capture(attr, lbl))
+        # The whole row is the target, not a three-character label: aiming a
+        # click at ten pixels of text while a game is running is a losing game.
+        for widget in (row, lbl):
+            widget.bind("<Button-1>", lambda _e: self._capture(attr, lbl))
+            widget.configure(cursor="hand2")
+        lbl.bind("<Button-3>", lambda _e: self._clear_bind(attr, lbl))
         self.bind_labels[attr] = lbl
+        self._note(parent, "click, release everything, then press the key you "
+                           "want. esc cancels, delete clears.")
+
+    def _clear_bind(self, attr, lbl):
+        setattr(self.cfg, attr, 0)
+        lbl.config(text="none", fg=UI["dim"])
+
+    def _capture(self, attr, lbl):
+        """Click a row, release everything, press the key you want.
+
+        Three things make this behave, and the old version had none of them:
+
+        * **A clean state first.** The opening click and anything else already
+          held is waited out, so a resting hand never wins the capture. Only
+          once everything is up does a press count.
+        * **Press order.** Fresh presses are scanned mouse-first, then digits and
+          letters. Walking virtual-key codes upward hands the bind to the lowest
+          number that is down, which is always the left mouse button.
+        * **An exit.** esc cancels, delete clears, right-click on the row clears
+          it too, and the window reverts after eight seconds.
+        """
+        if self.capture:
+            return
+        self.capture = attr
+        started = time.monotonic()
+        order = scan_order()
+        armed = {"ready": False}
+        lbl.config(text="release, then press", fg=UI["warn"])
+
+        def restore():
+            self.capture = None
+            value = int(getattr(self.cfg, attr))
+            lbl.config(text=key_name(value),
+                       fg=UI["dim"] if value <= 0 else UI["accent2"])
+
+        def poll():
+            if self.capture != attr:
+                return                       # another row took over
+            if time.monotonic() - started > 8.0:
+                restore()
+                return
+            if key_down(VK_ESC):
+                restore()
+                return
+            if key_down(0x2E):               # delete
+                setattr(self.cfg, attr, 0)
+                restore()
+                return
+            if not armed["ready"]:
+                # Wait for a genuinely quiet keyboard and mouse. The click that
+                # opened this row is still down on the first poll.
+                if time.monotonic() - started < 0.12:
+                    self.win.after(30, poll)
+                    return
+                if any(key_down(vk) for vk in MOUSE_KEYS):
+                    self.win.after(30, poll)
+                    return
+                armed["ready"] = True
+                lbl.config(text="press a key", fg=UI["warn"])
+                self.win.after(30, poll)
+                return
+            for vk in order:
+                if key_down(vk):
+                    setattr(self.cfg, attr, vk)
+                    restore()
+                    return
+            self.win.after(30, poll)
+
+        self.win.after(30, poll)
 
     def _colour(self, parent, attr, text):
         row = self._row(parent, text)
@@ -608,40 +713,6 @@ class Menu:
         swatch.bind("<Button-1>", lambda _e: entry.focus_set())
         paint()
         self.colour_labels[attr] = (swatch, entry, paint)
-
-    def _capture(self, attr, lbl):
-        """Click a bind, press a key. Polls GetAsyncKeyState so it works while the
-        panel is not focused, and waits for the opening click to be released."""
-        if self.capture:
-            return
-        self.capture = attr
-        lbl.config(text="press a key", fg=UI["warn"])
-        started = time.monotonic()
-
-        def restore():
-            self.capture = None
-            lbl.config(text=key_name(int(getattr(self.cfg, attr))),
-                       fg=UI["accent2"])
-
-        def poll():
-            elapsed = time.monotonic() - started
-            if elapsed > 6.0:
-                restore()
-                return
-            mouse_down = any(key_down(v) for v in (0x01, 0x02, 0x04, 0x05, 0x06))
-            if elapsed < 0.25 or mouse_down:
-                self.win.after(40, poll)
-                return
-            for vk in list(range(0x01, 0x07)) + list(range(0x08, 0xFE)):
-                if vk in (VK_F1, VK_F2, VK_X, VK_ESC):
-                    continue
-                if key_down(vk):
-                    setattr(self.cfg, attr, vk)
-                    restore()
-                    return
-            self.win.after(40, poll)
-
-        self.win.after(40, poll)
 
     # -- pages ------------------------------------------------------------
 
@@ -784,9 +855,13 @@ class Menu:
         for attr, lbl in self.bind_labels.items():
             if self.capture == attr:
                 continue
-            text = key_name(int(getattr(self.cfg, attr)))
+            value = int(getattr(self.cfg, attr))
+            text = key_name(value)
             if lbl.cget("text") != text:
                 lbl.config(text=text)
+            want_fg = UI["dim"] if value <= 0 else UI["accent2"]
+            if lbl.cget("fg") != want_fg:
+                lbl.config(fg=want_fg)
         for attr, lbl in self.enum_labels.items():
             values = ENUMS[attr]
             text = values[int(getattr(self.cfg, attr)) % len(values)]
