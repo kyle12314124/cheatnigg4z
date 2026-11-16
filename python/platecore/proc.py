@@ -1,0 +1,309 @@
+"""The OS layer: process handle, memory reads, input, window focus.
+
+Everything above this module talks in ints and tuples; everything Windows-shaped
+stops here.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import ctypes.wintypes as wt
+import struct
+import time
+
+k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+u32 = ctypes.WinDLL("user32", use_last_error=True)
+
+PROCESS_QUERY_INFORMATION = 0x0400
+PROCESS_VM_READ = 0x0010
+TH32CS_SNAPPROCESS = 0x00000002
+TH32CS_SNAPMODULE = 0x00000008
+TH32CS_SNAPMODULE32 = 0x00000010
+INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+MAX_PATH = 260
+
+GAME_EXE = "cs2.exe"
+GAME_MODULE = "client.dll"
+
+# Click-through is done in the window procedure, not with extended styles: see
+# ui.Overlay.click_through for why the style route is a trap.
+GWLP_WNDPROC = -4
+WM_NCHITTEST = 0x0084
+HTTRANSPARENT = -1
+SW_RESTORE = 9
+WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM,
+                             wt.LPARAM)
+WNDENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+_WND_HOOKS = []                  # callbacks must outlive the call that made them
+
+k32.OpenProcess.restype = wt.HANDLE
+k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+k32.CloseHandle.argtypes = [wt.HANDLE]
+k32.ReadProcessMemory.restype = wt.BOOL
+k32.ReadProcessMemory.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
+                                  ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+
+u32.GetForegroundWindow.restype = wt.HWND
+u32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+u32.IsWindowVisible.argtypes = [wt.HWND]
+u32.EnumWindows.argtypes = [WNDENUMPROC, wt.LPARAM]
+u32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+u32.GetWindowTextW.argtypes = [wt.HWND, wt.WCHAR * 512, ctypes.c_int]
+u32.SwitchToThisWindow.argtypes = [wt.HWND, wt.BOOL]
+u32.SetForegroundWindow.argtypes = [wt.HWND]
+u32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+u32.SendInput.argtypes = [wt.UINT, ctypes.c_void_p, ctypes.c_int]
+u32.SendInput.restype = wt.UINT
+u32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+u32.GetAsyncKeyState.restype = ctypes.c_short
+
+
+class PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [("dwSize", wt.DWORD), ("cntUsage", wt.DWORD),
+                ("th32ProcessID", wt.DWORD), ("th32DefaultHeapID", ctypes.c_void_p),
+                ("th32ModuleID", wt.DWORD), ("cntThreads", wt.DWORD),
+                ("th32ParentProcessID", wt.DWORD), ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wt.DWORD), ("szExeFile", wt.WCHAR * MAX_PATH)]
+
+
+class MODULEENTRY32W(ctypes.Structure):
+    _fields_ = [("dwSize", wt.DWORD), ("th32ModuleID", wt.DWORD),
+                ("th32ProcessID", wt.DWORD), ("GlblcntUsage", wt.DWORD),
+                ("ProccntUsage", wt.DWORD), ("modBaseAddr", ctypes.c_void_p),
+                ("modBaseSize", wt.DWORD), ("hModule", wt.HMODULE),
+                ("szModule", wt.WCHAR * 256), ("szExePath", wt.WCHAR * MAX_PATH)]
+
+
+k32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+k32.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+k32.Module32FirstW.argtypes = [wt.HANDLE, ctypes.POINTER(MODULEENTRY32W)]
+k32.Module32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(MODULEENTRY32W)]
+
+
+def find_pid(name: str) -> int:
+    snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snap == INVALID_HANDLE_VALUE:
+        return 0
+    entry = PROCESSENTRY32W()
+    entry.dwSize = ctypes.sizeof(entry)
+    pid = 0
+    try:
+        ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            if entry.szExeFile.lower() == name.lower():
+                pid = entry.th32ProcessID
+                break
+            ok = k32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        k32.CloseHandle(snap)
+    return pid
+
+
+def find_module(pid: int, name: str):
+    """(base, size) of a module in a process, (0, 0) if it is not loaded yet."""
+    snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32,
+                                        pid)
+    if snap == INVALID_HANDLE_VALUE:
+        return 0, 0
+    entry = MODULEENTRY32W()
+    entry.dwSize = ctypes.sizeof(entry)
+    base = size = 0
+    try:
+        ok = k32.Module32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            if entry.szModule.lower() == name.lower():
+                base = int(entry.modBaseAddr or 0)
+                size = int(entry.modBaseSize)
+                break
+            ok = k32.Module32NextW(snap, ctypes.byref(entry))
+    finally:
+        k32.CloseHandle(snap)
+    return base, size
+
+
+class Proc:
+    """One handle, one read primitive. Everything else is layered on read()."""
+
+    def __init__(self, exe: str = GAME_EXE, module: str = GAME_MODULE):
+        self.pid = find_pid(exe)
+        if not self.pid:
+            raise RuntimeError(f"{exe} is not running")
+        self.handle = k32.OpenProcess(
+            PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, False, self.pid)
+        if not self.handle:
+            raise RuntimeError(
+                f"OpenProcess failed (error {ctypes.get_last_error()}) - "
+                "run as admin if CS2 runs as admin")
+        self.client, self.client_size = find_module(self.pid, module)
+        if not self.client:
+            raise RuntimeError(f"{module} not found in pid {self.pid}")
+        self.end = self.client + self.client_size
+        self.reads = 0
+        self.failed = 0
+
+    def close(self):
+        if self.handle:
+            k32.CloseHandle(self.handle)
+            self.handle = None
+
+    def read(self, addr: int, size: int):
+        if not addr or size <= 0 or size > 0x1000000:
+            return None
+        buf = ctypes.create_string_buffer(size)
+        got = ctypes.c_size_t(0)
+        self.reads += 1
+        if not k32.ReadProcessMemory(self.handle, ctypes.c_void_p(addr), buf,
+                                     ctypes.c_size_t(size), ctypes.byref(got)):
+            self.failed += 1
+            return None
+        if got.value != size:
+            self.failed += 1
+            return None
+        return buf.raw
+
+    def u64(self, addr: int, default: int = 0) -> int:
+        raw = self.read(addr, 8)
+        return struct.unpack("<Q", raw)[0] if raw else default
+
+    def u32(self, addr: int, default: int = 0) -> int:
+        raw = self.read(addr, 4)
+        return struct.unpack("<I", raw)[0] if raw else default
+
+    def i32(self, addr: int, default: int = 0) -> int:
+        raw = self.read(addr, 4)
+        return struct.unpack("<i", raw)[0] if raw else default
+
+    def f32(self, addr: int, default: float = 0.0) -> float:
+        raw = self.read(addr, 4)
+        return struct.unpack("<f", raw)[0] if raw else default
+
+    def u8(self, addr: int, default: int = 0) -> int:
+        raw = self.read(addr, 1)
+        return raw[0] if raw else default
+
+    def wstr(self, addr: int, chars: int = 32) -> str:
+        raw = self.read(addr, chars * 2)
+        if not raw:
+            return ""
+        try:
+            text = raw.decode("utf-16-le", "ignore")
+        except Exception:
+            return ""
+        return text.split("\x00", 1)[0].strip()
+
+    def vec3(self, addr: int, default=(0.0, 0.0, 0.0)):
+        raw = self.read(addr, 12)
+        return struct.unpack("<3f", raw) if raw else default
+
+    def module_ptr(self, offset: int) -> int:
+        return self.u64(self.client + offset)
+
+    def in_module(self, addr: int) -> bool:
+        return self.client <= addr < self.end
+
+
+# ------------------------------------------------------------------- windows
+
+def find_game_window(pid: int) -> int:
+    """The widest visible top-level window that belongs to the game.
+
+    Its only use is handing focus back: CS2 hides the hardware cursor only while
+    its own window is active, so the moment one of ours takes focus the cursor
+    appears, the game stops reading raw mouse, and the aim drags that arrow
+    around the desktop."""
+    found = []
+
+    def visit(hwnd, _lp):
+        owner = wt.DWORD()
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value == pid and u32.IsWindowVisible(hwnd):
+            rect = wt.RECT()
+            if u32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                area = (rect.right - rect.left) * (rect.bottom - rect.top)
+                found.append((area, hwnd))
+        return True
+
+    cb = WNDENUMPROC(visit)
+    _WND_HOOKS.append(cb)
+    u32.EnumWindows(cb, 0)
+    best, best_area = 0, 0
+    for area, hwnd in found:
+        if area > best_area:
+            best, best_area = hwnd, area
+    return best
+
+
+def focus_window(hwnd: int) -> bool:
+    """Give the game focus back. SwitchToThisWindow works from a background
+    process, which SetForegroundWindow on its own does not."""
+    if not hwnd:
+        return False
+    hwnd = wt.HWND(hwnd)
+    if u32.GetForegroundWindow() == hwnd:
+        return True
+    u32.SwitchToThisWindow(hwnd, True)
+    if u32.GetForegroundWindow() == hwnd:
+        return True
+    u32.SetForegroundWindow(hwnd)
+    return u32.GetForegroundWindow() == hwnd
+
+
+def foreground_is(pid: int) -> bool:
+    hwnd = u32.GetForegroundWindow()
+    if not hwnd:
+        return False
+    owner = wt.DWORD()
+    u32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+    return owner.value == pid
+
+
+# --------------------------------------------------------------------- input
+
+MOUSEEVENTF_MOVE = 0x0001
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+INPUT_MOUSE = 0
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", wt.LONG), ("dy", wt.LONG), ("mouseData", wt.DWORD),
+                ("dwFlags", wt.DWORD), ("time", wt.DWORD),
+                ("dwExtraInfo", ctypes.c_size_t)]
+
+
+class INPUT(ctypes.Structure):
+    class _U(ctypes.Union):
+        _fields_ = [("mi", MOUSEINPUT)]
+
+    _anonymous_ = ("u",)
+    _fields_ = [("type", wt.DWORD), ("u", _U)]
+
+
+def _send(mi: MOUSEINPUT):
+    inp = INPUT(type=INPUT_MOUSE, u=INPUT._U(mi=mi))
+    u32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(inp))
+
+
+def move_mouse(dx: int, dy: int):
+    if dx or dy:
+        _send(MOUSEINPUT(dx=int(dx), dy=int(dy), dwFlags=MOUSEEVENTF_MOVE))
+
+
+def mouse_down():
+    _send(MOUSEINPUT(dwFlags=MOUSEEVENTF_LEFTDOWN))
+
+
+def mouse_up():
+    _send(MOUSEINPUT(dwFlags=MOUSEEVENTF_LEFTUP))
+
+
+def click(hold_ms: float = 12.0):
+    mouse_down()
+    time.sleep(hold_ms / 1000.0)
+    mouse_up()
+
+
+def key_down(vk: int) -> bool:
+    return bool(u32.GetAsyncKeyState(int(vk)) & 0x8000)

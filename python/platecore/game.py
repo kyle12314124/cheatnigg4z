@@ -1,0 +1,750 @@
+"""Reading the game.
+
+Two ideas hold this together.
+
+**Anchors are resolved, not trusted.** `offsets.cfg` may carry several values for
+`dwEntityList` and friends; each is validated against the live process and the
+first one that produces a coherent chunk table wins. A CS2 patch then costs a new
+number in a list, not a new build.
+
+**The slot pitch is measured.** A chunk read at the wrong pitch never touches
+offset 0 of an entry, so the entity list renders as unrelated objects and the
+ESP is empty while the server in front of you is full. It is found by locating
+our own pawn, and - when there is no pawn to anchor on - by scoring each
+candidate pitch on how many plausible bodies it yields.
+"""
+
+from __future__ import annotations
+
+import struct
+import threading
+import time
+
+from .mathx import (CHUNK_COUNT, PITCH_CANDIDATES, dist3, plausible)
+from .offsets import Offsets
+from .proc import Proc
+
+# Bone indices as this build orders them: pelvis, spine chain, legs 17-22.
+PELVIS, SPINE1, SPINE2, SPINE3, NECK, HEAD = 0, 2, 3, 4, 5, 6
+L_SHLDR, R_SHLDR, L_ELBOW, R_ELBOW, L_HAND, R_HAND = 8, 9, 10, 14, 11, 15
+L_HIP, R_HIP, L_KNEE, R_KNEE, L_FOOT, R_FOOT = 17, 20, 18, 21, 19, 22
+
+SKELETON_CHAINS = (
+    ((PELVIS, SPINE1, SPINE2, SPINE3, NECK, HEAD), 1.15),
+    ((SPINE3, L_SHLDR, L_ELBOW, L_HAND), 0.90),
+    ((SPINE3, R_SHLDR, R_ELBOW, R_HAND), 0.90),
+    ((PELVIS, L_HIP, L_KNEE, L_FOOT), 0.95),
+    ((PELVIS, R_HIP, R_KNEE, R_FOOT), 0.95),
+)
+
+BODY_BONES = (HEAD, PELVIS, SPINE1, SPINE2, SPINE3, NECK, L_SHLDR, R_SHLDR,
+              L_ELBOW, R_ELBOW, L_HAND, R_HAND, L_HIP, R_HIP, L_KNEE, R_KNEE,
+              L_FOOT, R_FOOT)
+
+# Aim bones, best first. Falls back along the chain when a skeleton is partial.
+AIM_BONES = ((HEAD,), (NECK, HEAD), (SPINE3, SPINE2), (PELVIS, SPINE1))
+
+HEAP_LO, HEAP_HI = 0x10000, 0x7F0000000000
+
+# A handful of weapon ids, so the label is not a bare number. Unknown ids fall
+# back to the raw value rather than a wrong name.
+WEAPONS = {
+    1: "deagle", 2: "elite", 3: "fiveseven", 4: "glock", 7: "ak47", 8: "aug",
+    9: "awp", 10: "famas", 11: "g3sg1", 13: "galil", 14: "m249", 16: "m4a4",
+    17: "mac10", 19: "p90", 24: "ump45", 25: "xm1014", 26: "bizon",
+    27: "mag7", 28: "negev", 29: "sawedoff", 30: "tec9", 31: "taser",
+    32: "hkp2000", 33: "mp7", 34: "mp9", 35: "nova", 36: "p250",
+    38: "scar20", 39: "sg556", 40: "ssg08", 60: "m4a1_silencer", 61: "usp_silencer",
+    63: "cz75a", 64: "revolver", 43: "flashbang", 44: "hegrenade",
+    45: "smokegrenade", 46: "molotov", 47: "decoy", 48: "incgrenade",
+    49: "c4", 59: "knife",
+}
+
+
+class Entity:
+    """One body on the server, as far as a read-only external can know it."""
+
+    __slots__ = ("index", "pawn", "health", "team", "life", "origin", "head",
+                 "bones", "dormant", "friendly", "known_team", "by_class",
+                 "armour", "spotted", "weapon", "eye", "eye_ang", "name",
+                 "dist", "last_seen")
+
+    def __init__(self, index: int, pawn: int):
+        self.index = index
+        self.pawn = pawn
+        self.health = 0
+        self.team = 0
+        self.life = 0
+        self.origin = None
+        self.head = None
+        self.bones: dict[int, tuple] = {}
+        self.dormant = False
+        self.friendly = False
+        self.known_team = False
+        self.by_class = False
+        self.armour = -1
+        self.spotted = 0
+        self.weapon = ""
+        self.eye = None
+        self.eye_ang = None
+        self.name = ""
+        self.dist = 0.0
+        self.last_seen = 0.0
+
+
+class Game:
+    def __init__(self, proc: Proc, off: Offsets):
+        self.p = proc
+        self.off = off
+        self.lock = threading.RLock()
+        self.scan_lock = threading.Lock()
+        self.chunk_cache: dict[int, tuple[float, bytes]] = {}
+        self.bone_cache: dict[int, tuple[int, int, int]] = {}
+        self.bone_fail: dict[int, float] = {}
+        self.last_origin: dict[int, tuple] = {}
+        self.anchors: dict[str, int] = {}
+        self.names: dict[int, str] = {}
+        self.pitch = 0
+        self.pitch_at = 0.0
+        self.pawn_locked = False
+        self.raw_client = 0
+        self.cands: list[Entity] = []
+        self.ctrls: list[Entity] = []
+        self.cands_at = 0.0
+        self.snap_cache: dict[tuple, tuple[float, list, list]] = {}
+        self.bomb = None            # (blow_at, defuse_at, defused, being_defused)
+        self.bomb_at = 0.0
+
+    # -- anchors ----------------------------------------------------------
+
+    def anchor(self, name: str, default: int = 0) -> int:
+        """The offset value that validated for this anchor, or the first
+        candidate as a fallback."""
+        with self.lock:
+            hit = self.anchors.get(name)
+        if hit is not None:
+            return hit
+        cands = self.off.candidates(name)
+        if not cands:
+            return default
+        best = cands[0]
+        for value in cands:
+            if self._valid(name, value):
+                best = value
+                break
+        with self.lock:
+            self.anchors[name] = best
+        return best
+
+    def _valid(self, name: str, value: int) -> bool:
+        """Does this anchor produce something coherent right now?"""
+        ptr = self.p.module_ptr(value)
+        if not ptr or not (HEAP_LO <= ptr < HEAP_HI):
+            return False
+        if name in ("dwEntityList", "dwGameEntitySystem"):
+            real = 0
+            for ci in range(4):
+                chunk = self.p.u64(ptr + self.off.entChunkBase +
+                                   self.off.entChunkStride * ci)
+                if HEAP_LO <= chunk < HEAP_HI:
+                    real += 1
+            return real >= 1
+        if name in ("dwLocalPlayerPawn", "dwLocalPlayerController"):
+            return self.looks_like_entity(ptr)
+        return True
+
+    def reset_anchors(self):
+        with self.lock:
+            self.anchors.clear()
+            self.chunk_cache.clear()
+            self.bone_cache.clear()
+            self.pitch = 0
+            self.pawn_locked = False
+
+    # -- primitives -------------------------------------------------------
+
+    def list_root(self) -> int:
+        return self.p.module_ptr(self.anchor("dwEntityList"))
+
+    def chunk_ptr(self, root: int, chunk_i: int) -> int:
+        return self.p.u64(root + self.off.entChunkBase +
+                          self.off.entChunkStride * chunk_i)
+
+    @staticmethod
+    def real_chunk(chunk: int) -> bool:
+        return HEAP_LO <= chunk < HEAP_HI
+
+    def chunk_bytes(self, chunk: int, pitch: int):
+        span = (self.off.entChunkMask + 1) * pitch
+        now = time.monotonic()
+        with self.lock:
+            hit = self.chunk_cache.get(chunk)
+            if hit and now - hit[0] < 0.10:
+                return hit[1]
+        raw = self.p.read(chunk, span)
+        if raw is None:
+            return None
+        with self.lock:
+            if len(self.chunk_cache) > 8:
+                self.chunk_cache.clear()
+            self.chunk_cache[chunk] = (now, raw)
+        return raw
+
+    # -- slot pitch -------------------------------------------------------
+
+    def probe_pitch(self, force: bool = False) -> int:
+        """The slot pitch: our own pawn first, plausible bodies second."""
+        now = time.monotonic()
+        with self.lock:
+            if not force and self.pawn_locked and self.pitch:
+                return self.pitch
+            if not force and now - self.pitch_at < 2.0:
+                return self.pitch
+            self.pitch_at = now
+
+        root = self.list_root()
+        if not root:
+            return self.pitch
+
+        span = self.off.entChunkMask + 1
+        me, _team = self.local_player()
+
+        if me:
+            for pitch in PITCH_CANDIDATES:
+                for ci in range(CHUNK_COUNT):
+                    chunk = self.chunk_ptr(root, ci)
+                    if not self.real_chunk(chunk):
+                        continue
+                    raw = self.p.read(chunk, span * pitch)
+                    if raw is None:
+                        continue
+                    found = False
+                    for slot in range(span):
+                        if struct.unpack_from("<Q", raw, slot * pitch)[0] == me:
+                            found = True
+                            break
+                    if not found:
+                        continue
+                    hits = 0
+                    for slot in range(span):
+                        ent = struct.unpack_from("<Q", raw, slot * pitch)[0]
+                        if not ent:
+                            continue
+                        if self.p.in_module(self.p.u64(ent)):
+                            hits += 1
+                    if hits:
+                        with self.lock:
+                            self.pitch = pitch
+                            self.pawn_locked = True
+                            self.chunk_cache.clear()
+                        return pitch
+                    break                  # our chunk decides this pitch
+
+        if self.pitch:
+            return self.pitch          # seeded from plate.ini, nothing better yet
+
+        scores = {}
+        for pitch in PITCH_CANDIDATES:
+            pairs = clients = 0
+            for ci in range(CHUNK_COUNT):
+                chunk = self.chunk_ptr(root, ci)
+                if not self.real_chunk(chunk):
+                    continue
+                raw = self.p.read(chunk, span * pitch)
+                if raw is None:
+                    continue
+                for slot in range(span):
+                    ent = struct.unpack_from("<Q", raw, slot * pitch)[0]
+                    if not ent:
+                        continue
+                    if not self.p.in_module(self.p.u64(ent)):
+                        continue
+                    clients += 1
+                    scalars = self.read_pawn(ent)
+                    if scalars and scalars[0] and 0 < scalars[1] <= 100:
+                        pairs += 1
+            scores[pitch] = pairs * 4 + clients
+
+        ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+        best, score = ranked[0]
+        if score > ranked[1][1]:
+            with self.lock:
+                self.pitch = best
+                self.chunk_cache.clear()
+            return best
+        return self.pitch
+
+    @property
+    def pitch_in_use(self) -> int:
+        return self.pitch or self.off.entStride
+
+    # -- pawn reads -------------------------------------------------------
+
+    def read_pawn(self, pawn: int):
+        """One bulk read for the scalars: (scene, health, life, team)."""
+        lo, hi = self.off.m_pGameSceneNode, self.off.m_iTeamNum
+        if hi <= lo or hi - lo > 0x800:
+            return None
+        raw = self.p.read(pawn + lo, hi + 1 - lo)
+        if raw is None:
+            return None
+
+        def rel(off: int) -> int:
+            return off - lo
+
+        scene = struct.unpack_from("<Q", raw, rel(lo))[0]
+        health = struct.unpack_from("<i", raw, rel(self.off.m_iHealth))[0]
+        life = raw[rel(self.off.m_lifeState)]
+        team = raw[rel(hi)]
+        return scene, health, life, team
+
+    def looks_like_entity(self, addr: int) -> bool:
+        if not addr:
+            return False
+        return self.p.in_module(self.p.u64(addr))
+
+    def scene_of(self, pawn: int) -> int:
+        return self.p.u64(pawn + self.off.m_pGameSceneNode)
+
+    def origin_of(self, pawn: int):
+        sn = self.scene_of(pawn)
+        if not sn:
+            return None
+        v = self.p.vec3(sn + self.off.snAbsOrigin)
+        return v if plausible(v) else None
+
+    def is_dormant(self, pawn: int) -> bool:
+        sn = self.scene_of(pawn)
+        if not sn:
+            return True
+        return self.p.u8(sn + self.off.snDormant) != 0
+
+    def local_player(self):
+        """(pawn, team): the static slot, then controller -> handle, then the
+        controller's own team, which survives death and spectating."""
+        direct = self.p.module_ptr(self.anchor("dwLocalPlayerPawn"))
+        if self.looks_like_entity(direct):
+            s = self.read_pawn(direct)
+            if s and s[3] in (2, 3):
+                return direct, s[3]
+
+        ctrl = self.p.module_ptr(self.anchor("dwLocalPlayerController"))
+        if not ctrl:
+            return (direct, 0) if direct else (0, 0)
+        ctrl_team = self.p.u8(ctrl + self.off.m_iTeamNum)
+
+        handle = self.p.u32(ctrl + self.off.m_hPlayerPawn) & 0x7FFF
+        via_ctrl = self.entity(handle) if handle else 0
+        if self.looks_like_entity(via_ctrl):
+            team = self.p.u8(via_ctrl + self.off.m_iTeamNum)
+            if team not in (2, 3):
+                team = ctrl_team
+            if team in (2, 3):
+                return via_ctrl, team
+        if ctrl_team in (2, 3):
+            return direct, ctrl_team
+        return (direct, 0) if direct else (0, 0)
+
+    def entity(self, idx: int) -> int:
+        if idx < 0 or idx >= 0x10000:
+            return 0
+        root = self.list_root()
+        if not root:
+            return 0
+        chunk = self.chunk_ptr(root, idx >> self.off.entChunkShift)
+        if not self.real_chunk(chunk):
+            return 0
+        raw = self.chunk_bytes(chunk, self.pitch_in_use)
+        if raw is None:
+            return 0
+        off = (idx & self.off.entChunkMask) * self.pitch_in_use
+        if off + 8 > len(raw):
+            return 0
+        return struct.unpack_from("<Q", raw, off)[0]
+
+    def eye_position(self, pawn: int):
+        origin = self.origin_of(pawn)
+        if origin is None:
+            return None
+        view = self.p.vec3(pawn + self.off.m_vecViewOffset, (0.0, 0.0, 64.0))
+        return (origin[0] + view[0], origin[1] + view[1], origin[2] + view[2])
+
+    def eye_angles(self, pawn: int):
+        return self.p.vec3(pawn + self.off.m_angEyeAngles)
+
+    def spotted(self, pawn: int) -> int:
+        base = self.p.u64(pawn + self.off.m_entitySpottedState)
+        if not base:
+            return 0
+        return self.p.u8(base + self.off.spotted_bSpotted)
+
+    def armour_of(self, pawn: int) -> int:
+        off = self.off.optional("m_ArmorValue")
+        if not off:
+            return -1
+        v = self.p.u8(pawn + off)
+        return v if 0 <= v <= 100 else -1
+
+    def weapon_of(self, pawn: int) -> str:
+        services = self.off.optional("m_pWeaponServices")
+        handle = self.off.optional("m_hActiveWeapon")
+        if not services or not handle:
+            return ""
+        svc = self.p.u64(pawn + services)
+        if not svc:
+            return ""
+        idx = self.p.u32(svc + handle) & 0xFFF
+        if not idx:
+            return ""
+        ent = self.entity(idx)
+        if not ent:
+            return ""
+        attr = self.off.optional("m_AttributeManager")
+        item = self.off.optional("m_Item")
+        defidx = self.off.optional("m_iItemDefinitionIndex")
+        if not (attr and item and defidx):
+            return ""
+        base = self.p.u64(ent + attr)
+        if not base:
+            return ""
+        sid = self.p.u32(base + item + defidx) & 0xFFFF
+        return WEAPONS.get(sid, "")
+
+    def controller_names(self) -> dict:
+        """pawn pointer -> sanitised player name, from the controller objects.
+
+        Controllers sit in the same list as pawns and carry health 0, which is
+        exactly what keeps them out of the body set - so they are walked once
+        here and their `m_hPlayerPawn` handle is followed back to a pawn."""
+        names = {}
+        pawn_off = self.off.m_hPlayerPawn
+        name_off = self.off.m_sSanitizedPlayerName
+        if not pawn_off or not name_off:
+            return names
+        with self.lock:
+            controllers = list(self.ctrls)
+        for c in controllers:
+            handle = self.p.u32(c.pawn + pawn_off) & 0x7FFF
+            if not handle:
+                continue
+            pawn = self.entity(handle)
+            if not pawn:
+                continue
+            text = self.p.wstr(c.pawn + name_off, 32)
+            if text and text.isprintable():
+                names[pawn] = text
+        return names
+
+    # -- bones ------------------------------------------------------------
+
+    def _score_bones(self, array: int, stride: int, pos: int, origin) -> int:
+        if not array:
+            return 0
+        raw = self.p.read(array, stride * (R_FOOT + 1) + pos)
+        if raw is None:
+            return 0
+        hits = 0
+        verts: list = []
+        for b in range(R_FOOT + 1):
+            o = b * stride + pos
+            if o + 12 > len(raw):
+                verts.append(None)
+                continue
+            v = struct.unpack_from("<3f", raw, o)
+            verts.append(v)
+            if plausible(v) and dist3(v, origin) < 150.0:
+                hits += 1
+        score = hits
+        pelvis = verts[PELVIS]
+        if pelvis and plausible(pelvis) and dist3(pelvis, origin) < 48.0:
+            score += 6
+        head = verts[HEAD]
+        if head and plausible(head):
+            dz = head[2] - origin[2]
+            if 40.0 < dz < 120.0:
+                score += 6
+            if dist3(head, origin) < 120.0:
+                score += 3
+        return score
+
+    def bone_layout(self, pawn: int):
+        """(array, stride, pos) for this pawn's skeleton, located by shape: the
+        pelvis sits on the origin and the head 40-120 units above it."""
+        sn = self.scene_of(pawn)
+        if not sn:
+            return None
+        with self.lock:
+            hit = self.bone_cache.get(sn)
+            failed_at = self.bone_fail.get(sn)
+        if hit:
+            return hit
+        origin = self.origin_of(pawn)
+        if origin is None:
+            return None
+        now = time.monotonic()
+        if failed_at and now - failed_at < 1.5:
+            return None
+
+        offsets = []
+        if self.off.get("snBoneArray"):
+            offsets.append(self.off.snBoneArray)
+        offsets += [0x1C0, 0x1E0, 0x1A0, 0x1B0, 0x180, 0x160]
+        offsets += list(range(0x100, 0x340 + 1, 8))
+
+        best, best_score = None, 0
+        for o in offsets:
+            cand = self.p.u64(sn + o)
+            if not cand or cand < 0x10000:
+                continue
+            for pos in (0x0, 0xC, 0x10):
+                score = self._score_bones(cand, 0x20, pos, origin)
+                if score > best_score:
+                    best, best_score = (cand, 0x20, pos), score
+            if best_score >= 28:
+                break
+
+        with self.lock:
+            if best and best_score >= 12:
+                if len(self.bone_cache) > 512:
+                    self.bone_cache.clear()
+                self.bone_cache[sn] = best
+            else:
+                self.bone_fail[sn] = now
+                best = None
+        return best
+
+    def bones_of(self, pawn: int, wanted) -> dict:
+        layout = self.bone_layout(pawn)
+        if not layout or not wanted:
+            return {}
+        array, stride, pos = layout
+        wanted = sorted(wanted)
+        first, last = wanted[0], wanted[-1]
+        raw = self.p.read(array + first * stride + pos,
+                          (last - first) * stride + 12)
+        if raw is None:
+            return {}
+        out = {}
+        for b in wanted:
+            o = (b - first) * stride
+            if o + 12 > len(raw):
+                continue
+            v = struct.unpack_from("<3f", raw, o)
+            if plausible(v):
+                out[b] = v
+        return out
+
+    # -- the list ---------------------------------------------------------
+
+    def scan(self) -> list:
+        """One pass over every chunk: 32 bulk reads of 512 slots."""
+        with self.scan_lock:
+            self.probe_pitch()
+            root = self.list_root()
+            if not root:
+                return []
+            pitch = self.pitch_in_use
+            shift = self.off.entChunkShift
+            mask = self.off.entChunkMask
+            me, _team = self.local_player()
+            ref_vt = self.p.u64(me) if me else 0
+
+            found: list[Entity] = []
+            ctrls: list[Entity] = []
+            seen: set[int] = set()
+            raw_client = 0
+            for ci in range(CHUNK_COUNT):
+                chunk = self.chunk_ptr(root, ci)
+                if not self.real_chunk(chunk):
+                    continue
+                raw = self.chunk_bytes(chunk, pitch)
+                if raw is None:
+                    continue
+                base = ci << shift
+                for slot in range(mask + 1):
+                    o = slot * pitch
+                    if o + 8 > len(raw):
+                        break
+                    pawn = struct.unpack_from("<Q", raw, o)[0]
+                    if not pawn or pawn in seen:
+                        continue
+                    vt = self.p.u64(pawn)
+                    if not self.p.in_module(vt):
+                        continue
+                    raw_client += 1
+                    by_class = bool(ref_vt) and vt == ref_vt
+                    scalars = self.read_pawn(pawn)
+                    if scalars is None:
+                        continue
+                    _scene, health, life, team = scalars
+                    # A live pawn is health 1..100. Controllers share every other
+                    # field - same offsets, team, scene node - but carry health 0,
+                    # which keeps them out of the body set without needing to
+                    # match our own class. Depending on the class alone was a
+                    # trap: while spectating, every player in the match was
+                    # dropped. Controllers are kept aside instead of discarded,
+                    # because they are the only source of player names.
+                    seen.add(pawn)
+                    if not by_class and not (0 < health <= 100):
+                        ctrls.append(Entity(base + slot, pawn))
+                    else:
+                        found.append(Entity(base + slot, pawn))
+            with self.lock:
+                self.cands = found
+                self.ctrls = ctrls
+                self.cands_at = time.monotonic()
+                self.raw_client = raw_client
+                self.snap_cache.clear()
+            return found
+
+    def snapshot(self, team: int, me: int, include_team: bool = True,
+                 need_spotted: bool = False, need_weapon: bool = False,
+                 need_armour: bool = False):
+        """(entities, drops) - everything the draw and the aim need, plus the
+        reason each candidate was left out.
+
+        Cached for 8 ms: the aim thread asks 250 times a second and the renderer
+        60, and both would otherwise pay for the same reads twice."""
+        key = (team, me, include_team, need_spotted, need_weapon, need_armour)
+        now = time.monotonic()
+        with self.lock:
+            hit = self.snap_cache.get(key)
+            if hit and now - hit[0] < 0.008:
+                return hit[1], hit[2]
+
+        if not self.cands or now - self.cands_at > 0.40:
+            if not self.cands and now - self.cands_at < 0.25:
+                return [], []
+            self.scan()
+            self.names = self.controller_names()
+
+        out: list[Entity] = []
+        drops: list[tuple[int, str]] = []
+
+        for c in list(self.cands):
+            if c.pawn == me:
+                continue                                  # never draw ourselves
+            scalars = self.read_pawn(c.pawn)
+            if scalars is None:
+                drops.append((c.index, "unreadable pawn"))
+                continue
+            _scene, health, life, pteam = scalars
+
+            if health <= 0:
+                drops.append((c.index, "dead" if health == 0 else "health < 0"))
+                continue
+
+            e = Entity(c.index, c.pawn)
+            e.health = health
+            e.life = life
+            e.team = pteam
+            e.known_team = pteam in (2, 3)
+            e.friendly = e.known_team and pteam == team
+            e.by_class = c.by_class
+            e.name = self.names.get(c.pawn, "")
+
+            if not e.known_team and not e.by_class and not (0 < health <= 100):
+                drops.append((c.index, "unknown team and class"))
+                continue
+            if e.friendly and not include_team:
+                drops.append((c.index, "teammate (aim view)"))
+                continue
+
+            origin = self.origin_of(c.pawn)
+            dormant = self.is_dormant(c.pawn)
+            if origin is None:
+                with self.lock:
+                    cached = self.last_origin.get(c.pawn)
+                if cached is None:
+                    drops.append((c.index, "no origin, never seen"))
+                    continue
+                origin = cached
+            elif not dormant:
+                with self.lock:
+                    if len(self.last_origin) > 256:
+                        self.last_origin.clear()
+                    self.last_origin[c.pawn] = origin
+
+            e.origin = origin
+            e.dormant = dormant
+            e.bones = self.bones_of(c.pawn, BODY_BONES)
+            head = e.bones.get(HEAD)
+            e.head = head if head else (origin[0], origin[1], origin[2] + 72.0)
+            e.last_seen = now
+
+            if need_spotted:
+                e.spotted = self.spotted(c.pawn)
+            if need_weapon:
+                e.weapon = self.weapon_of(c.pawn)
+            if need_armour:
+                e.armour = self.armour_of(c.pawn)
+            out.append(e)
+
+        with self.lock:
+            if len(self.snap_cache) > 8:
+                self.snap_cache.clear()
+            self.snap_cache[key] = (now, out, drops)
+        return out, drops
+
+    # -- camera -----------------------------------------------------------
+
+    def camera(self, pawn: int, recoil_scale: float = 1.0):
+        eye = self.eye_position(pawn)
+        if eye is None:
+            return None
+        ang = self.eye_angles(pawn)
+        if recoil_scale:
+            punch = self.read_punch(pawn)
+            if punch:
+                ang = (ang[0] - punch[0] * recoil_scale,
+                       ang[1] - punch[1] * recoil_scale, 0.0)
+        return eye, ang
+
+    def read_punch(self, pawn: int):
+        """Aim punch while firing, so the ESP does not climb with recoil."""
+        if self.p.i32(pawn + self.off.m_iShotsFired) <= 0:
+            return None
+        base = self.p.u64(pawn + self.off.m_pAimPunchServices)
+        if not base:
+            return None
+        v = self.p.vec3(base + self.off.vecPunchAngle)
+        if not v or (v[0] == 0.0 and v[1] == 0.0):
+            return None
+        return v
+
+    # -- bomb -------------------------------------------------------------
+
+    def read_bomb(self):
+        """(seconds_left, defuse_seconds, defused, being_defused) or None.
+
+        Needs the optional C4 fields; with them unset this returns None and the
+        panel simply does not draw a timer."""
+        blow_off = self.off.optional("m_flC4Blow")
+        if not blow_off or not self.off.get("dwPlantedC4"):
+            return None
+        now = time.monotonic()
+        if now - self.bomb_at < 0.10:
+            return self.bomb
+        self.bomb_at = now
+        root = self.p.module_ptr(self.anchor("dwPlantedC4"))
+        if not root:
+            self.bomb = None
+            return None
+        ent = self.p.u64(root)
+        if not ent:
+            self.bomb = None
+            return None
+        raw = self.p.read(ent + blow_off, 4)
+        if raw is None:
+            self.bomb = None
+            return None
+        blow = struct.unpack("<f", raw)[0]
+        gv = self.off.get("dwGlobalVars")
+        curtime = self.p.f32(self.p.module_ptr(gv) + 0x30) if gv else 0.0
+        left = blow - curtime if curtime else 0.0
+        if not (0.0 < left < 90.0):
+            self.bomb = None
+            return None
+        result = (left, 0.0, False, False)
+        self.bomb = result
+        return result

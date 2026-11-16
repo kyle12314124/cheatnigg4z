@@ -1,9 +1,8 @@
 # plate — CS2 external ESP + aimbot (Source 2, x64)
 
 Read-only external overlay written in plain Python. It opens `cs2.exe` with
-`PROCESS_VM_READ`, walks the entity list and the bone arrays, and draws boxes,
-skeletons and health bars on a transparent click-through window. `SendInput`
-moves the mouse for the aimbot.
+`PROCESS_VM_READ`, walks the entity list and the bone arrays, and draws onto a
+transparent click-through window. `SendInput` moves the mouse for the aimbot.
 
 No DLL, no injection, no driver, no thread inside the process — nothing of ours
 is ever loaded into the game.
@@ -42,12 +41,13 @@ py -3 python\plate.py
 
 ```
 python plate.py             overlay + aim
-python plate.py --selftest  maths, config and offset parsing - no game needed
+python plate.py --selftest  maths, config, offsets - no game needed
 python plate.py --demo      synthetic bodies on the real overlay - no game needed
-python plate.py --verify    offsets against the live process, one line each
+python plate.py --verify    anchors against the live process
+python plate.py --anchors   every anchor candidate and which one won
 python plate.py --scan      raw entity-list walk, chunk by chunk
 python plate.py --why       every candidate with the reason it was dropped
-python plate.py --dump      every non-null slot, nothing filtered - the list itself
+python plate.py --dump      every non-null slot, nothing filtered
 ```
 
 Run `--selftest` first after installing Python. If it passes, the machine is
@@ -62,8 +62,24 @@ make_dist_python.bat
 writes `dist\plate_python\` and `dist\plate_python.zip`. Send the zip: they
 install Python 3, extract it, start CS2 in fullscreen-windowed, run `run.bat`.
 
+## Offsets
+
+`offsets.cfg` accepts **several values per anchor**, comma separated. The build
+validates each against the live process and keeps the one that produces a
+coherent chunk table, so a CS2 patch costs a new number in a list rather than a
+new build:
+
+```
+dwEntityList 27130E8, 21BD9A0
+```
+
+`python plate.py --anchors` prints the winner next to every candidate, and lists
+the optional feature fields still unset. Fill those from a dump of your own build
+and armour, gear flags, weapon names and the bomb timer light up without touching
+code.
+
 ## Docs
 
-[`python/README.md`](python/README.md) — the read walk, the projection, the
-overlay plumbing (`WM_NCHITTEST`, `WS_EX_NOACTIVATE`, the layered colour key),
-the aim solver, the menu, and what every trace field means.
+[`python/README.md`](python/README.md) — the read walk, anchor resolution, the
+projection, the overlay plumbing (`WM_NCHITTEST`, `WS_EX_NOACTIVATE`, the layered
+colour key), the aim solver, the menu, and what every trace field means.

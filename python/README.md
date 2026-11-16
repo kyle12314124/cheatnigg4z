@@ -8,8 +8,8 @@ run.bat            (or: py -3 plate.py)
 ```
 
 It opens `cs2.exe` with `PROCESS_VM_READ`, reads the entity list and the bone
-arrays, and draws boxes, skeletons and health bars on a transparent,
-click-through window. It never writes to the game, never injects, never loads a
+arrays, and draws onto a transparent, click-through window. `SendInput` moves the
+mouse for the aimbot. It never writes to the game, never injects, never loads a
 driver, never creates a thread inside the process.
 
 ## Requirements
@@ -21,8 +21,7 @@ driver, never creates a thread inside the process.
 - Zero packages. `ctypes` and `tkinter` ship with CPython. If `tkinter` is
   missing, re-run the installer and enable *tcl/tk and IDLE*.
 - CS2 in **fullscreen-windowed**. Exclusive fullscreen hides any overlay.
-- `offsets.cfg` — hex offsets, refreshed after a CS2 patch. The copy next to
-  this script is used first, then `..\offsets.cfg`.
+- `offsets.cfg` — hex offsets, refreshed after a CS2 patch.
 
 ## Keys
 
@@ -36,62 +35,122 @@ driver, never creates a thread inside the process.
 
 Mouse virtual-key codes for `aim.bind` / `trigger.bind` in `plate.ini`:
 `0x01` left, `0x02` right, `0x04` middle, `0x05` X1, `0x06` X2. Any keyboard
-VK works too (`0x10` shift, `0x12` alt, `0x41` A …).
+VK works too (`0x10` shift, `0x12` alt, `0x41` A .).
 
 ## Commands
 
 ```
 python plate.py             overlay + aim
-python plate.py --selftest  maths, config and offset parsing - no game needed
+python plate.py --selftest  maths, config, offsets - no game needed
 python plate.py --demo      synthetic bodies on the real overlay - no game needed
-python plate.py --verify    offsets against the live process, one line each
+python plate.py --verify    anchors against the live process, one line each
+python plate.py --anchors   every anchor candidate and which one won
 python plate.py --scan      raw entity-list walk, chunk by chunk
 python plate.py --why       every candidate with the reason it was dropped
-python plate.py --dump      every non-null slot, nothing filtered - the list itself
+python plate.py --dump      every non-null slot, nothing filtered
 ```
 
-`--selftest` is the first thing to run after installing Python. If it passes,
-the machine is fine and any remaining problem is offsets or a game state.
+`--selftest` is the first thing to run after installing Python. 45 checks, no
+game required: the projection, the aim sign against the projection, the config
+round-trip, the anchor parser, the pitch detector, that every module imports, and
+that every internal call matches its definition.
+
+`--demo` puts four synthetic bodies on the real overlay — boxes, skeletons,
+health bars, eye rays, a radar, one that blinks out and leaves a ghost box. If
+those move smoothly over the desktop, the drawing half is proven and anything
+wrong later is a read.
+
+`--anchors` is the one to run after a CS2 patch:
+
+```
+  anchor                      won         candidates
+  dwEntityList                0x27130E8   0x27130E8, 0x21BD9A0  <-
+  dwLocalPlayerPawn           0x255E658   0x255E658, 0x2553D38  <-
+```
 
 `--dump` is the one to reach for when bodies are missing. `--why` only shows what
 survived the filters; `--dump` shows whether the player was in the entity list at
-all:
+all.
 
-```
-   idx  pointer        vt     hp  tm life  scene          dorm  origin
-    68  0x49673163000  yes   100   0    2 0x49632C78C80  no    1320   -640    44
-  2130  0x4969933B200  yes    94   3    2 0x495BA44EFC0  no    -880    210     0
-```
+## Features
 
-`vt` is whether the object's vtable is inside `client.dll`, `hp`/`tm` are the
-pawn's own health and team, `dorm` is the scene node's dormancy flag, and
-`origin` is the world position if it resolves. A missing player is either absent
-from the list (engine: outside your PVS) or present with `hp 0` (dead) or `vt no`
-(not a client entity at all).
+**ESP**
 
-`--demo` is the other one to keep: four synthetic bodies walk around the real
-overlay with boxes, skeletons, health bars and a blinking one that leaves a grey
-ghost box. If those move smoothly over the desktop, the drawing half is proven
-and anything wrong later is a read.
+| feature | setting |
+|---|---|
+| boxes — full, corner brackets, or both | `esp.box`, `esp.box_style` |
+| dark outline, stippled fill | `esp.outline`, `esp.fill` |
+| skeleton, 5 chains, tapered | `esp.skeleton` |
+| health bar with gradient and number | `esp.health`, `esp.health_num` |
+| armour bar | `esp.armour` * |
+| head dot | `esp.head_dot` |
+| eye ray out of the head | `esp.eye_ray` |
+| names from the controller | `esp.names` |
+| distance in metres | `esp.distance` |
+| weapon name | `esp.weapon` * |
+| teammate colouring | `esp.teammates` |
+| visibility — ignore, fade, or hide | `esp.vis` |
+| offscreen chevrons for bodies behind you | `esp.offscreen` |
+| ghost box on the last known spot | `esp.ghost_ms` |
+| max distance filter | `esp.max_dist_m` |
+
+**Radar** — circular, rotates with the view or stays north-up, one dot per body,
+placed in any corner (`radar.*`).
+
+**Aimbot** — head / neck / chest / pelvis, fov circle, smooth, settle, step
+ceiling, lead, humanise, spotted-only, recoil compensation, focus guard.
+
+**Triggerbot** — on-target px, minimum gap, burst count, spotted-only.
+
+**Hud** — watermark with fps and body counts, crosshair, hit marker, and a C4
+timer once the bomb offsets are filled in.
+
+Fields marked `*` need an optional offset from your own build — see below.
 
 ## How it reads the game
 
 | step | how |
 |---|---|
 | process | Toolhelp snapshot → pid, then `client.dll` base and size |
+| anchors | every value in `offsets.cfg` for an anchor is validated against the live process; the first that produces a coherent chunk table wins, and the winner is cached |
 | entity list | `client.dll + dwEntityList` → chunk table → 512-slot chunks |
-| slot pitch | **detected at runtime** by finding our own pawn (0x78/0x70/0x80/0x68/0x88); with no pawn to anchor on (dead, spectating, not spawned) it scores each candidate by how many plausible pawns - scene node plus health - it yields, and remembers the answer in `esp.pitch` |
-| which objects count as a body | any client-class object with `0 < health <= 100`. Controllers share every other field including team and scene node but carry health 0, which is what keeps them out without needing to match our own class |
-| pawn scalars | one bulk read spanning `m_pGameSceneNode` … `m_iTeamNum` |
+| slot pitch | **measured at runtime**: find our own pawn (0x78/0x70/0x80/0x68/0x88); with no pawn to anchor on, score each candidate by how many plausible bodies it yields and take a clear winner, then remember it in `esp.pitch` |
+| which objects are bodies | any client-class object with `0 < health <= 100`. Controllers carry the same team and scene node but health 0, which keeps them out without matching our own class |
+| names | controllers are kept aside and their `m_hPlayerPawn` handle is followed back to a pawn |
+| pawn scalars | one bulk read spanning `m_pGameSceneNode` .. `m_iTeamNum` |
 | origin | `scene node + snAbsOrigin` |
-| bones | the skeleton pointer is located by shape (pelvis on the origin, head 40–120 units up), then a 0x20-stride array |
+| bones | the skeleton pointer is found by shape (pelvis on the origin, head 40–120 units up), then a 0x20-stride array |
 | camera | eye position + `m_angEyeAngles`; the ESP subtracts aim punch while firing |
-| projection | world → screen with the engine's Hor+ layout (vertical fov = ¾ horizontal) |
+| projection | world → screen with the engine's Hor+ layout |
 
-The pitch detection exists because it is the one offset that cannot be
-configured safely: read a 0x78 chunk at 0x70 and every entry is eight bytes off,
-so offset 0 — the entity — is never touched, and the list looks empty while a
-match is running.
+Two things exist because they were the failure mode:
+
+- **The slot pitch is measured, never trusted.** Read a 0x78 chunk at 0x70 and
+  every entry is eight bytes off, so offset 0 — the entity — is never touched,
+  the list looks empty, and the ESP is blank while the match is full.
+- **Body acceptance is decoupled from our own class.** While spectating, our pawn
+  is a different class; matching it dropped every player in the match.
+
+## Optional offsets
+
+`offsets.cfg` ships with a block of fields set to `0`. A `0` means the feature
+that needs it switches itself off — no wrong bar, no invented name:
+
+```
+m_ArmorValue 0
+m_bHasHelmet 0
+m_bIsScoped 0
+m_flFlashDuration 0
+m_pWeaponServices 0
+m_hActiveWeapon 0
+m_iItemDefinitionIndex 0
+m_flC4Blow 0
+...
+```
+
+Fill them from a dump of your own build (`--anchors` lists what is still unset)
+and armour, gear flags, weapon names and the bomb timer light up without touching
+a line of code.
 
 ## How the overlay works
 
@@ -99,9 +158,8 @@ match is running.
 |---|---|
 | window | `tkinter` toplevel, `overrideredirect`, `-topmost`, `-transparentcolor` for the background key |
 | click-through | `WM_NCHITTEST` answered with `HTTRANSPARENT`, **not** `WS_EX_TRANSPARENT` |
-| focus | `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`, and focus handed back to the game |
-| drawing | canvas items recreated each frame (boxes, skeletons, health bars, ghost boxes) |
-| aim input | `SendInput` with `MOUSEEVENTF_MOVE`, relative counts |
+| focus | `WS_EX_NOACTIVATE \| WS_EX_TOOLWINDOW`, and focus handed back to the game |
+| drawing | canvas items recreated each frame |
 
 Three details here are the difference between working and unusable, and all
 three were found the hard way:
@@ -109,7 +167,7 @@ three were found the hard way:
 - **Tk wraps a toplevel.** `winfo_id()` returns the child that paints; the
   wrapper above it owns the extended styles, the layered colour key, and the
   incoming `WM_NCHITTEST`. Styles and hooks applied to the child fix nothing and
-  can kill painting. Everything targets the wrapper.
+  can kill painting.
 - **Setting `WS_EX_TRANSPARENT` breaks the colour key**, so the window paints
   nothing at all. Answering `WM_NCHITTEST` with `HTTRANSPARENT` gets the same
   mouse pass-through without touching the layered attributes.
@@ -122,36 +180,36 @@ three were found the hard way:
 
 ## Menu
 
-F1 opens the panel: five tabs, dark to match the overlay, everything on one
-screen at 408×530.
+F1 opens the panel: seven tabs, dark to match the overlay, everything on one
+screen at 412×560.
 
 | tab | holds |
 |---|---|
-| ESP | overlay, boxes, skeleton, health bar, labels, teammates, max distance, ghost ms |
-| AIM | aimbot, hold-to-aim bind, fov, smooth, settle, max step, lead |
-| TRIGGER | triggerbot, bind, on-target px, minimum gap |
-| MISC | game sens, m_yaw, flip yaw, flip pitch, grab focus |
-| STATUS | live fps, reads, pitch, candidates, target, error, dx, dpp, moves |
+| ESP | draw, info and filter — every box, bar, label and ray |
+| RADAR | radar on/off, corner, size, zoom, rotation |
+| AIM | aimbot, bind, bone, fov, smooth, settle, step, lead, humanise, rcs |
+| TRIGGER | triggerbot, bind, on-target px, gap, burst |
+| COLOURS | enemy, teammate, target, skeleton, text — six hex digits each |
+| MISC | watermark, crosshair, hit marker, sensitivity, flips |
+| STATUS | live fps, pitch, candidates, drawn, visible, aim error, dx/dy, dpp |
 
-- A **bind row** captures by itself: click it, press the key or mouse button.
-  It polls `GetAsyncKeyState`, so it works while the panel is not focused, and it
+- A **bind row** captures by itself: click it, press the key or mouse button. It
+  polls `GetAsyncKeyState`, so it works while the panel is not focused, and it
   ignores the click that started it.
 - **sliders** are canvas widgets, not `tk.Scale`. `tk.Scale` draws its thumb in
   the widget background colour, so on a dark panel the knob is invisible and
   there is nothing to grab.
 - **save** writes `plate.ini`, **defaults** reloads the built-in values into the
-  panel without touching the file, **exit** is the same as F2.
-- The window title bar is dark via `DwmSetWindowAttribute`; without that, a black
-  panel floats inside a bright Windows frame.
+  panel without touching the file until the next save, **exit** is the same as
+  F2.
 
 ttk is deliberately not used anywhere: its native Windows theme ignores custom
 colours, so a themed panel ends up half grey and looks like a 2009 installer.
-Every control is a plain tk widget with its colours set.
 
 ## Aim
 
-The solver aims the **raw eye angle** (no recoil filter, so it does not chase a
-climbing crosshair) and converts the degree delta to mouse counts:
+The solver aims the **raw eye angle** and converts the degree delta to mouse
+counts:
 
 ```
 counts = degrees / (sens * m_yaw)
@@ -160,35 +218,40 @@ counts = degrees / (sens * m_yaw)
 Yaw is left-handed: the right vector is `(sin yaw, -cos yaw)`, so turning right
 *decreases* yaw and a target on the right needs negative `dx`. Pitch is positive
 downward and `dy` positive is downward too. If a build ever reports the opposite
-handedness, `aim.flip_yaw 1` / `aim.flip_pitch 1` in `plate.ini` flips it without
-touching the code.
+handedness, `aim.flip_yaw 1` / `aim.flip_pitch 1` flips it without touching code.
 
-Two things keep the lock stable:
+Three things keep the lock stable:
 
 - **One correction per game frame.** The eye angle only changes after the game
   consumes the previous mouse delta. Correcting again against the same stale
   reading stacks moves, the crosshair overshoots, and it looks like the aim is
-  turning away and then hunting back. The solver skips until the angle moves.
+  turning away and then hunting back.
 - **Self-calibration.** Every correction is a measurement: the angle changed by
   some amount, and `degrees / counts` is the real ratio. That ratio is learned
   with an exponential average, so an `aim.sens` that does not match the game
-  corrects itself instead of overshooting every frame. A target behind the
-  shoulder (over 90° of yaw) is refused rather than spun to.
+  corrects itself. A target behind the shoulder (over 90° of yaw) is refused
+  rather than spun to.
+- **Recoil compensation is optional and off the ESP path.** The ESP subtracts aim
+  punch so boxes do not climb with a spray; the solver adds it back so bullets
+  land on the body instead of over the head.
 
 | setting | meaning |
 |---|---|
 | `aim.fov_px` | how far from the crosshair a target can be, in pixels |
-| `aim.smooth` | divide each correction by this; 1 = lock, 2–3 = a visible pull |
+| `aim.smooth` | divide each correction by this; 1 = lock, 2-3 = a visible pull |
 | `aim.settle_px` | stop correcting inside this error |
-| `aim.max_step` | ceiling on one correction, in mouse counts (90 ≈ 2° at 0.022) |
-| `aim.flip_yaw` / `aim.flip_pitch` | invert a term if a build's handedness differs |
-| `aim.lead_ms` | predict a moving head this far ahead; 0 (default) = aim at the model |
+| `aim.max_step` | ceiling on one correction, in mouse counts |
+| `aim.bone` | 0 head, 1 neck, 2 chest, 3 pelvis — falls back down the chain |
+| `aim.human` | hold back a random fraction of each correction |
+| `aim.vis` | only take bodies the server says you can see |
+| `aim.rcs` | compensate the spray pattern |
+| `aim.lead_ms` | predict a moving head this far ahead; 0 = aim at the model |
 | `aim.refocus` | hand focus back to the game while a bind is held |
-| `trigger.px` | how close to the head counts as "on target" for the triggerbot |
-| `trigger.delay_ms` | minimum gap between trigger clicks |
+| `trigger.px` | how close to the head counts as "on target" |
+| `trigger.burst` | 0 = held trigger, above 0 = that many clicks per press |
 
-The menu shows `dx` (last correction sent) and `dpp` (learned degrees per count).
-If `dpp` settles near your real `sens * m_yaw`, calibration has converged.
+The STATUS tab shows `dx` (last correction sent) and `dpp` (learned degrees per
+count). If `dpp` settles near your real `sens * m_yaw`, calibration has converged.
 
 ## Files it writes
 
@@ -197,40 +260,51 @@ plate.ini         settings, created on first run, saved on F2
 plate_trace.txt   one line a second while the overlay runs
 ```
 
-The trace line:
-
 ```
 t    3110  pawn 42B27307000 team 3  pitch 70  cand 9  drawn 9  en 5 tm 4
-aim idx 20 px 12.4  aimable 5  drops [dead x1]
+raw 11  aim idx 20 px 12.4  aimable 5  dx +4,-1  dpp 0.0220  drops [dead x1]
 ```
 
 | field | meaning |
 |---|---|
 | `pitch` | slot pitch in use; a `!` after it means detection failed |
-| `cand` | entities the list offered — compare with the scoreboard's alive count |
+| `cand` | bodies the list offered — compare with the scoreboard |
 | `drawn` | bodies that got a box |
 | `en` / `tm` | enemy / teammate |
-| `aimable` | bodies the aim solver would receive right now (teammates excluded) |
+| `raw` | client-class objects seen, before any filtering |
+| `aimable` | bodies the aim solver would receive right now |
 | `drops` | why the rest were not drawn |
 
 ## When nothing shows up
 
 1. `python plate.py --selftest` — if this fails, it is the install, not the game.
-2. `python plate.py --verify` — read it in a **round**, not the menu. Both lines
-   should PASS.
-3. `python plate.py --why` — prints every candidate and every drop reason.
-4. `pitch 0x… (not detected)` in the menu is normal: there is no pawn to find.
-   In a round it means `dwEntityList` is wrong for this build.
-5. Still nothing: `offsets.cfg` is stale after a CS2 patch. Refresh it from a
-   new dump.
-6. Window visible but no boxes: make sure CS2 is fullscreen-**windowed**, and
+2. `python plate.py --anchors` — read it in a **round**. A stale anchor shows here.
+3. `python plate.py --verify` — both lines should PASS.
+4. `python plate.py --why` — every candidate and every drop reason.
+5. `pitch 0x. (not detected)` in the panel is normal in the menu: there is no
+   pawn to find. In a round it means `dwEntityList` is wrong for this build.
+6. Still nothing: `offsets.cfg` is stale after a CS2 patch. Add the new value to
+   the front of the comma-separated list for that anchor and restart.
+7. Window visible but no boxes: make sure CS2 is fullscreen-**windowed**, and
    that `esp.on 1` in `plate.ini`.
 
-## Notes
+## Layout
 
-- Reads are batched per chunk and cached for 100 ms; a full sweep is 32 bulk
-  reads. Drawing is tkinter canvas items, recreated each frame.
-- Performance: fine at 60 fps with ~10 bodies.
-- No offset dumper and no live calibration ship with this build. When a CS2
-  patch moves things, refresh `offsets.cfg` from a new dump and re-run
-  `--verify` in a round.
+```
+plate.py            entry point, CLI, selftest, overlay loop
+platecore/
+  proc.py           ctypes: process handle, reads, input, window focus
+  mathx.py          angles, projection, distance, colour ramp
+  offsets.py        the config file parser, with candidate lists
+  config.py         the settings table - load, save, defaults
+  game.py           anchors, entity walk, pitch detection, bones, snapshots
+  esp.py            every pixel the overlay draws
+  aim.py            the solver, the trigger, humanise, lead
+  ui.py             the overlay window and the settings panel
+  demo.py           a synthetic match for --demo
+```
+
+`_smoke.py` is a developer check: it builds the real overlay, the real renderer
+and the real panel, draws frames against the demo game, cycles every box style
+and visibility mode, then tears down. Run it after changing anything visual —
+it throws instead of letting a typo reach a live match.

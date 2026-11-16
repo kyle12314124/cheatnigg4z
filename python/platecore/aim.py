@@ -1,0 +1,284 @@
+"""The solver: where to move the mouse, and when to click.
+
+Two details keep it from feeling like it is fighting itself:
+
+* one correction per game frame - the eye angle only changes after the game
+  consumes the previous mouse delta, so correcting again against the same stale
+  reading stacks moves and overshoots;
+* the degrees-per-count ratio is measured from the angle change the move
+  actually produced, so a sensitivity that does not match the game corrects
+  itself instead of overshooting every frame.
+"""
+
+from __future__ import annotations
+
+import math
+import random
+import threading
+import time
+
+from .game import AIM_BONES, HEAD, NECK
+from .mathx import angles_to, norm_deg, project
+from .proc import click, key_down, move_mouse
+
+
+def aim_counts(eye, ang, target, dpp, smooth=1.0, max_step=90.0,
+               flip_yaw=False, flip_pitch=False):
+    """Mouse counts that bring view angle `ang` onto world point `target`.
+
+    Sign convention, which is the whole point of this function being pure and
+    checkable without a game: with the engine's left-handed yaw (forward is
+    cos/sin of yaw, the right vector is `(sin yaw, -cos yaw)`), turning **right**
+    *decreases* yaw, so a target on the right needs negative dx. Getting this
+    backwards is what makes an aimbot turn away from the target it locked.
+
+    Pitch is positive downward and mouse `dy` positive is also downward, so the
+    pitch term keeps its sign.
+
+    Returns (dx, dy, d_yaw, d_pitch) - the raw deltas are returned for callers
+    that want to sanity-check or calibrate.
+    """
+    want_pitch, want_yaw = angles_to(eye, target)
+    d_yaw = norm_deg(want_yaw - ang[1])
+    d_pitch = want_pitch - ang[0]
+
+    dx = (-d_yaw if not flip_yaw else d_yaw) / dpp
+    dy = (d_pitch if not flip_pitch else -d_pitch) / dpp
+    if smooth > 1.0:
+        dx /= smooth
+        dy /= smooth
+    dx = max(-max_step, min(max_step, dx))
+    dy = max(-max_step, min(max_step, dy))
+    return dx, dy, d_yaw, d_pitch
+
+
+def lead_point(prev, head, at, lead_ms):
+    """Where a moving head will be in `lead_ms`, from two observed samples.
+
+    Speed is capped at 500 units/s and the prediction at one body length: a
+    respawned player reusing a slot teleports a bone, and predicting a teleport
+    is worse than ignoring it.
+    """
+    if not prev or lead_ms <= 0.0:
+        return head
+    pos, was = prev
+    dt = at - was
+    if not 0.004 < dt < 0.30:
+        return head
+    vx = (head[0] - pos[0]) / dt
+    vy = (head[1] - pos[1]) / dt
+    vz = (head[2] - pos[2]) / dt
+    speed = math.sqrt(vx * vx + vy * vy + vz * vz)
+    if speed > 500.0 or speed < 1.0:
+        return head
+    k = lead_ms / 1000.0
+    out = (head[0] + vx * k, head[1] + vy * k, head[2] + vz * k)
+    dx, dy, dz = out[0] - head[0], out[1] - head[1], out[2] - head[2]
+    return head if math.sqrt(dx * dx + dy * dy + dz * dz) > 64.0 else out
+
+
+def aim_point_for(entity, level: int):
+    """The bone this build aims at, falling back along the chain when a skeleton
+    is partial: head, then neck, then chest, then pelvis."""
+    chain = AIM_BONES[max(0, min(len(AIM_BONES) - 1, level))]
+    for bone in chain:
+        point = entity.bones.get(bone)
+        if point:
+            return point
+    return entity.head
+
+
+def humanise(dx: float, dy: float, amount: float):
+    """Hold back a fraction of the correction at random.
+
+    A solver that lands on the same pixel every frame is a solver that reads as a
+    machine. `amount` 0 is exact, 1 is sloppy enough to miss."""
+    if amount <= 0.0:
+        return dx, dy
+    keep = 1.0 - random.random() * min(1.0, amount) * 0.5
+    jitter = amount * 1.2
+    return (dx * keep + random.uniform(-jitter, jitter),
+            dy * keep + random.uniform(-jitter, jitter))
+
+
+class Aim:
+    """Target by screen distance to the crosshair, then move by the degree delta
+    at the game's own sensitivity."""
+
+    def __init__(self, game, cfg):
+        self.g = game
+        self.cfg = cfg
+        self.stop = threading.Event()
+        self.last_px = 0.0
+        self.target = -1
+        self.list_n = 0
+        self.moves = 0
+        self.clicks = 0
+        self.last_click = 0.0
+        self.burst_left = 0
+        self.sent_ang = None
+        self.sent_dx = 0
+        self.last_dx = 0
+        self.last_dy = 0
+        self.dpp = 0.0
+        self.focus_hook = None
+        self.lead: dict[int, tuple] = {}
+        self.hit_flash = 0.0          # monotonic time of the last trigger click
+
+    def run(self):
+        while not self.stop.is_set():
+            try:
+                self.tick()
+            except Exception:
+                pass
+            time.sleep(0.004)
+
+    # -- target selection -------------------------------------------------
+
+    def pick(self, ents, eye, ang, w, h, fov_px):
+        """The enemy closest to the crosshair, in pixels."""
+        cx, cy = w * 0.5, h * 0.5
+        best, best_d = None, max(1.0, fov_px) ** 2
+        for e in ents:
+            if self.cfg.aim_vis and not e.spotted:
+                continue
+            point = aim_point_for(e, self.cfg.aim_bone)
+            p = project(eye, ang, point, w, h)
+            if p is None:
+                continue
+            d = (p[0] - cx) ** 2 + (p[1] - cy) ** 2
+            if d < best_d:
+                best, best_d = e, d
+        return best, math.sqrt(best_d) if best else 0.0
+
+    def tick(self):
+        cfg = self.cfg
+        me, team = self.g.local_player()
+        if not me:
+            self.target = -1
+            self.list_n = 0
+            return
+        cam = self.g.camera(me, 0.0)          # raw eye angle, no recoil filter
+        if cam is None:
+            return
+        eye, ang = cam
+        w, h = cfg.screen_w, cfg.screen_h
+        now = time.monotonic()
+
+        need_vis = cfg.aim_vis or (cfg.trigger_on and cfg.trigger_vis)
+        ents, _drops = self.g.snapshot(team, me, include_team=False,
+                                       need_spotted=need_vis)
+        self.list_n = len(ents)
+
+        e, px = self.pick(ents, eye, ang, w, h, cfg.aim_fov_px)
+        if e is None:
+            self.target = -1
+            self.last_px = 0.0
+            self.sent_ang = None
+            self.burst_left = 0
+            return
+        self.target = e.index
+        self.last_px = px
+
+        # Remember when the head actually moved, so lead is measured against the
+        # real bone-update gap rather than the polling rate.
+        prev = self.lead.get(e.pawn)
+        if prev is None or prev[0] != e.head:
+            old = prev
+            if len(self.lead) > 64:
+                self.lead.clear()
+            self.lead[e.pawn] = (e.head, now)
+            prev = old                 # lead is measured from the previous move
+        target = lead_point(prev, aim_point_for(e, cfg.aim_bone), now,
+                            cfg.aim_lead_ms)
+
+        self._trigger(e, px, now)
+
+        if not cfg.aim_on or not cfg.bind_down():
+            self.sent_ang = None
+            return
+        if px <= cfg.aim_settle_px:
+            self.sent_ang = None
+            return
+
+        # While a bind is held the game must own the mouse. If another window
+        # took focus, CS2 stops hiding the hardware cursor and stops reading raw
+        # mouse, and every correction then drags a visible arrow across the
+        # desktop instead of turning the view.
+        if self.focus_hook and (key_down(cfg.aim_bind) or key_down(cfg.trigger_bind)):
+            self.focus_hook()
+
+        # Learn the real degrees-per-count from the move we last asked for: the
+        # game applied it, so the angle difference is the measurable truth.
+        # Anything larger than a couple of degrees, or the wrong sign, is the
+        # player moving the mouse and gets ignored.
+        if self.sent_ang is not None and ang != self.sent_ang:
+            obs = norm_deg(ang[1] - self.sent_ang[1])
+            if abs(self.sent_dx) >= 3 and 0.0 < abs(obs) <= 3.0:
+                est = -obs / self.sent_dx
+                if 0.001 <= est <= 0.2:
+                    base = self.dpp or max(0.0005, cfg.sens * cfg.m_yaw)
+                    self.dpp = min(0.2, max(0.001, 0.75 * base + 0.25 * est))
+
+        # One correction per game frame. If the angle has not moved since the
+        # last correction, the game has not consumed it yet - adding another
+        # multiplies the move and reads as the aim hunting back.
+        if self.sent_ang is not None and ang == self.sent_ang:
+            return
+
+        # Recoil compensation: the bullet leaves along (view angle + punch), so
+        # solving against that sum is what makes a spray land on the body
+        # instead of climbing over the head.
+        solve_ang = ang
+        if cfg.aim_rcs:
+            punch = self.g.read_punch(me)
+            if punch:
+                solve_ang = (ang[0] + punch[0], ang[1] + punch[1], 0.0)
+
+        dpp = self.dpp or max(0.0005, cfg.sens * cfg.m_yaw)
+        dx, dy, d_yaw, d_pitch = aim_counts(eye, solve_ang, target, dpp,
+                                            cfg.aim_smooth, cfg.aim_max_step,
+                                            cfg.aim_flip_yaw, cfg.aim_flip_pitch)
+        dx, dy = humanise(dx, dy, cfg.aim_human)
+
+        # A target behind the shoulder is not a target. Refuse instead of
+        # spinning the view around to something the player never saw.
+        if abs(d_yaw) > 90.0 or abs(d_pitch) > 75.0:
+            self.sent_ang = None
+            return
+
+        if abs(dx) < 1 and abs(dy) < 1:
+            self.sent_ang = None
+            return
+
+        ix, iy = int(round(dx)), int(round(dy))
+        move_mouse(ix, iy)
+        self.moves += 1
+        self.sent_ang = ang
+        self.sent_dx = ix
+        self.last_dx, self.last_dy = ix, iy
+
+    # -- trigger ----------------------------------------------------------
+
+    def _trigger(self, entity, px, now):
+        cfg = self.cfg
+        if not cfg.trigger_on or not key_down(cfg.trigger_bind):
+            self.burst_left = 0
+            return
+        if cfg.trigger_vis and not entity.spotted:
+            return
+        if px > cfg.trigger_px:
+            return
+        if now - self.last_click < cfg.trigger_delay_ms / 1000.0:
+            return
+        if cfg.trigger_burst:
+            if self.burst_left <= 0:
+                self.burst_left = int(cfg.trigger_burst)
+            if self.burst_left <= 0:
+                return
+        self.last_click = now
+        self.hit_flash = now
+        self.clicks += 1
+        click()
+        if cfg.trigger_burst:
+            self.burst_left -= 1
