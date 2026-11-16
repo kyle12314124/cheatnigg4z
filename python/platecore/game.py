@@ -114,6 +114,7 @@ class Game:
         self.snap_cache: dict[tuple, tuple[float, list, list]] = {}
         self.bomb = None            # (blow_at, defuse_at, defused, being_defused)
         self.bomb_at = 0.0
+        self._tans = None           # (when, (tan_h, tan_v)) from the view matrix
 
     # -- anchors ----------------------------------------------------------
 
@@ -145,6 +146,14 @@ class Game:
         chunk table with more than one real chunk **and** a client-class object
         in it. Accepting the loose test was how a stale anchor could hijack a
         working build."""
+        if name == "dwViewMatrix":
+            # An inline matrix, not a pointer: judge it as one.
+            raw = self.p.read(self.p.client + value, 64)
+            if not raw:
+                return False
+            m = struct.unpack("<16f", raw)
+            return (0.05 < abs(m[0]) < 50.0 and 0.05 < abs(m[5]) < 50.0
+                    and m[15] == m[15])
         ptr = self.p.module_ptr(value)
         if not ptr or not (HEAP_LO <= ptr < HEAP_HI):
             return False
@@ -719,6 +728,42 @@ class Game:
                 ang = (ang[0] - punch[0] * recoil_scale,
                        ang[1] - punch[1] * recoil_scale, 0.0)
         return eye, ang
+
+    def view_tans(self):
+        """(tan(hfov/2), tan(vfov/2)) for the camera as it is right now.
+
+        The ESP projects from eye angles, which needs the *current* horizontal
+        field of view - and that is not a constant. Scoping narrows it from 106
+        degrees to about 40 or 15, so a fixed value renders every body at the
+        wide angle and the boxes shrink to specks floating over a zoomed model.
+
+        The projection matrix carries exactly this. A standard perspective
+        matrix puts `1/tan(hfov/2)` at [0][0] and `1/tan(vfov/2)` at [1][1], so
+        the tans are the reciprocals of the diagonal. Being diagonal entries,
+        a transposed matrix on some build does not matter - both layouts agree
+        there.
+
+        Falls back to the engine's Hor+ defaults if the matrix is unreadable or
+        nonsense, so a stale `dwViewMatrix` degrades to the old behaviour
+        instead of collapsing the overlay."""
+        now = time.monotonic()
+        with self.lock:
+            hit = self._tans
+            if hit and now - hit[0] < 0.05:
+                return hit[1]
+        tans = None
+        off = self.anchor("dwViewMatrix")
+        raw = self.p.read(self.p.client + off, 64) if off else None
+        if raw:
+            m = struct.unpack("<16f", raw)
+            th, tv = abs(m[0]), abs(m[5])
+            if 0.05 < th < 50.0 and 0.05 < tv < 50.0:
+                tans = (1.0 / th, 1.0 / tv)
+        if tans is None:
+            tans = (1.0 / 0.75, 0.75)      # 106 deg horizontal at 16:9
+        with self.lock:
+            self._tans = (now, tans)
+        return tans
 
     def read_punch(self, pawn: int):
         """Aim punch while firing, so the ESP does not climb with recoil."""

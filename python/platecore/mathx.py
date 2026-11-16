@@ -35,10 +35,19 @@ def angles_to(eye, target):
     return pitch, yaw
 
 
-def project(eye, ang, point, w: float, h: float, fov: float = 90.0):
-    """World -> screen with the engine's Hor+ layout: the vertical field of view
-    is three quarters of the horizontal reference, and a wider screen widens
-    horizontally rather than cropping."""
+def project(eye, ang, point, w: float, h: float, fov: float = 90.0,
+            tans=None):
+    """World -> screen.
+
+    `tans` is (tan(hfov/2), tan(vfov/2)) read from the live view matrix. Pass it
+    and the projection is exact for whatever the camera is doing right now -
+    which matters because the field of view is not a constant: scoping narrows
+    it from 106 degrees to 40 or 15, and a fixed 90 renders every body at the
+    wide angle, so the boxes shrink to specks over a zoomed model.
+
+    Without `tans` it falls back to the engine's Hor+ layout: a 90 degree
+    horizontal reference and a vertical field of view three quarters of it.
+    """
     pr = math.radians(ang[0])
     yr = math.radians(ang[1])
     cp, sp = math.cos(pr), math.sin(pr)
@@ -55,10 +64,15 @@ def project(eye, ang, point, w: float, h: float, fov: float = 90.0):
     if depth <= 0.01:
         return None
 
-    f = fov if 1.0 < fov < 179.0 else 90.0
-    tan_h = math.tan(math.radians(f) * 0.5)
-    tv = tan_h * 0.75
-    th = tv * (w / h)
+    if tans and tans[0] > 0.01 and tans[1] > 0.01:
+        th, tv = tans
+    else:
+        # The engine's Hor+ layout: a 90 degree vertical reference widened 4:3,
+        # which is a 106 degree horizontal field of view at 16:9 - CS2's default.
+        f = fov if 1.0 < fov < 179.0 else 90.0
+        tan_h = math.tan(math.radians(f) * 0.5)
+        tv = tan_h * 0.75
+        th = tv * (w / h)
 
     rx = dx * right[0] + dy * right[1] + dz * right[2]
     ux = dx * up[0] + dy * up[1] + dz * up[2]

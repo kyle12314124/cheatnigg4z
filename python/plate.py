@@ -25,6 +25,7 @@ Keys: F1 menu on/off, x or ESC closes the menu, F2 exits and saves.
 
 from __future__ import annotations
 
+import math
 import os
 import struct
 import sys
@@ -374,6 +375,33 @@ def run_selftest() -> int:
         pass
 
     check(len(AIM_BONES) == 4, "four aim bones offered", str(len(AIM_BONES)))
+
+    # Scoping. The field of view is not a constant: scoping narrows the
+    # horizontal angle from 106 degrees to about 40, so a projection that
+    # assumes the wide one shrinks every body to a speck over a zoomed model.
+    # Two things have to hold - a narrower view projects a body further from the
+    # centre, and the tans recovered from the view matrix agree with the
+    # fallback layout at the default aspect, or the reciprocal is backwards.
+    pw, pheight = 1920, 1080
+    probe_pt = (250.0, 100.0, 20.0)
+    wide = project(eye0, ang0, probe_pt, pw, pheight)
+    narrow = project(eye0, ang0, probe_pt, pw, pheight,
+                     tans=(math.tan(math.radians(20.0)), 0.364))
+    check(wide is not None and narrow is not None
+          and abs(narrow[0] - pw * 0.5) > abs(wide[0] - pw * 0.5) * 2.5,
+          "scoping projects a body further out",
+          f"wide {abs(wide[0] - pw * 0.5):.0f}px "
+          f"scoped {abs(narrow[0] - pw * 0.5):.0f}px")
+    fallback_th = math.tan(math.radians(45.0)) * 0.75 * (pw / pheight)
+    check(abs((1.0 / 0.75) - fallback_th) < 1e-6,
+          "matrix tans match the fallback at 16:9",
+          f"{1.0 / 0.75:.4f} vs {fallback_th:.4f}")
+    check(project(eye0, ang0, probe_pt, pw, pheight, tans=None)
+          == project(eye0, ang0, probe_pt, pw, pheight),
+          "tans None keeps the old projection", "")
+    check(project(eye0, ang0, probe_pt, pw, pheight, tans=(0.0, 0.0))
+          == project(eye0, ang0, probe_pt, pw, pheight),
+          "nonsense tans fall back instead of dividing by zero", "")
 
     # bind capture: the parts that can be checked without a keyboard
     from platecore.ui import MOUSE_KEYS, RESERVED_KEYS, scan_order

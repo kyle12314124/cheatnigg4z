@@ -67,6 +67,9 @@ class DemoGame:
     def eye_angles(self, _pawn: int):
         return (0.0, 0.0, 0.0)
 
+    def view_tans(self):
+        return (1.0 / 0.75, 0.75)
+
     def read_punch(self, _pawn: int):
         return None
 

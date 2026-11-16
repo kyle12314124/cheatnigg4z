@@ -43,6 +43,11 @@ class Renderer:
         self.last_frame = 0.0
         self.drawn = 0
         self.visible = 0
+        self.tans = (1.0 / 0.75, 0.75)      # replaced per frame from the matrix
+
+    def _p(self, eye, ang, point, w, h):
+        """Project with the camera's live field of view, not a constant."""
+        return project(eye, ang, point, w, h, tans=self.tans)
 
     # -- frame ------------------------------------------------------------
 
@@ -68,6 +73,7 @@ class Renderer:
             return
         eye, ang = cam
         w, h = ov.w, ov.h
+        self.tans = g.view_tans()
 
         need_vis = cfg.vis_mode != 0
         ents, drops = g.snapshot(team, me, include_team=cfg.teammates,
@@ -106,8 +112,8 @@ class Renderer:
 
     def _body(self, e, eye, ang, w, h, now) -> bool:
         cfg, ov = self.cfg, self.ov
-        ph = project(eye, ang, e.head, w, h)
-        pf = project(eye, ang, e.origin, w, h)
+        ph = self._p(eye, ang, e.head, w, h)
+        pf = self._p(eye, ang, e.origin, w, h)
         if ph is None or pf is None:
             if cfg.offscreen:
                 self._arrow(e, eye, ang, w, h)
@@ -177,7 +183,7 @@ class Renderer:
     def _skeleton(self, e, eye, ang, w, h, colour):
         pts = {}
         for b, v in e.bones.items():
-            p = project(eye, ang, v, w, h)
+            p = self._p(eye, ang, v, w, h)
             if p is not None:
                 pts[b] = p
         for chain, weight in SKELETON_CHAINS:
@@ -205,8 +211,8 @@ class Renderer:
         tip = (e.eye[0] + math.cos(pr) * math.cos(yr) * dist,
                e.eye[1] + math.cos(pr) * math.sin(yr) * dist,
                e.eye[2] - math.sin(pr) * dist)
-        a = project(eye, ang, e.eye, w, h)
-        b = project(eye, ang, tip, w, h)
+        a = self._p(eye, ang, e.eye, w, h)
+        b = self._p(eye, ang, tip, w, h)
         if a and b:
             self.ov.line(a[0], a[1], b[0], b[1], rgb(shade((0.9, 0.9, 0.95), 0.7)), 1)
 
@@ -261,8 +267,8 @@ class Renderer:
             if now - at > window:
                 del self.ghosts[pawn]
                 continue
-            ph = project(eye, ang, head, w, h)
-            pf = project(eye, ang, origin, w, h)
+            ph = self._p(eye, ang, head, w, h)
+            pf = self._p(eye, ang, origin, w, h)
             if ph is None or pf is None:
                 continue
             height = abs(pf[1] - ph[1])

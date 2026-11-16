@@ -121,7 +121,8 @@ Fields marked `*` need an optional offset from your own build — see below.
 | origin | `scene node + snAbsOrigin` |
 | bones | the skeleton pointer is found by shape (pelvis on the origin, head 40–120 units up), then a 0x20-stride array |
 | camera | eye position + `m_angEyeAngles`; the ESP subtracts aim punch while firing |
-| projection | world → screen with the engine's Hor+ layout |
+| field of view | `dwViewMatrix` is read every frame and `1/m[0][0]`, `1/m[1][1]` give `tan(hfov/2)` and `tan(vfov/2)` for the camera exactly as it is — so scoping, which narrows the view from 106° to about 40°, projects correctly instead of shrinking every body |
+| projection | world → screen using those tans; falls back to the engine's Hor+ layout if the matrix is unreadable |
 
 Two things exist because they were the failure mode:
 
@@ -299,6 +300,9 @@ raw 11  aim idx 20 px 12.4  aimable 5  dx +4,-1  dpp 0.0220  drops [dead x1]
    the front of the comma-separated list for that anchor and restart.
 7. Window visible but no boxes: make sure CS2 is fullscreen-**windowed**, and
    that `esp.on 1` in `plate.ini`.
+8. Boxes right at hip fire but tiny the moment you scope: `dwViewMatrix` is
+   wrong for this build, so the field of view falls back to the wide default.
+   `--anchors` shows which candidate won — add the right value to that list.
 
 ## Layout
 
