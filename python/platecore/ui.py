@@ -59,7 +59,63 @@ UI = {
     "brand": ("Segoe UI Semibold", 15),
     "caps": ("Segoe UI Semibold", 8),
     "navfont": ("Segoe UI", 9),
+    "navon": ("Segoe UI Semibold", 9),
+    "headfont": ("Segoe UI Semibold", 13),
+    "mono_l": ("Consolas", 15, "bold"),
 }
+
+
+_FONTS_APPLIED = False
+
+
+def _family(tk, *names):
+    """The first of `names` this machine actually has installed."""
+    try:
+        import tkinter.font as tkfont
+        have = {name.lower() for name in tkfont.families(tk)}
+    except Exception:
+        return names[-1]
+    for name in names:
+        if name.lower() in have:
+            return name
+    return names[-1]
+
+
+def apply_fonts(tk):
+    """Swap in the cleanest family the machine has, once per process.
+
+    Segoe UI Variable is the Windows 11 display face and is noticeably crisper
+    than the older Segoe UI at 8-9 px, which is where this panel lives; Cascadia
+    Mono is the modern terminal face and gives the readout even column widths.
+    Every name has a fallback that ships with every Windows since 7, so this
+    cannot produce a missing-font panel.
+    """
+    global _FONTS_APPLIED
+    if _FONTS_APPLIED:
+        return
+    text = _family(tk, "Segoe UI Variable Text", "Segoe UI", "Tahoma")
+    head = _family(tk, "Segoe UI Variable Display", "Bahnschrift SemiBold",
+                   "Segoe UI Semibold", "Segoe UI", "Tahoma")
+    light = _family(tk, "Segoe UI Variable Display", "Bahnschrift Light",
+                    head, "Segoe UI", "Tahoma")
+    mono = _family(tk, "Cascadia Mono", "Cascadia Code", "Consolas",
+                   "Courier New")
+    UI.update({
+        "font": (text, 9),
+        "small": (text, 9),
+        "tiny": (text, 8),
+        "navfont": (text, 9),
+        "navon": (head, 9, "bold"),
+        "caps": (head, 8, "bold"),
+        "title": (head, 15),
+        "brand": (head, 17),
+        "headfont": (head, 13),
+        "sub": (light, 9),
+        "mono": (mono, 9),
+        "mono_s": (mono, 8),
+        "mono_l": (mono, 15, "bold"),
+    })
+    _FONTS_APPLIED = True
 
 
 def mix(colour_a, colour_b, t):
@@ -154,6 +210,38 @@ def dark_titlebar(widget) -> None:
         pass
 
 
+def round_window(widget, radius: int = 16) -> bool:
+    """Cut the toplevel's own corners, the way a modern window is framed.
+
+    A tk toplevel is a rectangle; the rounded shape is the window *region*, not
+    paint, so the desktop behind it shows through instead of a light square.
+    Windows takes ownership of the region, so it is never deleted here.
+    """
+    try:
+        gdi = ctypes.WinDLL("gdi32", use_last_error=True)
+        hwnd = wt.HWND(top_hwnd(widget))
+        u32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+        u32.GetWindowRect.restype = wt.BOOL
+        rect = wt.RECT()
+        if not u32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return False
+        w = rect.right - rect.left
+        h = rect.bottom - rect.top
+        if w <= 2 or h <= 2:
+            return False
+        gdi.CreateRoundRectRgn.argtypes = [ctypes.c_int] * 6
+        gdi.CreateRoundRectRgn.restype = wt.HRGN
+        rgn = gdi.CreateRoundRectRgn(0, 0, w + 1, h + 1,
+                                     radius * 2, radius * 2)
+        if not rgn:
+            return False
+        u32.SetWindowRgn.argtypes = [wt.HWND, wt.HRGN, wt.BOOL]
+        u32.SetWindowRgn.restype = ctypes.c_int
+        return bool(u32.SetWindowRgn(hwnd, rgn, True))
+    except Exception:
+        return False
+
+
 # ------------------------------------------------------------------- overlay
 
 class Overlay:
@@ -162,6 +250,7 @@ class Overlay:
     def __init__(self, tk):
         self.tk = tk
         self.root = tk.Tk()
+        apply_fonts(tk)
         self.root.title("plate")
         self.root.attributes("-topmost", True)
         self.root.overrideredirect(True)
@@ -285,7 +374,7 @@ class Overlay:
         self.canvas.create_polygon(flat, fill=fill, outline="")
 
     def text(self, x, y, s, colour, anchor="w", shadow=True, size=None):
-        font = ("Consolas", size) if size else UI["mono_s"]
+        font = (UI["mono"][0], size) if size else UI["mono_s"]
         if shadow:
             self.canvas.create_text(x + 1, y + 1, text=s, fill="#05060a",
                                     anchor=anchor, font=font)
@@ -433,6 +522,47 @@ def round_rect(canvas, x0, y0, x1, y1, r, **kw):
               x0 + r, y1, x0, y1, x0, y1 - r,
               x0, y0 + r, x0, y0)
     return canvas.create_polygon(points, smooth=True, **kw)
+
+
+class Card:
+    """A rounded card that sizes itself to its contents.
+
+    Tk cannot round a frame, so the card *is* a canvas: a rounded rectangle
+    drawn edge to edge, with the content frame placed inside it by the radius.
+    The inset is what makes the corners work - content never reaches them, so
+    nothing square paints over the arc. It also gives every card the padding a
+    modern panel wants anyway, so the constraint costs nothing.
+    """
+
+    PAD = 12
+
+    def __init__(self, tk, parent, bg, radius=10):
+        self.tk = tk
+        self.bg = bg
+        self.radius = radius
+        self.outer = tk.Frame(parent, bg=bg)
+        self.canvas = tk.Canvas(self.outer, bg=bg, highlightthickness=0, bd=0,
+                                width=1, height=1)
+        self.canvas.pack(fill="x")
+        self.inner = tk.Frame(self.canvas, bg=UI["panel"])
+        self.win = self.canvas.create_window(self.PAD, self.PAD,
+                                             window=self.inner, anchor="nw")
+        self._height = 0
+        self.inner.bind("<Configure>", lambda _e: self._fit())
+        self.canvas.bind("<Configure>", lambda _e: self._fit())
+
+    def _fit(self):
+        want = self.inner.winfo_reqheight() + self.PAD * 2
+        width = self.canvas.winfo_width() or 1
+        if want != self._height:
+            self._height = want
+            self.canvas.configure(height=want)
+        self.canvas.itemconfigure(self.win, width=max(1, width - self.PAD * 2))
+        self.canvas.delete("card")
+        round_rect(self.canvas, 1, 1, width - 1, want - 1, self.radius,
+                   fill=UI["panel"], outline=UI["line"], width=1,
+                   tags="card")
+        self.canvas.tag_lower("card")
 
 
 class Switch:
@@ -624,7 +754,7 @@ class NavItem:
                              fg=UI["accent"] if self.active else UI["dim"])
         self.lbl.configure(bg=back,
                            fg=UI["text"] if self.active else UI["dim"],
-                           font=("Segoe UI Semibold", 9) if self.active
+                           font=UI["navon"] if self.active
                            else UI["navfont"])
         self.bar.configure(bg=UI["accent"] if self.active else back)
 
@@ -729,6 +859,7 @@ class Menu:
     RAIL = 138
 
     def __init__(self, tk, cfg, aim, game):
+        apply_fonts(tk)
         self.tk = tk
         self.cfg = cfg
         self.aim = aim
@@ -752,13 +883,19 @@ class Menu:
         self.win = tk.Toplevel()
         self.win.title(BRAND)
         self.win.attributes("-topmost", True)
-        self.win.geometry("566x672+28+28")
-        self.win.minsize(508, 520)
+        self.win.geometry("792x540+28+28")
+        self.win.minsize(660, 430)
         self.win.configure(bg=UI["bg"])
         self.win.withdraw()
         self.win.protocol("WM_DELETE_WINDOW", self.toggle)
         self.win.update_idletasks()
-        dark_titlebar(self.win)
+        # No OS caption: the header is the title bar. That is what lets the
+        # panel have four rounded corners instead of a rectangle with a strip of
+        # system grey bolted to the top.
+        self.win.overrideredirect(True)
+        self._drag = None
+        self._round_to = 0
+        self.win.bind("<Configure>", self._round_win, add="+")
 
         self._header()
         self._footer()
@@ -782,6 +919,38 @@ class Menu:
         self._page_misc()
         self._page_status()
         self.show("esp")
+        # The cards have no width until the toplevel is laid out, so the notes
+        # get their real wrap length here rather than at the moment they are
+        # built. Both paths are needed: this one for the first frame, the
+        # <Configure> binding for every resize after it.
+        self.body.bind("<Configure>", lambda _e: self._rewrap_all(), add="+")
+        self.win.after(60, self._rewrap_all)
+
+    def _rewrap_all(self):
+        for key, labels in list(getattr(self, "_wraps", {}).items()):
+            for lbl in labels:
+                width = lbl.master.winfo_width()
+                if width > 40:
+                    self._rewrap(key, width)
+                    break
+
+    def _round_win(self, _event=None):
+        """Re-cut the corners when the panel changes size, and only then."""
+        size = (self.win.winfo_width(), self.win.winfo_height())
+        if size == self._round_to or size[0] <= 2:
+            return
+        self._round_to = size
+        round_window(self.win, 9)
+
+    def _drag_start(self, event):
+        self._drag = (event.x_root, event.y_root,
+                      self.win.winfo_x(), self.win.winfo_y())
+
+    def _drag_move(self, event):
+        if not self._drag:
+            return
+        x0, y0, wx, wy = self._drag
+        self.win.geometry(f"+{wx + event.x_root - x0}+{wy + event.y_root - y0}")
 
     # -- chrome -----------------------------------------------------------
 
@@ -793,6 +962,9 @@ class Menu:
                                    highlightthickness=0, bd=0)
         self.head.pack(fill="x")
         self.head.bind("<Configure>", lambda _e: self._paint_head())
+        # The header is the title bar now, so it has to move the window.
+        self.head.bind("<Button-1>", self._drag_start)
+        self.head.bind("<B1-Motion>", self._drag_move)
 
     def _paint_head(self):
         c = self.head
@@ -807,13 +979,20 @@ class Menu:
         c.create_line(0, height - 2, 116, height - 2, fill=UI["accent"],
                       width=2)
         c.create_text(16, 28, text=BRAND, anchor="w", fill=UI["text"],
-                      font=("Segoe UI Semibold", 17))
+                      font=UI["brand"])
         c.create_text(17, 50, text="cs2 external · read only", anchor="w",
-                      fill=UI["dim"], font=UI["tiny"])
-        c.create_text(width - 16, 28, text="F1 open · x close · F2 exit",
+                      fill=UI["dim"], font=UI["sub"])
+        c.create_text(width - 40, 28, text="F1 open · x close · F2 exit",
                       anchor="e", fill=UI["dim"], font=UI["tiny"])
-        self._head_fps = c.create_text(width - 16, 50, text="", anchor="e",
+        self._head_fps = c.create_text(width - 40, 50, text="", anchor="e",
                                        fill=UI["accent2"], font=UI["mono_s"])
+        close = c.create_text(width - 18, 27, text="×", anchor="e",
+                              fill=UI["dim"], font=(UI["brand"][0], 15))
+        c.tag_bind(close, "<Button-1>", lambda _e: self.toggle())
+        c.tag_bind(close, "<Enter>",
+                   lambda _e: c.itemconfigure(close, fill=UI["text"]))
+        c.tag_bind(close, "<Leave>",
+                   lambda _e: c.itemconfigure(close, fill=UI["dim"]))
 
     def _rail(self):
         rail = self.tk.Frame(self.shell, bg=UI["nav"], width=self.RAIL)
@@ -853,10 +1032,26 @@ class Menu:
 
     # -- plumbing ---------------------------------------------------------
 
-    def _page(self, key):
+    def _page(self, key, columns=2):
         page = ScrollPage(self.tk, self.body, UI["bg"])
         self.pages[key] = page
-        self.tk.Frame(page.inner, bg=UI["bg"], height=8).pack(fill="x")
+        self.tk.Frame(page.inner, bg=UI["bg"], height=6).pack(fill="x")
+        wrap = self.tk.Frame(page.inner, bg=UI["bg"])
+        wrap.pack(fill="x", padx=8)
+        cols = []
+        for i in range(columns):
+            col = self.tk.Frame(wrap, bg=UI["bg"])
+            col.grid(row=0, column=i, sticky="new",
+                     padx=(0 if i == 0 else 7, 0))
+            wrap.columnconfigure(i, weight=1, uniform="cardcol")
+            cols.append(col)
+        self._cols = tuple(cols)
+        self._col_i = 0
+        self._wrap = wrap
+        if not hasattr(self, "_wraps"):
+            # One registry for the whole panel: a per-page reset drops the pages
+            # built earlier, and their notes then never re-wrap.
+            self._wraps = {}
         self._card = page.inner
         return page.inner
 
@@ -887,22 +1082,30 @@ class Menu:
     def _section(self, parent, text):
         """Open a card. Every row until the next `_section` lives inside it.
 
-        A card is a frame with a one-pixel border, not a rounded rectangle: Tk
-        cannot round a container, and a square card that lines up beats a faked
-        corner that does not."""
-        card = self.tk.Frame(parent, bg=UI["panel"], highlightthickness=1,
-                             highlightbackground=UI["line"],
-                             highlightcolor=UI["line"], bd=0)
-        card.pack(fill="x", padx=12, pady=(0, 10))
-        head = self.tk.Frame(card, bg=UI["panel"])
-        head.pack(fill="x", padx=13, pady=(10, 0))
+        Cards alternate between the page's columns, which is what makes a
+        landscape window worth being wide: two settings groups side by side
+        instead of one column stretched across 600 pixels."""
+        if len(self._cols) > 1:
+            # Balance by what is actually laid out, not by a counter: cards are
+            # sized by their rows, so alternating leaves a tall silent gap at the
+            # bottom of whichever column drew the short straw.
+            self._cols[0].update_idletasks()
+            heights = [c.winfo_reqheight() for c in self._cols]
+            self._col_i = heights.index(min(heights))
+        host = self._cols[self._col_i]
+        self._col_i += 1
+        card = Card(self.tk, host, UI["bg"])
+        card.outer.pack(fill="x", pady=(0, 7))
+        body = card.inner
+        head = self.tk.Frame(body, bg=UI["panel"])
+        head.pack(fill="x")
         self.tk.Label(head, text=text.upper(), bg=UI["panel"], fg=UI["dim"],
                       font=UI["caps"]).pack(side="left")
-        self.tk.Frame(card, bg=UI["line"], height=1).pack(
-            fill="x", padx=13, pady=(7, 3))
-        self._card = card
+        self.tk.Frame(body, bg=UI["line"], height=1).pack(
+            fill="x", pady=(8, 2))
+        self._card = body
         self._row_n = 0
-        return card
+        return body
 
     def _host(self, parent):
         return getattr(self, "_card", parent) or parent
@@ -910,11 +1113,10 @@ class Menu:
     def _row(self, parent, text="", top=2):
         host = self._host(parent)
         if getattr(self, "_row_n", 0):
-            self.tk.Frame(host, bg=UI["line"], height=1).pack(
-                fill="x", padx=13)
+            self.tk.Frame(host, bg=UI["line"], height=1).pack(fill="x")
         self._row_n = getattr(self, "_row_n", 0) + 1
         row = self.tk.Frame(host, bg=UI["panel"])
-        row.pack(fill="x", padx=9, pady=(top, top + 1))
+        row.pack(fill="x", pady=(top, top + 1))
         row.columnconfigure(1, weight=1)
         if text:
             self.tk.Label(row, text=text, bg=UI["panel"], fg=UI["text"],
@@ -941,10 +1143,35 @@ class Menu:
                     pass
 
     def _note(self, parent, text):
+        """A small grey paragraph under a control.
+
+        `wraplength` is a pixel count, so a fixed one is wrong the moment the
+        panel is resized or the cards go two-up. Each note registers with its
+        card and the card's `<Configure>` re-wraps every note in it.
+        """
         host = self._host(parent)
-        self.tk.Label(host, text=text, bg=host.cget("bg"), fg=UI["dim"],
-                      font=UI["tiny"], anchor="w", justify="left",
-                      wraplength=372).pack(fill="x", padx=19, pady=(0, 9))
+        lbl = self.tk.Label(host, text=text, bg=host.cget("bg"), fg=UI["dim"],
+                            font=UI["tiny"], anchor="w", justify="left",
+                            wraplength=170)
+        lbl.pack(fill="x", pady=(0, 8))
+        key = id(host)
+        notes = getattr(self, "_wraps", None)
+        if notes is None:
+            return
+        if key not in notes:
+            notes[key] = []
+            host.bind("<Configure>",
+                      lambda e, k=key: self._rewrap(k, e.width), add="+")
+        notes[key].append(lbl)
+        if host.winfo_width() > 40:
+            self._rewrap(key, host.winfo_width())
+
+    def _rewrap(self, key, width):
+        for lbl in getattr(self, "_wraps", {}).get(key, ()):
+            try:
+                lbl.configure(wraplength=max(120, width - 6))
+            except Exception:
+                pass
 
     # -- controls ---------------------------------------------------------
 
@@ -1096,8 +1323,7 @@ class Menu:
     def _colour(self, parent, attr, text):
         row = self._row(parent, text)
         swatch = self.tk.Canvas(row, width=30, height=13, bg=UI["panel"],
-                                highlightthickness=1, bd=0,
-                                highlightbackground=UI["line"], cursor="hand2")
+                                highlightthickness=0, bd=0, cursor="hand2")
         swatch.grid(row=0, column=2, sticky="e")
         entry = self.tk.Entry(row, width=7, bg=UI["panel"], fg=UI["text"],
                               insertbackground=UI["text"], relief="flat",
@@ -1106,11 +1332,14 @@ class Menu:
         entry.grid(row=0, column=3, sticky="e", padx=(6, 0))
 
         def paint(*_a):
-            raw = getattr(self.cfg, attr)
+            colour = f"#{getattr(self.cfg, attr)}"
             try:
-                swatch.configure(bg=f"#{raw}")
+                swatch.winfo_rgb(colour)
             except Exception:
-                swatch.configure(bg=UI["panel2"])
+                colour = UI["panel2"]
+            swatch.delete("all")
+            round_rect(swatch, 1, 1, 29, 12, 4, fill=colour,
+                       outline=UI["line"])
 
         def commit(_event=None):
             raw = entry.get().strip().lstrip("#").lower()
@@ -1134,12 +1363,16 @@ class Menu:
         """The page's own heading. Without it every tab starts cold on a card
         header and the eye has no idea which page it just landed on."""
         head = self.tk.Frame(page, bg=UI["bg"])
-        head.pack(fill="x", padx=16, pady=(4, 12))
+        wrap = getattr(self, "_wrap", None)
+        if wrap is not None:
+            head.pack(fill="x", padx=16, pady=(4, 12), before=wrap)
+        else:
+            head.pack(fill="x", padx=16, pady=(4, 12))
         self.tk.Label(head, text=title, bg=UI["bg"], fg=UI["text"],
-                      font=("Segoe UI Semibold", 13), anchor="w").pack(
+                      font=UI["headfont"], anchor="w").pack(
             fill="x")
         self.tk.Label(head, text=subtitle, bg=UI["bg"], fg=UI["dim"],
-                      font=UI["small"], anchor="w").pack(fill="x")
+                      font=UI["sub"], anchor="w").pack(fill="x")
 
     def _page_esp(self):
         page = self._page("esp")
@@ -1183,7 +1416,7 @@ class Menu:
                          "sweet spot; above 0.8 it starts to feel soft.")
 
     def _page_radar(self):
-        page = self._page("radar")
+        page = self._page("radar", columns=1)
         self._page_head(page, "Radar", "the corner map")
         self._section(page, "Radar")
         self._toggle(page, "radar", "radar")
@@ -1240,7 +1473,7 @@ class Menu:
         self._slider(page, "trigger_burst", "burst")
 
     def _page_col(self):
-        page = self._page("col")
+        page = self._page("col", columns=1)
         self._page_head(page, "Colours", "six hex digits, no #")
         self._section(page, "Palette")
         self._colour(page, "col_enemy", "enemy")
@@ -1268,7 +1501,7 @@ class Menu:
         self._note(page, "flip only if the aim pulls the wrong way.")
 
     def _page_status(self):
-        page = self._page("status")
+        page = self._page("status", columns=1)
         self._page_head(page, "Status", "live readout, at a glance")
 
         tiles = self.tk.Frame(page, bg=UI["bg"])
@@ -1278,12 +1511,12 @@ class Menu:
                                             ("visible", "visible"),
                                             ("aim", "aimed"))):
             tiles.columnconfigure(i, weight=1, uniform="tile")
-            cell = self.tk.Frame(tiles, bg=UI["panel"], highlightthickness=1,
-                                 highlightbackground=UI["line"],
-                                 highlightcolor=UI["line"], bd=0)
-            cell.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 5, 0))
+            card = Card(self.tk, tiles, UI["bg"], radius=10)
+            card.outer.grid(row=0, column=i, sticky="ew",
+                            padx=(0 if i == 0 else 5, 0))
+            cell = card.inner
             value = self.tk.Label(cell, text="-", bg=UI["panel"], fg=UI["text"],
-                                  font=("Consolas", 15, "bold"))
+                                  font=UI["mono_l"])
             value.pack(pady=(9, 0))
             self.tk.Label(cell, text=caption, bg=UI["panel"], fg=UI["dim"],
                           font=UI["caps"]).pack(pady=(0, 9))
@@ -1296,8 +1529,11 @@ class Menu:
         self.status.pack(fill="x")
         self.notes = self.tk.Label(page, text="", anchor="nw", justify="left",
                                    bg=UI["bg"], fg=UI["warn"], font=UI["small"],
-                                   wraplength=372)
+                                   wraplength=300)
         self.notes.pack(fill="x", padx=16, pady=(2, 10))
+        self._wraps[id(page)] = [self.notes]
+        page.bind("<Configure>",
+                  lambda e: self._rewrap(id(page), e.width - 32), add="+")
 
     # -- actions ----------------------------------------------------------
 
@@ -1305,11 +1541,33 @@ class Menu:
         if self.visible:
             self.win.withdraw()
         else:
-            self.win.deiconify()
-            self.win.lift()
+            self._open()
         self.visible = not self.visible
         if not self.visible and self.on_hide:
             self.on_hide()      # closing the panel hands focus back to the game
+
+    def _open(self):
+        """Show the panel without the white flash.
+
+        `deiconify` maps the window before Tk has painted it, so the first
+        composited frame is the toplevel's default light background - a white
+        rectangle that snaps to the dark panel a frame later. Mapping it at zero
+        opacity and only raising it once the widgets have been laid out means
+        the user never sees that frame exist.
+        """
+        try:
+            self.win.attributes("-alpha", 0.0)
+        except Exception:
+            pass
+        self.win.deiconify()
+        self.win.update_idletasks()
+        self._round_to = 0
+        self._round_win()
+        self.win.lift()
+        try:
+            self.win.attributes("-alpha", 1.0)
+        except Exception:
+            pass
 
     def _save(self):
         self.cfg.save()
@@ -1372,7 +1630,8 @@ class Menu:
             ("dpp", dpp, "", ""),
             ("gate", ("off" if getattr(aim, "seen_n", -1) < 0
                       else f"{aim.seen_n} seen"), "mask",
-             "off" if not g.off.get("spotted_bSpottedByMask")
+             "off" if not getattr(g, "off", None)
+             or not g.off.get("spotted_bSpottedByMask")
              else ("learn" if getattr(g, "mask_slot", -1) < 0
                    else f"bit {g.mask_slot}")),
         )

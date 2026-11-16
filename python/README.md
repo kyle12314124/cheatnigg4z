@@ -200,7 +200,9 @@ three were found the hard way:
 ## Menu
 
 F1 opens the panel: a rail down the left, cards on the right, dark to match the
-overlay, resizable, and every page scrolls, so nothing is ever cut off.
+overlay, resizable, and every page scrolls, so nothing is ever cut off. It opens
+landscape — `792x540` — and the header is the title bar, so the whole window has
+the same soft corner on all four sides.
 
 | page | holds |
 |---|---|
@@ -229,10 +231,21 @@ overlay, resizable, and every page scrolls, so nothing is ever cut off.
   text), a slider (thin track, filled portion, white knob) and a rail entry.
   Toggles show state as a shape, not as the word "on" — position first, colour
   second.
-- **Sections are cards.** A card is a one-pixel border with a caption and a
-  hairline under it; rows inside it are separated by hairline rules and tint on
-  hover. Tk cannot round a container, and a square card that lines up beats a
-  faked corner that does not.
+- **Sections are rounded cards, two to a row.** Each card is a canvas: a rounded
+  rectangle drawn edge to edge with its content placed inside the radius, so the
+  corners stay clean and every card gets padding for free. Sections are dealt to
+  whichever column is currently shorter, which is what makes the wide window
+  worth having instead of one column stretched across 600 pixels.
+- **The window itself has no caption.** The header is drawn by the panel and
+  doubles as the drag handle — drag it to move the window, the `×` at the right
+  closes it. The corners come from the window region (`CreateRoundRectRgn`), a
+  soft 9 px, not from paint, so the desktop shows through instead of a light
+  square.
+- **Fonts are picked at startup.** `Segoe UI Variable` on Windows 11, plain
+  `Segoe UI` before it, `Bahnschrift` for the display faces (brand, page titles,
+  section captions) and `Cascadia Mono` for every number. Each name falls back to
+  one that ships with every Windows, so a machine without the modern faces still
+  lays out correctly.
 - A **bind row** captures by itself: click the row, release everything, then
   press the key or mouse button you want. It polls `GetAsyncKeyState`, so it
   works while the panel is not focused. Three details make it behave:
