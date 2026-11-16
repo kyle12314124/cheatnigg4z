@@ -230,7 +230,7 @@ class Game:
         now = time.monotonic()
         with self.lock:
             hit = self.chunk_cache.get(chunk)
-            if hit and now - hit[0] < 0.10:
+            if hit and now - hit[0] < 0.016:
                 return hit[1]
         raw = self.p.read(chunk, span)
         if raw is None:
@@ -654,16 +654,17 @@ class Game:
         """(entities, drops) - everything the draw and the aim need, plus the
         reason each candidate was left out.
 
-        Cached for 8 ms: the aim thread asks 250 times a second and the renderer
-        60, and both would otherwise pay for the same reads twice."""
+        Cached for 4 ms: the aim thread asks 250 times a second and the renderer
+        as fast as the loop allows, and both would otherwise pay for the same
+        reads twice."""
         key = (team, me, include_team, need_spotted, need_weapon, need_armour)
         now = time.monotonic()
         with self.lock:
             hit = self.snap_cache.get(key)
-            if hit and now - hit[0] < 0.008:
+            if hit and now - hit[0] < 0.004:
                 return hit[1], hit[2]
 
-        if not self.cands or now - self.cands_at > 0.40:
+        if not self.cands or now - self.cands_at > 0.25:
             if not self.cands and now - self.cands_at < 0.25:
                 return [], []
             self.scan()

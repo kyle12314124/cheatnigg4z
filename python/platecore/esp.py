@@ -43,6 +43,66 @@ class Renderer:
         self.last_frame = 0.0
         self.drawn = 0
         self.visible = 0
+        # Screen-space easing, so animation jitter in the bone reads does not
+        # reach the box. Keyed per pawn and reset the moment the view moves,
+        # because a box must never lag behind the body it is drawn on.
+        self.smooth: dict[int, tuple] = {}
+        self.smooth_ok = False
+        self._last_cam = None
+        self.frame_no = 0
+        self.dt = 0.0
+
+    # -- easing -----------------------------------------------------------
+
+    def _ease(self, pawn: int, x0, y0, x1, y1):
+        """Ease a box toward its body, but only while the camera is still.
+
+        The bones are read from a running animation, so a head that is bobbing
+        moves a box a pixel or two every frame - nothing wrong with the read,
+        everything wrong with how it looks. Blending toward the new rectangle
+        removes that.
+
+        The moment the view turns, though, the box has to land exactly where the
+        body is, so the blend is skipped and the box snaps. That is the whole
+        difference between "smooth" and "laggy": smooth where the world is still,
+        exact where it is not.
+        """
+        prev = self.smooth.get(pawn)
+        self.smooth[pawn] = (x0, y0, x1, y1, self.frame_no)
+        cfg = self.cfg
+        weight = float(getattr(cfg, "esp_smooth", 0.0) or 0.0)
+        if prev is None or not self.smooth_ok or weight <= 0.0 or self.dt <= 0.0:
+            return x0, y0, x1, y1
+        px0, py0, px1, py1, _seen = prev
+        # A jump this size is a spawn, a teleport or a wide target swap; blending
+        # it would drag a box across the whole screen for a tenth of a second.
+        if max(abs(x0 - px0), abs(y0 - py0),
+               abs(x1 - px1), abs(y1 - py1)) > 90.0:
+            return x0, y0, x1, y1
+        tau = 0.004 + 0.040 * min(1.0, weight)
+        k = 1.0 - math.exp(-self.dt / tau)
+        k = min(1.0, max(0.0, k))
+        return (px0 + (x0 - px0) * k, py0 + (y0 - py0) * k,
+                px1 + (x1 - px1) * k, py1 + (y1 - py1) * k)
+
+    def _view_still(self, eye, ang) -> bool:
+        """Did the camera hold still since the last frame?"""
+        last = self._last_cam
+        self._last_cam = (eye, ang)
+        if last is None:
+            return False
+        pe, pa = last
+        dp = abs(ang[0] - pa[0])
+        dy = abs(norm_deg(ang[1] - pa[1]))
+        return dp < 0.30 and dy < 0.30 and dist3(eye, pe) < 3.0
+
+    def _prune_smooth(self):
+        """Forget bodies that have not been drawn for a while."""
+        if len(self.smooth) < 32:
+            return
+        cut = self.frame_no - 120
+        for pawn in [p for p, v in self.smooth.items() if v[4] < cut]:
+            del self.smooth[pawn]
     def _p(self, eye, ang, point, w, h):
         """Project through whatever camera the game is actually rendering with.
 
@@ -56,11 +116,11 @@ class Renderer:
     def draw(self):
         cfg, ov, g = self.cfg, self.ov, self.g
         stamp = time.monotonic()
-        if self.last_frame:
-            dt = stamp - self.last_frame
-            if dt > 0:
-                self.fps = 0.85 * self.fps + 0.15 * (1.0 / dt)
+        self.dt = (stamp - self.last_frame) if self.last_frame else 0.0
+        if self.dt > 0:
+            self.fps = 0.85 * self.fps + 0.15 * (1.0 / self.dt)
         self.last_frame = stamp
+        self.frame_no += 1
         ov.clear()
         self.drawn = self.visible = 0
         g.frame_start()          # fresh camera for this frame, recoil included
@@ -79,6 +139,8 @@ class Renderer:
             return
         eye, ang = cam
         w, h = ov.w, ov.h
+        self.smooth_ok = self._view_still(eye, ang)
+        self._prune_smooth()
 
         need_vis = cfg.vis_mode != 0
         ents, drops = g.snapshot(team, me, include_team=cfg.teammates,
@@ -131,6 +193,7 @@ class Renderer:
         cx = (ph[0] + pf[0]) * 0.5
         x0, x1 = cx - box_w * 0.5, cx + box_w * 0.5
         y0, y1 = min(ph[1], pf[1]), max(ph[1], pf[1])
+        x0, y0, x1, y1 = self._ease(e.pawn, x0, y0, x1, y1)
 
         locked = e.index == self.aim.target
         base = (cfg.colour("col_target") if locked else

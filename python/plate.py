@@ -785,6 +785,38 @@ def run_selftest() -> int:
     check(text.startswith(f"plate {__version__}"), "usage names the version",
           __version__)
 
+    # Smoothing is the difference between a box that follows a walking body and
+    # one that shimmers with the animation. It must never cost accuracy: a frame
+    # where the view moved returns the exact rectangle, and so does a jump large
+    # enough to be a spawn or a teleport.
+    class _Cfg:
+        esp_smooth = 1.0
+
+    r = Renderer.__new__(Renderer)
+    r.cfg, r.smooth, r.smooth_ok = _Cfg(), {}, False
+    r.frame_no, r.dt = 1, 0.007
+    r._last_cam = None
+    check(r._ease(7, 100, 100, 120, 180) == (100, 100, 120, 180),
+          "a first sighting is drawn exactly where it is", "")
+    r.smooth_ok = True
+    r.smooth[7] = (100.0, 100.0, 120.0, 180.0, 1)
+    eased = r._ease(7, 110, 100, 130, 180)
+    check(100.0 < eased[0] < 110.0,
+          "a still view blends toward the new box",
+          f"{eased[0]:.1f} between 100 and 110")
+    r.smooth[7] = (100.0, 100.0, 120.0, 180.0, 1)
+    check(r._ease(7, 400, 100, 420, 180) == (400, 100, 420, 180),
+          "a jump too big to blend is snapped", "90 px limit")
+    r.frame_no = 2
+    check(not r._view_still((0.0, 0.0, 0.0), (0.0, 0.0)),
+          "the first frame has no previous camera to compare", "")
+    r.frame_no = 3
+    check(r._view_still((0.0, 0.0, 0.0), (0.0, 0.0)),
+          "an unchanged camera is still", "")
+    r.frame_no = 4
+    check(not r._view_still((0.0, 0.0, 0.0), (0.0, 4.0)),
+          "a four degree turn is not still", "")
+
     print(f"\n  {'OK' if fails == 0 else 'PROBLEMS'} ({fails} failed)")
     return 0 if fails == 0 else 1
 
@@ -793,6 +825,11 @@ def run_selftest() -> int:
 
 def run_overlay(cfg: Config, game):
     import tkinter as tk
+
+    # Tk's timer floor. Each pass draws one frame and re-arms; the ceiling is a
+    # slow machine, not this number, but it must be low enough that the display
+    # never waits on the scheduler rather than on the work.
+    FRAME_MS = 1
 
     if getattr(cfg, "ent_pitch", 0):
         # A pitch confirmed in an earlier session: use it until our own pawn
@@ -884,7 +921,11 @@ def run_overlay(cfg: Config, game):
                 menu.status.config(text=f"frame error: {exc}")
             except Exception:
                 pass
-        overlay.root.after(15, tick)
+        # 1 ms is Tk's floor, and the real frame time is whatever a draw costs -
+        # but a fixed 15 ms cap was 66 fps on a 144 Hz monitor, which is the
+        # difference between a box that follows a running body and one that
+        # stutters along behind it.
+        overlay.root.after(FRAME_MS, tick)
 
     overlay.root.after(60, tick)
     overlay.root.mainloop()

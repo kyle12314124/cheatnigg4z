@@ -358,6 +358,7 @@ ENUMS = {
 SLIDERS = {
     "max_dist_m": (0, 300, 5, "{:.0f} m"),    "ghost_ms": (0, 8000, 100, "{:.0f} ms"),
     "fov_override": (0, 140, 1, "{:.0f} deg"),
+    "esp_smooth": (0, 1, 0.05, "{:.2f}"),
     "radar_size": (100, 380, 10, "{:.0f} px"),
     "radar_zoom": (0.4, 4.0, 0.1, "{:.1f} px/m"),
     "aim_fov_px": (20, 900, 10, "{:.0f} px"),
@@ -744,10 +745,17 @@ class Menu:
         self._slider(page, "max_dist_m", "max distance")
         self._slider(page, "ghost_ms", "ghost box")
         self._slider(page, "fov_override", "fov override")
+        self._slider(page, "esp_smooth", "smoothness")
         self._note(page, "fov override 0 = read the field of view from the view "
                          "matrix, which follows the scope by itself. set it to a "
                          "number only if the matrix will not validate: 106 hip "
-                         "fire, 40 scoped, 15 awp.")
+                         "fire, 40 scoped, 15 awp.\n"
+                         "smoothness 0 = every box exactly on the bone read, "
+                         "which follows the walking animation frame for frame and "
+                         "shimmers. higher blends toward the new position while "
+                         "the view is still, and stops blending the instant you "
+                         "turn, so a box never lags behind a body. 0.5 is the "
+                         "sweet spot; above 0.8 it starts to feel soft.")
 
     def _page_radar(self):
         page = self._page("radar")

@@ -321,6 +321,18 @@ raw 11  aim idx 20 px 12.4  aimable 5  dx +4,-1  dpp 0.0220  drops [dead x1]
    shows the distance between the recovered camera and your pawn's eye — while
    spectating it should be large, and the boxes should follow the spectated
    view.
+10. **Boxes stutter behind a running body, or shimmer on one standing still.**
+    Two separate things, both on the ESP tab and in STATUS:
+    - `fps` is the real redraw rate. The loop was capped at a fixed 15 ms — 66
+      fps on a 144 Hz monitor, which is a box that stutters along behind a body.
+      It now redraws as fast as Tk and the reads allow. If `fps` stays low the
+      cost is the snapshot: turn off `skeleton`, `names`, `weapon`, `armour` and
+      `flags` until it climbs.
+    - **smoothness** blends a box toward its new position while the camera is
+      still, and stops blending the instant the view turns. The bones come from
+      a running animation, so a walking body moves its head a pixel or two every
+      frame; blending removes that shimmer. `0` is raw, `0.5` is the sweet spot,
+      above `0.8` starts to feel soft.
 
 ## Layout
 

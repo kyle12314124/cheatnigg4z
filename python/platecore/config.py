@@ -36,6 +36,7 @@ FIELDS = [
     ("offscreen", "esp.offscreen", "bool", False),
     ("ent_pitch", "esp.pitch", "float", 0.0),
     ("fov_override", "esp.fov", "float", 0.0),      # 0 = read it from the matrix
+    ("esp_smooth", "esp.smooth", "float", 0.5),     # 0 = raw, 1 = heaviest ease
     ("vmatrix", "esp.vmatrix", "float", 0.0),       # offset the scan proved
 
     # -- radar -----------------------------------------------------------
