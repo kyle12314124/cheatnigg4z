@@ -21,8 +21,8 @@ import struct
 import threading
 import time
 
-from .mathx import (CHUNK_COUNT, PITCH_CANDIDATES, dist3, matrix_axes,
-                    plausible, project, project_matrix, project_tans)
+from .mathx import (CHUNK_COUNT, PITCH_CANDIDATES, camera_from_matrix, dist3,
+                    matrix_axes, plausible, project, project_matrix, project_tans)
 from .offsets import Offsets
 from .proc import Proc
 
@@ -124,6 +124,7 @@ class Game:
         self._tans = None           # (when, (tan_h, tan_v)) fallback projection
         self._layout = None         # (when, (source, offset, flip) or None)
         self._vp = None             # (when, (matrix, flip, source, offset))
+        self._cam = None            # (when, (eye, (pitch, yaw))) for the frame
 
     # -- anchors ----------------------------------------------------------
 
@@ -746,84 +747,118 @@ class Game:
         """Every (source, offset, 16 floats) that reads as a live matrix.
 
         Loose on purpose. A matrix can look perfectly sane and still be the
-        wrong one, so the decision is made by testing the projection further
-        down, not by inspecting numbers here. Only NaN and all-zero reads are
-        refused."""
+        wrong one, so the decision is made by testing it further down, not by
+        inspecting numbers here. Only NaN and all-zero reads are refused.
+
+        Both storage shapes are offered: inline (the usual case for
+        `dwViewMatrix`) and as a pointer to the matrix, which costs one extra
+        read and covers a build that moved it into the game systems."""
         for name in MATRIX_SOURCES:
             for off in self.off.candidates(name):
                 raw = self.p.read(self.p.client + off, 64)
-                if not raw:
-                    continue
-                m = struct.unpack("<16f", raw)
-                if any(v != v for v in m) or not any(m):
-                    continue
-                yield name, off, m
+                if raw:
+                    m = struct.unpack("<16f", raw)
+                    if not any(v != v for v in m) and any(m):
+                        yield name, off, m
+                target = self.p.u64(self.p.client + off)
+                if HEAP_LO <= target < HEAP_HI:
+                    raw = self.p.read(target, 64)
+                    if raw:
+                        m = struct.unpack("<16f", raw)
+                        if not any(v != v for v in m) and any(m):
+                            yield name, target, m
+
+    def _probe_candidate(self, m, flip, pawn_eye, pawn_origin):
+        """Why this candidate is not the live camera - empty means it is.
+
+        Proved on facts the matrix cannot fake: our own feet sit directly under
+        our own eye and below it, so while we are alive the matrix has to put
+        our origin near the centre column *below* the crosshair. That single
+        check pins the horizontal axis and the vertical orientation at once,
+        which is what a mirrored matrix would silently break."""
+        cam = camera_from_matrix(m, flip)
+        if cam is None:
+            return ["rows are singular"]
+        eye = cam[0]
+        if not plausible(eye):
+            return [f"eye {eye[0]:.0f} {eye[1]:.0f} {eye[2]:.0f} is not a "
+                    f"plausible world position"]
+        reasons = []
+        if pawn_eye and dist3(eye, pawn_eye) > 120.0:
+            reasons.append(f"eye is {dist3(eye, pawn_eye):.0f}u from our pawn")
+        if pawn_origin:
+            p = project_matrix(pawn_origin, m, 1920, 1080, flip)
+            if p is None:
+                reasons.append("our own body is behind the camera")
+            elif abs(p[0] / 1920 - 0.5) > 0.25:
+                reasons.append(f"our own body lands at x {p[0] / 1920:.2f}")
+            elif p[1] / 1080 < 0.52:
+                reasons.append(f"our own body lands at y {p[1] / 1080:.2f}, "
+                               f"above the crosshair")
+        return reasons
+
+    def _pawn_probe(self):
+        """(pawn eye, pawn origin) while alive, else (None, None).
+
+        After death neither is the camera - the corpse is not what the frame
+        was drawn from - so the checks that need them are simply skipped and the
+        decision made while alive stands."""
+        me, _team = self.local_player()
+        if not me:
+            return None, None
+        scalars = self.read_pawn(me)
+        if not scalars or scalars[1] <= 0 or scalars[2] != 0:
+            return None, None
+        return self.eye_position(me), self.origin_of(me)
 
     def _view_layout(self):
-        """(source, offset, flip) for the matrix that actually projects right.
+        """(source, offset, flip) for the matrix that is the live camera.
 
-        A matrix is proved, not assumed, and the proof needs no eye angle - the
-        matrix carries its own camera axes. Its third row is the view direction
-        in world space, the first is right and the second is up, which is
-        exactly how the `w` divide works out, so:
+        Once found it stands for the life of the process: which offset holds the
+        matrix and which way round it is stored are properties of the build, not
+        of the frame. That is what carries the overlay through death, spectator
+        and demo playback, when our own pawn stops being what the camera is
+        attached to.
 
-        * a point 512 units along that derived forward lands on the centre of
-          the screen;
-        * a point 20 degrees along the derived right lands right of centre, not
-          left;
-        * a point behind lands nowhere, because `w` goes negative.
-
-        The middle test is the one that matters: a transposed matrix and a stale
-        offset both produce plausible numbers and both put bodies on the wrong
-        side of the screen. Resolved once a second - it cannot change without
-        the process restarting.
-
-        None means no candidate is usable, and the overlay falls back to the
-        angle projection."""
+        None means nothing is usable and the overlay falls back to the angle
+        projection. A failure is retried once a second, not every frame."""
         now = time.monotonic()
         with self.lock:
             hit = self._layout
-            if hit and now - hit[0] < 1.0:
+        if hit and hit[1]:
+            _name, off, _flip = hit[1]
+            raw = self.p.read(self.p.client + off, 64)
+            if raw and any(struct.unpack("<16f", raw)):
                 return hit[1]
+        if hit and not hit[1] and now - hit[0] < 1.0:
+            return None
+        pawn_eye, pawn_origin = self._pawn_probe()
         found = None
-        me, _team = self.local_player()
-        eye = self.eye_position(me) if me else None
-        if eye:
-            for name, off, m in self._matrix_candidates():
-                for flip in (False, True):
-                    axes = matrix_axes(m, flip)
-                    if axes is None:
-                        continue
-                    fwd, right = axes
-                    ahead = (eye[0] + fwd[0] * 512.0, eye[1] + fwd[1] * 512.0,
-                             eye[2] + fwd[2] * 512.0)
-                    p = project_matrix(ahead, m, 1920, 1080, flip)
-                    if p is None:
-                        continue
-                    if abs(p[0] / 1920 - 0.5) > 0.03:
-                        continue
-                    if abs(p[1] / 1080 - 0.5) > 0.15:
-                        continue
-                    k, s = math.cos(math.radians(20.0)), math.sin(math.radians(20.0))
-                    q = project_matrix(
-                        (eye[0] + (fwd[0] * k + right[0] * s) * 512.0,
-                         eye[1] + (fwd[1] * k + right[1] * s) * 512.0,
-                         eye[2] + (fwd[2] * k + right[2] * s) * 512.0),
-                        m, 1920, 1080, flip)
-                    if q is None or q[0] / 1920 < 0.58:
-                        continue
-                    if project_matrix(
-                            (eye[0] - fwd[0] * 512.0, eye[1] - fwd[1] * 512.0,
-                             eye[2] - fwd[2] * 512.0),
-                            m, 1920, 1080, flip) is not None:
-                        continue
+        for name, off, m in self._matrix_candidates():
+            for flip in (False, True):
+                if not self._probe_candidate(m, flip, pawn_eye, pawn_origin):
                     found = (name, off, flip)
                     break
-                if found:
-                    break
+            if found:
+                break
         with self.lock:
             self._layout = (now, found)
         return found
+
+    def layout_report(self):
+        """Every candidate, the camera it recovers, and why it was refused.
+
+        This is the `--fov` answer: a build where the matrix is not found needs
+        to say *which* check failed, not just that nothing worked."""
+        pawn_eye, pawn_origin = self._pawn_probe()
+        rows = []
+        for name, off, m in self._matrix_candidates():
+            for flip in (False, True):
+                rows.append((name, off, flip,
+                             camera_from_matrix(m, flip),
+                             self._probe_candidate(m, flip, pawn_eye,
+                                                   pawn_origin)))
+        return rows
 
     def view_proj(self):
         """(matrix, flip, source, offset) as of this frame, or None.
@@ -847,6 +882,32 @@ class Game:
         with self.lock:
             self._vp = (now, vp)
         return vp
+
+    def view_camera(self):
+        """(eye, (pitch, yaw)) for the camera the frame was drawn with.
+
+        The matrix first, because it *is* the camera rather than a guess about
+        it. That is what keeps boxes on bodies after death and while spectating,
+        when the camera belongs to a corpse or to whoever we are watching - the
+        pawn's eye belonged to the wrong thing entirely.
+
+        Falls back to our own pawn's eye and eye angles, recoil-filtered, when no
+        matrix validates."""
+        now = time.monotonic()
+        with self.lock:
+            hit = self._cam
+            if hit and now - hit[0] < 0.03:
+                return hit[1]
+        cam = None
+        vp = self.view_proj()
+        if vp:
+            cam = camera_from_matrix(vp[0], vp[1])
+        if cam is None:
+            me, _team = self.local_player()
+            cam = self.camera(me, 1.0) if me else None
+        with self.lock:
+            self._cam = (now, cam)
+        return cam
 
     def world_to_screen(self, eye, ang, point, w, h):
         """The one projection every caller uses.

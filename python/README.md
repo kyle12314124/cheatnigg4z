@@ -122,9 +122,9 @@ Fields marked `*` need an optional offset from your own build — see below.
 | pawn scalars | one bulk read spanning `m_pGameSceneNode` .. `m_iTeamNum` |
 | origin | `scene node + snAbsOrigin` |
 | bones | the skeleton pointer is found by shape (pelvis on the origin, head 40–120 units up), then a 0x20-stride array |
-| camera | eye position + `m_angEyeAngles`; the ESP subtracts aim punch while firing |
-| projection | through the game's own `dwViewMatrix` — the matrix the frame was rendered with, so scope zoom, viewmodel scale and recoil are all exact by construction. Falls back to the angle projection only when no matrix candidate proves itself |
-| matrix proof | the matrix carries its own camera axes: its `w` row is the view direction and its first row is the right vector. Project a point 512 units along that derived forward and it must land on the crosshair; project one 20° along the derived right and it must land right of centre; a point behind must be clipped. That is how a stale or transposed matrix is rejected instead of drawn — `--fov` prints the result |
+| camera | `view_camera()` — the eye position and angles are **recovered from the view-projection matrix**, not read from our own pawn. Same camera while alive, while scoped, and while dead or spectating, when the view belongs to a corpse or to whoever you are watching |
+| matrix proof | the matrix carries its own camera axes, and our own feet sit directly under our own eye and below it. While alive a candidate must recover a plausible eye within 120 units of ours, put our own origin in the centre column **below** the crosshair, and be readable frame to frame. A transposed or stale matrix fails that; once a candidate passes it stands for the life of the process, so death changes nothing |
+| projection | through that matrix — the one the frame was drawn with, so scope zoom, viewmodel scale and recoil are exact by construction. Falls back to the angle projection only when no candidate proves itself |
 
 Two things exist because they were the failure mode:
 
@@ -305,9 +305,12 @@ raw 11  aim idx 20 px 12.4  aimable 5  dx +4,-1  dpp 0.0220  drops [dead x1]
 8. Boxes right at hip fire but tiny the moment you scope: the projection matrix
    is not validating, so the overlay is drawing with the wide-angle fallback.
    Run `--fov` in a round and scope while it prints — the horizontal field of
-   view must drop from about 106° to about 40°. If it prints `no candidate is
-   the live camera`, add the right matrix offset to `dwViewProj` in
-   `offsets.cfg`.
+   view must drop from about 106° to about 40°. Every candidate is printed with
+   the reason it was refused.
+9. Boxes drawn from your own corpse after you die: same root cause. `--fov`
+   shows the distance between the recovered camera and your pawn's eye — while
+   spectating it should be large, and the boxes should follow the spectated
+   view.
 
 ## Layout
 

@@ -166,6 +166,18 @@ class Aim:
         if cam is None:
             return
         eye, ang = cam
+        # Dead is not aimable. The corpse still has an eye position and an eye
+        # angle, so without this the solver keeps pulling the mouse around while
+        # spectating - the camera bug's noisy twin.
+        if self.g.p.i32(me + self.g.off.m_iHealth) <= 0:
+            self.target = -1
+            self.last_px = 0.0
+            self.sent_ang = None
+            self.burst_left = 0
+            return
+        # The pixel test has to use the same lens the frame was drawn with, or
+        # the fov circle and the target it picks disagree while scoped.
+        view = self.g.view_camera() or cam
         w, h = cfg.screen_w, cfg.screen_h
         now = time.monotonic()
 
@@ -174,7 +186,7 @@ class Aim:
                                        need_spotted=need_vis)
         self.list_n = len(ents)
 
-        e, px = self.pick(ents, eye, ang, w, h, cfg.aim_fov_px)
+        e, px = self.pick(ents, view[0], view[1], w, h, cfg.aim_fov_px)
         if e is None:
             self.target = -1
             self.last_px = 0.0

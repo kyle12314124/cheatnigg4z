@@ -74,6 +74,10 @@ class DemoGame:
     def view_proj(self):
         return None
 
+    def view_camera(self):
+        me, _team = self.local_player()
+        return self.camera(me, 0.0) if me else None
+
     def world_to_screen(self, eye, ang, point, w, h):
         return project(eye, ang, point, w, h, tans=self.view_tans())
 

@@ -155,6 +155,58 @@ def matrix_axes(m, flip: bool = False):
             (rx / r_len, ry / r_len, rz / r_len))
 
 
+def _solve3(rows, rhs):
+    """Cramer's rule for a 3x3 system, or None if it is singular."""
+    a, b, c = rows
+
+    def det(p, q, r):
+        return (p[0] * (q[1] * r[2] - q[2] * r[1])
+                - p[1] * (q[0] * r[2] - q[2] * r[0])
+                + p[2] * (q[0] * r[1] - q[1] * r[0]))
+
+    d = det(a, b, c)
+    if abs(d) < 1e-9:
+        return None
+    return (det((rhs[0], a[1], a[2]), (rhs[1], b[1], b[2]),
+                (rhs[2], c[1], c[2])) / d,
+            det((a[0], rhs[0], a[2]), (b[0], rhs[1], b[2]),
+                (c[0], rhs[2], c[2])) / d,
+            det((a[0], a[1], rhs[0]), (b[0], b[1], rhs[1]),
+                (c[0], c[1], rhs[2])) / d)
+
+
+def camera_from_matrix(m, flip: bool = False):
+    """(eye, (pitch, yaw)) recovered from a world-to-projection matrix.
+
+    The camera sits where three planes meet: the screen centre ray, the screen
+    right ray, and the `w` divide. That is the null vector of rows 0, 1 and 3,
+    three equations in three unknowns, solved exactly.
+
+    This matters beyond tidiness. Reading the eye from our own pawn is only
+    correct while we are alive - after death the camera is the spectate view and
+    the boxes were drawn from the corpse. The matrix has no such opinion: it
+    describes the camera that drew the frame, whoever it happens to be attached
+    to.
+
+    Returns None if the rows are degenerate."""
+    if flip:
+        m = (m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13],
+             m[2], m[6], m[10], m[14], m[3], m[7], m[11], m[15])
+    eye = _solve3(((m[0], m[1], m[2]),
+                   (m[4], m[5], m[6]),
+                   (m[12], m[13], m[14])),
+                  (-m[3], -m[7], -m[15]))
+    if eye is None:
+        return None
+    axes = matrix_axes(m)
+    if axes is None:
+        return None
+    fx, fy, fz = axes[0]
+    pitch = -math.degrees(math.asin(clamp(fz, -1.0, 1.0)))
+    yaw = math.degrees(math.atan2(fy, fx))
+    return eye, (pitch, yaw)
+
+
 def dist3(a, b) -> float:
     return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 +
                      (a[2] - b[2]) ** 2)

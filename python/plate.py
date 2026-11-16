@@ -39,11 +39,11 @@ from platecore.aim import Aim, aim_counts, aim_point_for, humanise, lead_point
 from platecore.config import BY_ATTR, FIELDS, Config
 from platecore.demo import DemoGame
 from platecore.esp import Renderer
-from platecore.game import AIM_BONES, BODY_BONES, MATRIX_SOURCES, Game
-from platecore.mathx import (CHUNK_COUNT, PITCH_CANDIDATES, angles_to, clamp,
-                             dist3, health_colour, matrix_axes, norm_deg,
-                             pitch_for, plausible, project, project_matrix,
-                             project_tans)
+from platecore.game import AIM_BONES, BODY_BONES, Game
+from platecore.mathx import (CHUNK_COUNT, PITCH_CANDIDATES, angles_to,
+                             camera_from_matrix, clamp, dist3, health_colour,
+                             matrix_axes, norm_deg, pitch_for, plausible,
+                             project, project_matrix, project_tans)
 from platecore.offsets import Offsets
 from platecore.proc import Proc, find_game_window, focus_window, key_down
 from platecore.ui import (VK_ESC, VK_F1, VK_F2, VK_X, Menu, Overlay, key_name)
@@ -112,6 +112,17 @@ def run_verify(game: Game):
             m, flip, name, off = vp
             print(f"  [PASS] view matrix                {name} @ 0x{off:X}"
                   f"{' (transposed)' if flip else ''}")
+            cam = game.view_camera()
+            if cam:
+                eye, ang = cam
+                pawn_eye = game.eye_position(me)
+                gap = f"{dist3(eye, pawn_eye):.0f}u from our pawn" if pawn_eye else ""
+                print(f"  [PASS] camera                     "
+                      f"{eye[0]:.0f} {eye[1]:.0f} {eye[2]:.0f}  "
+                      f"pitch {ang[0]:+.1f} yaw {ang[1]:+.1f}   {gap}")
+            else:
+                print("  [FAIL] camera                     matrix recovered nothing")
+                ok = False
         else:
             print("  [FAIL] view matrix                no candidate is the live "
                   "camera - scoping will shrink the boxes (--fov explains)")
@@ -246,42 +257,47 @@ def run_dump(game: Game):
 def run_fov(game: Game):
     """Watch the projection live. Point at a wall and scope while it prints.
 
-    Two things are reported and they answer different questions:
+    Three questions, three blocks:
 
-    * which matrix won, or `none` - if it says none, no candidate projects a
-      point along its own forward onto the crosshair, so the overlay is drawing
-      with the angle fallback and scoping will still shrink the boxes;
-    * the horizontal field of view implied by that matrix, which must move when
-      you scope: about 106 degrees at hip fire, about 40 scoped, about 15 on the
-      AWP's second stage. A number that never moves is the wrong matrix."""
+    * does any matrix candidate recover a camera at all - `dead` means the
+      bytes at that offset are not a view-projection matrix;
+    * which one won the proof, or `none`, in which case the overlay is drawing
+      with the wide-angle fallback and scoping will still shrink the boxes;
+    * what horizontal field of view it implies right now. Point at a wall, scope
+      while this is printing: it must move from about 106 degrees to about 40,
+      and to about 15 on an AWP's second stage. A number that never moves is the
+      wrong matrix."""
     print("matrix candidates\n")
-    for name in MATRIX_SOURCES:
-        cands = game.off.candidates(name)
-        if not cands:
-            print(f"  {name:<14} absent from offsets.cfg")
-            continue
-        for off in cands:
-            raw = game.p.read(game.p.client + off, 64)
-            if not raw:
-                print(f"  {name:<14} 0x{off:<8X} read failed")
-                continue
-            m = struct.unpack("<16f", raw)
-            axes = matrix_axes(m)
-            tans = project_tans(m)
-            kind = ("projection-only, diag gives fov"
-                    if tans else "combined, projects directly")
-            print(f"  {name:<14} 0x{off:<8X} "
-                  f"m0 {m[0]:8.4f} m5 {m[5]:8.4f} "
-                  f"{'axes ok' if axes else 'axes dead':<9} {kind}")
+    rows = game.layout_report()
+    if not rows:
+        print("  no matrix offsets in offsets.cfg - add dwViewMatrix")
+    for name, off, flip, cam, reasons in rows:
+        where = (f"eye {cam[0][0]:7.0f} {cam[0][1]:7.0f} {cam[0][2]:5.0f}"
+                 if cam else "no camera")
+        verdict = "USABLE" if not reasons else "refused: " + "; ".join(reasons)
+        print(f"  {name:<14} 0x{off:<8X} {'T' if flip else ' '} "
+              f"{where:<28} {verdict}")
 
     layout = game.view_proj()
     if layout is None:
         print("\n  no candidate is the live camera - drawing with the angle "
-              "fallback.\n  scoping will still shrink the boxes. add the right "
-              "matrix offset to\n  dwViewProj in offsets.cfg.")
+              "fallback,\n  so scoping will still shrink the boxes. add the "
+              "right matrix offset\n  to dwViewProj in offsets.cfg.")
         return 1
-    m, flip, name, off = layout
+    _m, flip, name, off = layout
+    cam = game.view_camera()
     print(f"\n  using {name} @ 0x{off:X}{' (transposed)' if flip else ''}")
+    if cam:
+        eye, ang = cam
+        print(f"  camera eye {eye[0]:.0f} {eye[1]:.0f} {eye[2]:.0f}   "
+              f"pitch {ang[0]:+.1f}  yaw {ang[1]:+.1f}")
+        me, _team = game.local_player()
+        pawn_eye = game.eye_position(me) if me else None
+        if pawn_eye:
+            print(f"  pawn   eye {pawn_eye[0]:.0f} {pawn_eye[1]:.0f} "
+                  f"{pawn_eye[2]:.0f}   "
+                  f"({dist3(eye, pawn_eye):.0f} units apart - large means we are "
+                  f"dead, spectating, or in demo playback)")
     print("\n  watching for 10 seconds - scope now\n")
     print("     hfov      vfov     hfov/vfov")
     last = None
@@ -290,29 +306,28 @@ def run_fov(game: Game):
         vp = game.view_proj()
         if vp:
             m, flip = vp[0], vp[1]
-            axes = matrix_axes(m, flip)
-            if axes:
-                fwd, right = axes
-                k, s = math.cos(math.radians(20.0)), math.sin(math.radians(20.0))
-                probe = ((fwd[0] * k + right[0] * s) * 512.0,
-                         (fwd[1] * k + right[1] * s) * 512.0,
-                         (fwd[2] * k + right[2] * s) * 512.0)
-                me, _team = game.local_player()
-                eye = game.eye_position(me) if me else None
-                if eye:
+            forward = camera_from_matrix(m, flip)
+            if forward:
+                eye, _ang = forward
+                axes = matrix_axes(m, flip)
+                if axes:
+                    fwd, right = axes
+                    k, s = (math.cos(math.radians(20.0)),
+                            math.sin(math.radians(20.0)))
                     p = project_matrix(
-                        (eye[0] + probe[0], eye[1] + probe[1], eye[2] + probe[2]),
+                        (eye[0] + (fwd[0] * k + right[0] * s) * 512.0,
+                         eye[1] + (fwd[1] * k + right[1] * s) * 512.0,
+                         eye[2] + (fwd[2] * k + right[2] * s) * 512.0),
                         m, 1920, 1080, flip)
                     if p and abs(p[0] / 1920 - 0.5) > 1e-3:
-                        th = math.tan(math.radians(20.0)) / (
-                            2.0 * (p[0] / 1920 - 0.5))
-                        th = abs(th)
-                        # A 16:9 frame with a Hor+ layout keeps the vertical
-                        # angle at three quarters of the horizontal tangent.
-                        tv = th * 0.75
+                        th = abs(math.tan(math.radians(20.0)) /
+                                 (2.0 * (p[0] / 1920 - 0.5)))
+                        tv = abs(math.tan(math.radians(15.0)) /
+                                 (2.0 * (0.5 - p[1] / 1080))) \
+                            if abs(0.5 - p[1] / 1080) > 1e-3 else th * 0.75
                         line = (f"  {2.0 * math.degrees(math.atan(th)):7.2f}   "
                                 f"{2.0 * math.degrees(math.atan(tv)):7.2f}   "
-                                f"{th / tv:6.3f}")
+                                f"{th / max(tv, 1e-6):6.3f}")
                         if line != last:
                             print(line)
                             last = line
@@ -565,6 +580,37 @@ def run_selftest() -> int:
                         0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -1.0, 0.0])
           == (1.0 / th, 1.0 / tv),
           "a projection-only matrix gives fov from the diagonal", "")
+
+    # The camera has to come back out of the matrix, because after death that is
+    # the only thing that still knows where the view is. Same hand-built camera,
+    # now translated, looked at through the solver.
+    cam_eye = (100.0, -50.0, 30.0)
+    fwd0, right0, up0 = (1.0, 0.0, 0.0), (0.0, -1.0, 0.0), (0.0, 0.0, 1.0)
+
+    def dot(u, v):
+        return u[0] * v[0] + u[1] * v[1] + u[2] * v[2]
+
+    moved = [right0[0] / th, right0[1] / th, right0[2] / th,
+             -dot(right0, cam_eye) / th,
+             up0[0] / tv, up0[1] / tv, up0[2] / tv, -dot(up0, cam_eye) / tv,
+             0.0, 0.0, 0.0, 0.0,
+             fwd0[0], fwd0[1], fwd0[2], -dot(fwd0, cam_eye)]
+    got = camera_from_matrix(moved)
+    check(got is not None
+          and max(abs(got[0][i] - cam_eye[i]) for i in range(3)) < 0.01,
+          "the camera is recovered from the matrix",
+          f"{got[0][0]:.0f} {got[0][1]:.0f} {got[0][2]:.0f}" if got else "-")
+    check(got is not None and abs(got[1][0]) < 1e-6 and abs(got[1][1]) < 1e-6,
+          "the recovered camera looks along its forward",
+          f"pitch {got[1][0]:+.3f} yaw {got[1][1]:+.3f}" if got else "-")
+    check(camera_from_matrix([0.0] * 16) is None,
+          "a dead matrix yields no camera", "")
+    shifted = (probe_pt[0] + cam_eye[0], probe_pt[1] + cam_eye[1],
+               probe_pt[2] + cam_eye[2])
+    check(project_matrix(shifted, moved, pw, pheight)
+          == project(cam_eye, (0.0, 0.0, 0.0), shifted, pw, pheight,
+                     tans=(th, tv)),
+          "a moved camera agrees with the angle path too", "")
 
     # bind capture: the parts that can be checked without a keyboard
     from platecore.ui import MOUSE_KEYS, RESERVED_KEYS, scan_order

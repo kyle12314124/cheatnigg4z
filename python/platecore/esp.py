@@ -68,10 +68,13 @@ class Renderer:
         if not me:
             self._trace_line("no local player - menu, team select, or loading")
             return
-        cam = g.camera(me, 1.0)               # ESP: recoil-filtered camera
+        # The camera the frame was drawn with - from the view matrix, so it is
+        # right while alive, while scoped, and while dead or spectating, when it
+        # belongs to something that is not our pawn at all.
+        cam = g.view_camera()
         if cam is None:
-            self._trace_line(f"pawn 0x{me:X} but no eye position - scene node "
-                             "unreadable")
+            self._trace_line(f"pawn 0x{me:X} but no camera - view matrix unreadable "
+                             "and the scene node gave nothing")
             return
         eye, ang = cam
         w, h = ov.w, ov.h
