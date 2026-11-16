@@ -22,7 +22,8 @@ import threading
 import time
 
 from .mathx import (CHUNK_COUNT, PITCH_CANDIDATES, camera_from_matrix, dist3,
-                    matrix_axes, plausible, project, project_matrix, project_tans)
+                    matrix_axes, plausible, project, project_matrix,
+                    project_tans, tans_from_matrix)
 from .offsets import Offsets
 from .proc import Proc
 
@@ -125,6 +126,9 @@ class Game:
         self._layout = None         # (when, (source, offset, flip) or None)
         self._vp = None             # (when, (matrix, flip, source, offset))
         self._cam = None            # (when, (eye, (pitch, yaw))) for the frame
+        self._fov_src = "not read yet"
+        self._layout_tier = "none"
+        self.fov_override = 0.0     # esp.fov; 0 means "read it from the matrix"
 
     # -- anchors ----------------------------------------------------------
 
@@ -768,40 +772,47 @@ class Game:
                         if not any(v != v for v in m) and any(m):
                             yield name, target, m
 
-    def _probe_candidate(self, m, flip, pawn_eye, pawn_origin):
-        """Why this candidate is not the live camera - empty means it is.
+    def _candidate_verdict(self, m, flip, pawn_eye, pawn_origin):
+        """(tier, reasons) for one candidate matrix.
 
-        Proved on facts the matrix cannot fake: our own feet sit directly under
-        our own eye and below it, so while we are alive the matrix has to put
-        our origin near the centre column *below* the crosshair. That single
-        check pins the horizontal axis and the vertical orientation at once,
-        which is what a mirrored matrix would silently break."""
+        `strong` means every check passed. `weak` means it recovers a plausible
+        camera and a sane field of view but our own body did not confirm it -
+        used when the eye or origin offsets are the ones that are wrong, because
+        a slightly wrong confirmation is better than no projection at all.
+        None means refused."""
         cam = camera_from_matrix(m, flip)
         if cam is None:
-            return ["rows are singular"]
+            return None, ["rows are singular"]
         eye = cam[0]
         if not plausible(eye):
-            return [f"eye {eye[0]:.0f} {eye[1]:.0f} {eye[2]:.0f} is not a "
-                    f"plausible world position"]
-        reasons = []
-        if pawn_eye and dist3(eye, pawn_eye) > 120.0:
-            reasons.append(f"eye is {dist3(eye, pawn_eye):.0f}u from our pawn")
+            return None, [f"eye {eye[0]:.0f} {eye[1]:.0f} {eye[2]:.0f} is not "
+                          f"a plausible world position"]
+        if not tans_from_matrix(m, flip):
+            return None, ["rows give no field of view"]
+        loose = []
+        gap = dist3(eye, pawn_eye) if pawn_eye else 0.0
+        if pawn_eye and gap > 120.0:
+            loose.append(f"eye is {gap:.0f}u from our pawn")
         if pawn_origin:
             p = project_matrix(pawn_origin, m, 1920, 1080, flip)
             if p is None:
-                reasons.append("our own body is behind the camera")
+                loose.append("our own body is behind the camera")
             elif abs(p[0] / 1920 - 0.5) > 0.25:
-                reasons.append(f"our own body lands at x {p[0] / 1920:.2f}")
+                loose.append(f"our own body lands at x {p[0] / 1920:.2f}")
             elif p[1] / 1080 < 0.52:
-                reasons.append(f"our own body lands at y {p[1] / 1080:.2f}, "
-                               f"above the crosshair")
-        return reasons
+                loose.append(f"our own body lands at y {p[1] / 1080:.2f}, above "
+                             f"the crosshair")
+        if not loose:
+            return "strong", []
+        if pawn_eye and gap > 400.0:
+            return None, loose + ["too far from our pawn to be the camera"]
+        return "weak", loose
 
     def _pawn_probe(self):
         """(pawn eye, pawn origin) while alive, else (None, None).
 
         After death neither is the camera - the corpse is not what the frame
-        was drawn from - so the checks that need them are simply skipped and the
+        was drawn from - so the checks that need them are skipped and the
         decision made while alive stands."""
         me, _team = self.local_player()
         if not me:
@@ -820,6 +831,10 @@ class Game:
         and demo playback, when our own pawn stops being what the camera is
         attached to.
 
+        A strong candidate wins outright. Otherwise the first weak one is used,
+        because a projection that is confirmed by two of three checks still puts
+        boxes on bodies while a fallback puts them nowhere useful.
+
         None means nothing is usable and the overlay falls back to the angle
         projection. A failure is retried once a second, not every frame."""
         now = time.monotonic()
@@ -833,17 +848,28 @@ class Game:
         if hit and not hit[1] and now - hit[0] < 1.0:
             return None
         pawn_eye, pawn_origin = self._pawn_probe()
-        found = None
+        found, weak, tier_used = None, None, None
         for name, off, m in self._matrix_candidates():
             for flip in (False, True):
-                if not self._probe_candidate(m, flip, pawn_eye, pawn_origin):
-                    found = (name, off, flip)
+                tier, _reasons = self._candidate_verdict(m, flip, pawn_eye,
+                                                         pawn_origin)
+                if tier == "strong":
+                    found, tier_used = (name, off, flip), "strong"
                     break
+                if tier == "weak" and weak is None:
+                    weak = (name, off, flip)
             if found:
                 break
+        if found is None and weak:
+            found, tier_used = weak, "weak"
         with self.lock:
             self._layout = (now, found)
+            self._layout_tier = tier_used or "none"
         return found
+
+    def layout_tier(self) -> str:
+        """strong, weak or none - how much proof the live matrix came with."""
+        return self._layout_tier
 
     def layout_report(self):
         """Every candidate, the camera it recovers, and why it was refused.
@@ -854,10 +880,10 @@ class Game:
         rows = []
         for name, off, m in self._matrix_candidates():
             for flip in (False, True):
-                rows.append((name, off, flip,
-                             camera_from_matrix(m, flip),
-                             self._probe_candidate(m, flip, pawn_eye,
-                                                   pawn_origin)))
+                tier, reasons = self._candidate_verdict(m, flip, pawn_eye,
+                                                        pawn_origin)
+                rows.append((name, off, flip, camera_from_matrix(m, flip),
+                             tier, reasons))
         return rows
 
     def view_proj(self):
@@ -926,26 +952,54 @@ class Game:
         return project(eye, ang, point, w, h, tans=self.view_tans())
 
     def view_tans(self):
-        """(tan(hfov/2), tan(vfov/2)) for the fallback projection only.
+        """(tan(hfov/2), tan(vfov/2)) for the fallback projection.
 
-        Used when the matrix path is unavailable, and by `--fov` to report what
-        is going on. A projection-only matrix gives it directly from the
-        diagonal; the combined matrix cannot, because the view rotation is
-        multiplied in."""
+        Read from the shape of the matrix rows, not its camera: the `w` row and
+        the first two rows share a scale, so their length ratios are the
+        half-angle tangents. That means scoping is corrected even on a build
+        where the camera cannot be recovered, which is the difference between a
+        cosmetic problem and a dead feature.
+
+        Cached for 50 ms because the aim thread asks for it as often as the
+        renderer does."""
         now = time.monotonic()
         with self.lock:
             hit = self._tans
             if hit and now - hit[0] < 0.05:
                 return hit[1]
-        tans = (1.0 / 0.75, 0.75)      # 106 deg horizontal at 16:9
+        if self.fov_override > 1.0:
+            # A manual lens, for a build where no matrix validates. The vertical
+            # angle keeps the engine's Hor+ ratio so the overlay is not stretched.
+            th = math.tan(math.radians(min(179.0, self.fov_override)) * 0.5)
+            tans = (th, th * 0.75)
+            self._fov_src = f"manual {self.fov_override:.0f} deg"
+            with self.lock:
+                self._tans = (now, tans)
+            return tans
+        tans = None
         for _name, _off, m in self._matrix_candidates():
-            got = project_tans(m)
+            got = tans_from_matrix(m)
             if got:
                 tans = got
                 break
+        if tans is None:
+            for _name, _off, m in self._matrix_candidates():
+                got = project_tans(m)
+                if got:
+                    tans = got
+                    break
+        if tans is None:
+            tans = (1.0 / 0.75, 0.75)      # 106 deg horizontal at 16:9
+            self._fov_src = "fallback constant"
+        else:
+            self._fov_src = "view matrix"
         with self.lock:
             self._tans = (now, tans)
         return tans
+
+    def fov_source(self) -> str:
+        """Where the field of view is coming from, for the panel and the trace."""
+        return self._fov_src
 
 
     def read_punch(self, pawn: int):

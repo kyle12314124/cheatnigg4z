@@ -74,6 +74,12 @@ class DemoGame:
     def view_proj(self):
         return None
 
+    def layout_tier(self):
+        return "demo"
+
+    def fov_source(self):
+        return "demo"
+
     def view_camera(self):
         me, _team = self.local_player()
         return self.camera(me, 0.0) if me else None

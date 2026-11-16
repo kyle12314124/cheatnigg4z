@@ -207,6 +207,40 @@ def camera_from_matrix(m, flip: bool = False):
     return eye, (pitch, yaw)
 
 
+def tans_from_matrix(m, flip: bool = False):
+    """(tan(hfov/2), tan(vfov/2)) from any view-projection matrix, camera-free.
+
+    This is the trick that makes the field of view independent of everything
+    else. In a combined matrix the `w` row is the view normal and the first two
+    rows are the right and up vectors divided by the half-angle tangents, all
+    at the same scale. So the *ratio* of their lengths is the tangent:
+
+        |row3| / |row0| = tan(hfov/2)
+        |row3| / |row1| = tan(vfov/2)
+
+    No camera position, no eye angle, no validation, and no distinction between
+    a combined matrix and a projection-only one - a projection matrix has the
+    same three rows with a unit third row, so the same formula holds.
+
+    That matters because scoping can then be corrected even on a build where
+    nothing proves the matrix is the live camera."""
+    if flip:
+        m = (m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13],
+             m[2], m[6], m[10], m[14], m[3], m[7], m[11], m[15])
+
+    def norm(i):
+        return math.sqrt(m[i] * m[i] + m[i + 1] * m[i + 1]
+                         + m[i + 2] * m[i + 2])
+
+    r0, r1, r3 = norm(0), norm(4), norm(12)
+    if r0 < 1e-6 or r1 < 1e-6 or r3 < 1e-6:
+        return None
+    th, tv = r3 / r0, r3 / r1
+    if not (0.02 < th < 20.0 and 0.02 < tv < 20.0):
+        return None
+    return (th, tv)
+
+
 def dist3(a, b) -> float:
     return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 +
                      (a[2] - b[2]) ** 2)

@@ -411,4 +411,6 @@ class Renderer:
             f"aimable {self.aim.list_n}  "
             f"dx {self.aim.last_dx:+d},{self.aim.last_dy:+d}  "
             f"dpp {self.aim.dpp:.4f}  "
+            f"fov {self.g.fov_source()} {self.g.layout_tier()}  "
+            f"hfov {2.0 * math.degrees(math.atan(self.g.view_tans()[0])):.0f}  "
             f"drops [{summary}]")

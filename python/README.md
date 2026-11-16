@@ -123,7 +123,8 @@ Fields marked `*` need an optional offset from your own build — see below.
 | origin | `scene node + snAbsOrigin` |
 | bones | the skeleton pointer is found by shape (pelvis on the origin, head 40–120 units up), then a 0x20-stride array |
 | camera | `view_camera()` — the eye position and angles are **recovered from the view-projection matrix**, not read from our own pawn. Same camera while alive, while scoped, and while dead or spectating, when the view belongs to a corpse or to whoever you are watching |
-| matrix proof | the matrix carries its own camera axes, and our own feet sit directly under our own eye and below it. While alive a candidate must recover a plausible eye within 120 units of ours, put our own origin in the centre column **below** the crosshair, and be readable frame to frame. A transposed or stale matrix fails that; once a candidate passes it stands for the life of the process, so death changes nothing |
+| matrix proof | the matrix carries its own camera axes, and our own feet sit directly under our own eye and below it. A candidate that proves both is used outright; one that only recovers a plausible camera and a sane field of view is used anyway rather than leaving the overlay with nothing. Once chosen it stands for the life of the process, so death changes nothing |
+| field of view | the ratio of the matrix row lengths — `|row3| / |row0|` and `|row3| / |row1|` — is `tan(hfov/2)` and `tan(vfov/2)`. No camera, no validation, no eye read, so scoping is corrected even on a build where the camera cannot be recovered. `esp.fov` overrides it by hand |
 | projection | through that matrix — the one the frame was drawn with, so scope zoom, viewmodel scale and recoil are exact by construction. Falls back to the angle projection only when no candidate proves itself |
 
 Two things exist because they were the failure mode:
@@ -289,6 +290,8 @@ raw 11  aim idx 20 px 12.4  aimable 5  dx +4,-1  dpp 0.0220  drops [dead x1]
 | `raw` | client-class objects seen, before any filtering |
 | `aimable` | bodies the aim solver would receive right now |
 | `drops` | why the rest were not drawn |
+| `fov` | where the field of view came from — `view matrix` means the scope is tracked, `fallback constant` means it is not, `manual` means `esp.fov` is set |
+| `hfov` | the horizontal field of view in use right now; it must drop when you scope |
 
 ## When nothing shows up
 

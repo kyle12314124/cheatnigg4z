@@ -43,7 +43,8 @@ from platecore.game import AIM_BONES, BODY_BONES, Game
 from platecore.mathx import (CHUNK_COUNT, PITCH_CANDIDATES, angles_to,
                              camera_from_matrix, clamp, dist3, health_colour,
                              matrix_axes, norm_deg, pitch_for, plausible,
-                             project, project_matrix, project_tans)
+                             project, project_matrix, project_tans,
+                             tans_from_matrix)
 from platecore.offsets import Offsets
 from platecore.proc import Proc, find_game_window, focus_window, key_down
 from platecore.ui import (VK_ESC, VK_F1, VK_F2, VK_X, Menu, Overlay, key_name)
@@ -271,12 +272,16 @@ def run_fov(game: Game):
     rows = game.layout_report()
     if not rows:
         print("  no matrix offsets in offsets.cfg - add dwViewMatrix")
-    for name, off, flip, cam, reasons in rows:
+    for name, off, flip, cam, tier, reasons in rows:
         where = (f"eye {cam[0][0]:7.0f} {cam[0][1]:7.0f} {cam[0][2]:5.0f}"
                  if cam else "no camera")
-        verdict = "USABLE" if not reasons else "refused: " + "; ".join(reasons)
+        verdict = (tier.upper() if tier else "refused") + (
+            "" if not reasons else ": " + "; ".join(reasons))
         print(f"  {name:<14} 0x{off:<8X} {'T' if flip else ' '} "
               f"{where:<28} {verdict}")
+    print(f"\n  field of view source: {game.fov_source()}"
+          f"   ({2.0 * math.degrees(math.atan(game.view_tans()[0])):.1f} deg "
+          f"horizontal right now)")
 
     layout = game.view_proj()
     if layout is None:
@@ -612,6 +617,25 @@ def run_selftest() -> int:
                      tans=(th, tv)),
           "a moved camera agrees with the angle path too", "")
 
+    # The field of view comes out of the row *lengths*, which is what makes
+    # scoping correct even when the camera cannot be recovered at all: no eye
+    # position, no validation, just the ratio of the w row to the other two.
+    got_tans = tans_from_matrix(moved)
+    check(got_tans is not None and abs(got_tans[0] - th) < 1e-6
+          and abs(got_tans[1] - tv) < 1e-6,
+          "fov comes from the row lengths",
+          f"{got_tans[0]:.4f} {got_tans[1]:.4f}" if got_tans else "-")
+    zoomed = list(moved)
+    for i in (0, 1, 2, 3):
+        zoomed[i] *= 3.0                  # a narrower lens at the same camera
+    got_tans = tans_from_matrix(zoomed)
+    check(got_tans is not None and abs(got_tans[0] - th / 3.0) < 1e-6,
+          "a narrower lens reads as a narrower fov",
+          f"hfov {2.0 * math.degrees(math.atan(got_tans[0])):.1f} deg"
+          if got_tans else "-")
+    check(tans_from_matrix([0.0] * 16) is None,
+          "a dead matrix gives no fov", "")
+
     # bind capture: the parts that can be checked without a keyboard
     from platecore.ui import MOUSE_KEYS, RESERVED_KEYS, scan_order
     order = scan_order()
@@ -679,6 +703,17 @@ def run_selftest() -> int:
     check(len(BODY_BONES) == 18, "18 bones per body", str(len(BODY_BONES)))
     check(len(FIELDS) == len(BY_ATTR), "config table has no duplicate attributes",
           f"{len(FIELDS)} fields")
+
+    # The panel must not offer a control for a setting that does not exist, or
+    # a slider works on nothing and the file never changes.
+    from platecore.ui import ENUMS as UI_ENUMS
+    from platecore.ui import SLIDERS as UI_SLIDERS
+    stray = [k for k in list(UI_SLIDERS) + list(UI_ENUMS) if k not in BY_ATTR]
+    check(not stray, "every panel control is a real setting", ", ".join(stray))
+    defaults = {f[0]: f[3] for f in FIELDS}
+    check(defaults.get("fov_override") == 0.0,
+          "fov override defaults to automatic",
+          str(defaults.get("fov_override")))
 
     # The CLI and the usage text are one list, so a flag cannot be documented
     # and unhandled - which is how --help once fell through to the overlay and
@@ -776,6 +811,7 @@ def run_overlay(cfg: Config, game):
                 renderer.draw()
             else:
                 overlay.clear()
+            game.fov_override = float(cfg.fov_override)
             if getattr(game, "pawn_locked", False) and game.pitch \
                     and int(cfg.ent_pitch) != game.pitch:
                 cfg.ent_pitch = float(game.pitch)     # remember it for next run

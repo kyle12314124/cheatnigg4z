@@ -35,6 +35,7 @@ FIELDS = [
     ("vis_mode", "esp.vis", "int", 0),               # 0 all, 1 fade, 2 seen only
     ("offscreen", "esp.offscreen", "bool", False),
     ("ent_pitch", "esp.pitch", "float", 0.0),
+    ("fov_override", "esp.fov", "float", 0.0),      # 0 = read it from the matrix
 
     # -- radar -----------------------------------------------------------
     ("radar", "radar.on", "bool", False),

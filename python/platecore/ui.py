@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wt
+import math
 import time
 
 from .proc import (GWLP_WNDPROC, HTTRANSPARENT, WM_NCHITTEST, WNDPROC,
@@ -355,8 +356,8 @@ ENUMS = {
 }
 
 SLIDERS = {
-    "max_dist_m": (0, 300, 5, "{:.0f} m"),
-    "ghost_ms": (0, 8000, 100, "{:.0f} ms"),
+    "max_dist_m": (0, 300, 5, "{:.0f} m"),    "ghost_ms": (0, 8000, 100, "{:.0f} ms"),
+    "fov_override": (0, 140, 1, "{:.0f} deg"),
     "radar_size": (100, 380, 10, "{:.0f} px"),
     "radar_zoom": (0.4, 4.0, 0.1, "{:.1f} px/m"),
     "aim_fov_px": (20, 900, 10, "{:.0f} px"),
@@ -742,6 +743,11 @@ class Menu:
         self._toggle(page, "offscreen", "offscreen arrows")
         self._slider(page, "max_dist_m", "max distance")
         self._slider(page, "ghost_ms", "ghost box")
+        self._slider(page, "fov_override", "fov override")
+        self._note(page, "fov override 0 = read the field of view from the view "
+                         "matrix, which follows the scope by itself. set it to a "
+                         "number only if the matrix will not validate: 106 hip "
+                         "fire, 40 scoped, 15 awp.")
 
     def _page_radar(self):
         page = self._page("radar")
@@ -885,6 +891,9 @@ class Menu:
             ("pitch", pitch, "", ""),
             ("raw", g.raw_client, "ghosts", ghosts),
             ("drawn", r.drawn if r else 0, "visible", r.visible if r else 0),
+            ("fov", g.fov_source(), "matrix", g.layout_tier()),
+            ("hfov", f"{2.0 * math.degrees(math.atan(g.view_tans()[0])):.1f}",
+             "", ""),
             ("", "", "", ""),
             ("aim idx", aim.target, "aimable", aim.list_n),
             ("error", f"{aim.last_px:.1f} px", "moves", aim.moves),
