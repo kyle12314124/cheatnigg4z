@@ -1,4 +1,4 @@
-# plate — CS2 external ESP + aimbot (Source 2, x64)
+# ELYYYKKK — CS2 external ESP + aimbot (Source 2, x64)
 
 Read-only external overlay written in plain Python. It opens `cs2.exe` with
 `PROCESS_VM_READ`, walks the entity list and the bone arrays, and draws onto a

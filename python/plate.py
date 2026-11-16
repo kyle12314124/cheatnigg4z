@@ -49,7 +49,8 @@ from platecore.mathx import (CHUNK_COUNT, PITCH_CANDIDATES, angles_to,
                              tans_from_matrix)
 from platecore.offsets import Offsets
 from platecore.proc import Proc, find_game_window, focus_window, key_down
-from platecore.ui import (VK_ESC, VK_F1, VK_F2, VK_X, Menu, Overlay, key_name)
+from platecore.ui import (BRAND, VK_ESC, VK_F1, VK_F2, VK_X, Menu, Overlay,
+                          key_name)
 
 
 def load_offsets() -> Offsets:
@@ -782,7 +783,7 @@ def run_selftest() -> int:
     text = usage()
     check(all(flag in text for flag in MODES),
           "every mode is in the usage text", f"{len(MODES)} modes")
-    check(text.startswith(f"plate {__version__}"), "usage names the version",
+    check(text.startswith(f"{BRAND} {__version__}"), "usage names the version",
           __version__)
 
     # Smoothing is the difference between a box that follows a walking body and
@@ -954,7 +955,7 @@ MODES = {
 
 
 def usage() -> str:
-    lines = [f"plate {__version__} - CS2 read-only external overlay", "",
+    lines = [f"{BRAND} {__version__} - CS2 read-only external overlay", "",
              "  python plate.py            overlay + aim",
              "  python plate.py --demo     drawing half, no game", ""]
     for flag, text in MODES.items():
@@ -966,14 +967,14 @@ def main(argv):
     here = os.path.dirname(os.path.abspath(__file__))
     os.chdir(here)
     if "--version" in argv:
-        print(f"plate {__version__}")
+        print(f"{BRAND} {__version__}")
         return 0
     if "--help" in argv or "-h" in argv or "/?" in argv:
         print(usage())
         return 0
     unknown = [a for a in argv if a.startswith("-") and a not in MODES]
     if unknown:
-        print(f"plate: unknown option {unknown[0]}")
+        print(f"{BRAND}: unknown option {unknown[0]}")
         print()
         print(usage())
         return 2
@@ -987,10 +988,10 @@ def main(argv):
     try:
         proc = Proc()
     except RuntimeError as exc:
-        print(f"plate: {exc}")
+        print(f"{BRAND}: {exc}")
         print("       (python plate.py --demo runs the drawing half without CS2)")
         return 1
-    print(f"plate {__version__}: cs2.exe pid {proc.pid}  client.dll 0x{proc.client:X} "
+    print(f"{BRAND} {__version__}: cs2.exe pid {proc.pid}  client.dll 0x{proc.client:X} "
           f"({proc.client_size / 1048576:.1f} MB)")
     game = Game(proc, off)
     try:

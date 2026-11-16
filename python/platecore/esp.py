@@ -442,7 +442,7 @@ class Renderer:
                 anchor="center", shadow=True)
 
     def _watermark(self, w, h):
-        text = (f"plate  {self.fps:4.0f}fps  {self.drawn} bodies  "
+        text = (f"ELYYYKKK  {self.fps:4.0f}fps  {self.drawn} bodies  "
                 f"{self.visible} vis")
         self.ov.text(w - 18, h - 18, text, "#8e97a6", anchor="e", shadow=True)
 

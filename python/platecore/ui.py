@@ -32,22 +32,26 @@ from .proc import (GWLP_WNDPROC, HTTRANSPARENT, WM_NCHITTEST, WNDPROC,
                    _WND_HOOKS, key_down, u32)
 
 UI = {
-    "bg": "#0f1116",
-    "panel": "#191d25",
-    "panel2": "#222833",
-    "line": "#2b323e",
-    "text": "#e9edf4",
-    "dim": "#7f8798",
-    "accent": "#2ff375",
-    "accent2": "#73b8ff",
-    "warn": "#ff4859",
+    "bg": "#0b0d12",
+    "panel": "#151a23",
+    "panel2": "#1d2431",
+    "line": "#252d3b",
+    "line2": "#3b4658",
+    "text": "#e7ecf6",
+    "dim": "#7b8599",
+    "accent": "#3ef08d",
+    "accent2": "#6fb4ff",
+    "warn": "#ff4d63",
     "font": ("Segoe UI", 9),
     "small": ("Segoe UI", 8),
     "tiny": ("Segoe UI", 7),
     "mono": ("Consolas", 9),
     "mono_s": ("Consolas", 8),
-    "title": ("Consolas", 13, "bold"),
+    "title": ("Segoe UI Semibold", 15),
+    "brand": ("Consolas", 15, "bold"),
 }
+
+BRAND = "ELYYYKKK"
 
 VK_F1, VK_F2, VK_X, VK_ESC = 0x70, 0x71, 0x58, 0x1B
 
@@ -391,6 +395,81 @@ NOTES = {
 }
 
 
+class ScrollPage:
+    """A page that scrolls when it does not fit.
+
+    Tk has no scrollable frame, so this is the standard trick - a canvas with a
+    frame inside it - plus the three details that make it behave: the inner frame
+    reports its height, the canvas stretches the inner frame to its own width so
+    rows fill the panel instead of hugging the left edge, and the scrollbar hides
+    itself when the content already fits, because a bar that never moves is how a
+    panel looks unfinished.
+
+    The bar is a canvas, not `ttk.Scrollbar`: the native one is the grey Windows
+    scrollbar and it cannot be recoloured, which is exactly the "2009 installer"
+    look this file exists to avoid.
+    """
+
+    BAR = 7
+
+    def __init__(self, tk, parent, bg):
+        self.tk = tk
+        self.outer = tk.Frame(parent, bg=bg)
+        self.canvas = tk.Canvas(self.outer, bg=bg, highlightthickness=0, bd=0,
+                                yscrollincrement=16)
+        self.bar = tk.Canvas(self.outer, width=self.BAR, bg=bg,
+                             highlightthickness=0, bd=0)
+        self.inner = tk.Frame(self.canvas, bg=bg)
+        self.win = self.canvas.create_window((0, 0), window=self.inner,
+                                             anchor="nw")
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.bar.pack(side="right", fill="y", padx=(2, 4), pady=6)
+        self.inner.bind("<Configure>", lambda _e: self._content())
+        self.canvas.bind("<Configure>", lambda _e: self._width())
+        self.bar.bind("<Button-1>", self._jump)
+        self.bar.bind("<B1-Motion>", self._jump)
+
+    def _content(self):
+        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        self._paint()
+
+    def _width(self):
+        self.canvas.itemconfigure(self.win, width=self.canvas.winfo_width())
+        self._paint()
+
+    def _span(self):
+        try:
+            top, bottom = self.canvas.yview()
+        except Exception:
+            return 0.0, 1.0
+        return top, bottom
+
+    def _paint(self):
+        self.bar.delete("all")
+        top, bottom = self._span()
+        if bottom - top >= 0.999:
+            return                       # everything fits; no bar to show
+        height = self.bar.winfo_height() or 1
+        y0 = int(top * height)
+        y1 = max(y0 + 20, int(bottom * height))
+        self.bar.create_rectangle(1, y0, self.BAR - 1, min(height, y1),
+                                  fill=UI["line2"], outline="")
+
+    def _jump(self, event):
+        height = self.bar.winfo_height() or 1
+        top, bottom = self._span()
+        self.canvas.yview_moveto(max(0.0, min(1.0,
+                                             event.y / height - (bottom - top) * 0.5)))
+        self._paint()
+
+    def wheel(self, delta: int):
+        if abs(delta) < 1:
+            return
+        self.canvas.yview_scroll(-3 if delta > 0 else 3, "units")
+        self._paint()
+        return "break"
+
+
 class Menu:
     """The panel: dark, tabbed, plain tk widgets."""
 
@@ -419,10 +498,10 @@ class Menu:
         self._last_status = 0.0
 
         self.win = tk.Toplevel()
-        self.win.title("plate")
+        self.win.title(BRAND)
         self.win.attributes("-topmost", True)
-        self.win.geometry("412x560+28+28")
-        self.win.minsize(396, 480)
+        self.win.geometry("424x604+28+28")
+        self.win.minsize(392, 420)
         self.win.configure(bg=UI["bg"])
         self.win.withdraw()
         self.win.protocol("WM_DELETE_WINDOW", self.toggle)
@@ -434,6 +513,11 @@ class Menu:
         self._footer()
         self.body = tk.Frame(self.win, bg=UI["bg"])
         self.body.pack(fill="both", expand=True)
+        self.win.bind("<MouseWheel>", self._wheel)
+        self.win.bind("<Prior>", lambda _e: self._key_scroll(-5))
+        self.win.bind("<Next>", lambda _e: self._key_scroll(5))
+        self.win.bind("<Home>", lambda _e: self._key_scroll(-1000))
+        self.win.bind("<End>", lambda _e: self._key_scroll(1000))
 
         self._page_esp()
         self._page_radar()
@@ -448,71 +532,100 @@ class Menu:
 
     def _header(self):
         head = self.tk.Frame(self.win, bg=UI["bg"])
-        head.pack(fill="x", padx=14, pady=(11, 3))
-        dot = self.tk.Canvas(head, width=10, height=10, bg=UI["bg"],
+        head.pack(fill="x", padx=14, pady=(12, 2))
+        dot = self.tk.Canvas(head, width=12, height=12, bg=UI["bg"],
                              highlightthickness=0, bd=0)
-        dot.create_oval(1, 1, 9, 9, fill=UI["accent"], outline="")
-        dot.pack(side="left", padx=(0, 8))
-        self.tk.Label(head, text="plate", bg=UI["bg"], fg=UI["text"],
-                      font=UI["title"]).pack(side="left")
-        self.tk.Label(head, text="F1 hide   x close   F2 exit", bg=UI["bg"],
+        dot.create_oval(2, 2, 10, 10, fill=UI["accent"], outline="")
+        dot.pack(side="left", padx=(0, 9))
+        self.tk.Label(head, text=BRAND, bg=UI["bg"], fg=UI["text"],
+                      font=UI["brand"]).pack(side="left")
+        self.tk.Label(head, text="F1  ·  x close  ·  F2 exit", bg=UI["bg"],
                       fg=UI["dim"], font=UI["tiny"]).pack(side="right")
+        self.tk.Frame(self.win, bg=UI["line"], height=1).pack(fill="x", padx=14,
+                                                             pady=(9, 0))
 
     def _tabstrip(self):
         strip = self.tk.Frame(self.win, bg=UI["bg"])
-        strip.pack(fill="x", padx=8, pady=(5, 0))
+        strip.pack(fill="x", padx=8, pady=(7, 5))
         for key, title in self.TABS:
             lbl = self.tk.Label(strip, text=title, bg=UI["bg"], fg=UI["dim"],
-                                font=UI["small"], padx=7, pady=5, cursor="hand2")
+                                font=UI["small"], padx=6, pady=4,
+                                cursor="hand2")
             lbl.bind("<Button-1>", lambda _e, k=key: self.show(k))
-            lbl.pack(side="left")
+            lbl.bind("<Enter>", lambda _e, k=key: self._hover(k, True))
+            lbl.bind("<Leave>", lambda _e, k=key: self._hover(k, False))
+            lbl.pack(side="left", padx=1)
             self.tabs[key] = lbl
-        self.tk.Frame(self.win, bg=UI["line"], height=1).pack(fill="x", padx=12,
-                                                             pady=(0, 2))
+
+    def _hover(self, key, on):
+        if key == self.current:
+            return                  # the active pill keeps its own colours
+        self.tabs[key].config(fg=UI["text"] if on else UI["dim"])
 
     def _footer(self):
         foot = self.tk.Frame(self.win, bg=UI["bg"])
-        foot.pack(fill="x", padx=14, pady=(4, 10), side="bottom")
+        foot.pack(fill="x", padx=14, pady=(6, 11), side="bottom")
         self.tk.Label(foot, text="saved on F2 or exit", bg=UI["bg"],
                       fg=UI["dim"], font=UI["tiny"]).pack(side="left")
         self._button(foot, "exit", self._exit).pack(side="right")
         self._button(foot, "defaults", self.reset).pack(side="right", padx=6)
         self._button(foot, "save", self._save, accent=True).pack(side="right")
+        self.tk.Frame(self.win, bg=UI["line"], height=1).pack(
+            fill="x", padx=14, pady=(0, 6), side="bottom")
 
     def _button(self, parent, text, cmd, accent=False):
         return self.tk.Button(
             parent, text=text, command=cmd, relief="flat", bd=0,
             bg=UI["accent"] if accent else UI["panel"],
             fg="#07130c" if accent else UI["text"],
-            activebackground=UI["accent2"], activeforeground="#07130c",
+            activebackground=UI["accent2"],
+            activeforeground="#07130c",
             font=("Segoe UI", 8, "bold" if accent else "normal"),
-            padx=10, pady=3, cursor="hand2", highlightthickness=0)
+            padx=13, pady=4, cursor="hand2", highlightthickness=0)
 
     # -- plumbing ---------------------------------------------------------
 
     def _page(self, key):
-        page = self.tk.Frame(self.body, bg=UI["bg"])
+        page = ScrollPage(self.tk, self.body, UI["bg"])
         self.pages[key] = page
-        return page
+        return page.inner
+
+    def _wheel(self, event):
+        page = self.pages.get(self.current)
+        if page is not None:
+            return page.wheel(getattr(event, "delta", 0))
+        return None
+
+    def _key_scroll(self, units):
+        """PageUp / PageDown / Home / End, for a panel used with no free hand."""
+        page = self.pages.get(self.current)
+        if page is not None:
+            page.canvas.yview_scroll(units, "units")
+            page._paint()
+        return "break"
 
     def show(self, key):
         for k, page in self.pages.items():
             if k == key:
-                page.pack(fill="both", expand=True)
+                page.outer.pack(fill="both", expand=True)
             else:
-                page.pack_forget()
+                page.outer.pack_forget()
         for k, lbl in self.tabs.items():
             on = k == key
-            lbl.config(fg=UI["accent"] if on else UI["dim"],
+            lbl.config(fg="#07130c" if on else UI["dim"],
+                       bg=UI["accent"] if on else UI["bg"],
                        font=("Segoe UI", 8, "bold") if on else UI["small"])
         self.current = key
 
     def _section(self, parent, text):
-        self.tk.Label(parent, text=text.upper(), bg=UI["bg"], fg=UI["dim"],
-                      font=("Segoe UI", 7, "bold"), anchor="w").pack(
-            fill="x", padx=14, pady=(9, 2))
+        bar = self.tk.Frame(parent, bg=UI["bg"])
+        bar.pack(fill="x", padx=14, pady=(13, 4))
+        mark = self.tk.Frame(bar, bg=UI["accent"], width=3, height=11)
+        mark.pack(side="left", padx=(0, 7))
+        self.tk.Label(bar, text=text.upper(), bg=UI["bg"], fg=UI["dim"],
+                      font=("Segoe UI", 7, "bold"), anchor="w").pack(side="left")
 
-    def _row(self, parent, text="", top=1):
+    def _row(self, parent, text="", top=2):
         row = self.tk.Frame(parent, bg=UI["bg"])
         row.pack(fill="x", padx=14, pady=(top, 0))
         row.columnconfigure(1, weight=1)
@@ -525,20 +638,20 @@ class Menu:
     def _note(self, parent, text):
         self.tk.Label(parent, text=text, bg=UI["bg"], fg=UI["dim"],
                       font=UI["tiny"], anchor="w", justify="left",
-                      wraplength=376).pack(fill="x", padx=14)
+                      wraplength=366).pack(fill="x", padx=14, pady=(2, 0))
 
     # -- controls ---------------------------------------------------------
 
     def _toggle(self, parent, attr, text):
         row = self._row(parent, text)
         var = self.tk.BooleanVar(value=bool(getattr(self.cfg, attr)))
-        lbl = self.tk.Label(row, font=("Segoe UI", 7, "bold"), padx=6,
-                            cursor="hand2")
+        lbl = self.tk.Label(row, font=("Segoe UI", 7, "bold"), padx=9, pady=2,
+                            width=5, anchor="center", cursor="hand2")
 
         def paint():
             on = bool(var.get())
-            lbl.config(text="on" if on else "off",
-                       bg=UI["accent"] if on else UI["panel2"],
+            lbl.config(text="ON" if on else "OFF",
+                       bg=UI["accent"] if on else UI["panel"],
                        fg="#07130c" if on else UI["dim"])
 
         def flip(_event=None):
@@ -548,6 +661,10 @@ class Menu:
 
         lbl.grid(row=0, column=2, sticky="e")
         lbl.bind("<Button-1>", flip)
+        lbl.bind("<Enter>", lambda _e: lbl.config(bg=UI["accent2"]
+                                                  if not var.get() else
+                                                  UI["accent"]))
+        lbl.bind("<Leave>", lambda _e: paint())
         var.trace_add("write", lambda *_: paint())
         paint()
         self.vars[attr] = var
@@ -556,12 +673,12 @@ class Menu:
         row = self._row(parent, text)
         values = ENUMS[attr]
         lbl = self.tk.Label(row, bg=UI["panel"], fg=UI["accent2"],
-                            font=UI["small"], padx=9, pady=1, cursor="hand2")
+                            font=UI["small"], padx=9, pady=2, cursor="hand2")
         lbl.grid(row=0, column=2, sticky="e")
 
         def paint():
             idx = int(getattr(self.cfg, attr)) % len(values)
-            lbl.config(text=values[idx])
+            lbl.config(text=f"{values[idx]}  ›")
 
         def cycle(_event=None):
             idx = (int(getattr(self.cfg, attr)) + 1) % len(values)
@@ -569,6 +686,8 @@ class Menu:
             paint()
 
         lbl.bind("<Button-1>", cycle)
+        lbl.bind("<Enter>", lambda _e: lbl.config(bg=UI["panel2"]))
+        lbl.bind("<Leave>", lambda _e: lbl.config(bg=UI["panel"]))
         paint()
         self.enum_labels[attr] = lbl
         note = NOTES.get(attr)
@@ -828,13 +947,17 @@ class Menu:
 
     def _page_status(self):
         page = self._page("status")
-        self.status = self.tk.Label(page, text="", anchor="nw", justify="left",
-                                    bg=UI["bg"], fg=UI["text"], font=UI["mono"])
-        self.status.pack(fill="both", expand=True, padx=14, pady=(8, 2))
+        self._section(page, "Live")
+        card = self.tk.Frame(page, bg=UI["panel"])
+        card.pack(fill="x", padx=14, pady=(2, 0))
+        self.status = self.tk.Label(card, text="", anchor="nw", justify="left",
+                                    bg=UI["panel"], fg=UI["text"],
+                                    font=UI["mono"], padx=10, pady=8)
+        self.status.pack(fill="x")
         self.notes = self.tk.Label(page, text="", anchor="nw", justify="left",
                                    bg=UI["bg"], fg=UI["warn"], font=UI["small"],
-                                   wraplength=372)
-        self.notes.pack(fill="x", padx=14, pady=(0, 8))
+                                   wraplength=366)
+        self.notes.pack(fill="x", padx=14, pady=(8, 8))
 
     # -- actions ----------------------------------------------------------
 

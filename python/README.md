@@ -1,7 +1,9 @@
-# plate — Python edition
+# ELYYYKKK — Python edition
 
 A read-only external overlay for CS2, written in plain Python. No compiler, no
-pip, no runtime to install, no DLL to drop next to the game.
+pip, no runtime to install, no DLL to drop next to the game. The files keep their
+old `plate` names so every existing shortcut, batch file and offset config still
+works; only the product name changed.
 
 ```
 run.bat            (or: py -3 plate.py)
@@ -191,8 +193,8 @@ three were found the hard way:
 
 ## Menu
 
-F1 opens the panel: seven tabs, dark to match the overlay, everything on one
-screen at 412×560.
+F1 opens the panel: seven tabs, dark to match the overlay, resizable, and every
+page scrolls, so nothing is ever cut off at the bottom.
 
 | tab | holds |
 |---|---|
@@ -204,6 +206,12 @@ screen at 412×560.
 | MISC | watermark, crosshair, hit marker, sensitivity, flips |
 | STATUS | live fps, pitch, candidates, drawn, visible, aim error, dx/dy, dpp |
 
+- **Scrolling.** The mouse wheel scrolls the current page three rows per notch,
+  `PageUp`/`PageDown` scroll five, `Home`/`End` jump to the ends. The thin bar on
+  the right is drawn only when the page actually overflows, and it can be
+  dragged. Tk has no scrollable frame, so each page is a canvas holding a frame
+  that is stretched to the panel's width — which is why rows stay full-width
+  when the window is resized instead of shrinking to the left edge.
 - A **bind row** captures by itself: click the row, release everything, then
   press the key or mouse button you want. It polls `GetAsyncKeyState`, so it
   works while the panel is not focused. Three details make it behave:
@@ -228,6 +236,7 @@ screen at 412×560.
 
 ttk is deliberately not used anywhere: its native Windows theme ignores custom
 colours, so a themed panel ends up half grey and looks like a 2009 installer.
+The scrollbar is a canvas for the same reason.
 
 ## Aim
 
