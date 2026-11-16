@@ -49,8 +49,8 @@ from platecore.mathx import (CHUNK_COUNT, PITCH_CANDIDATES, angles_to,
                              tans_from_matrix)
 from platecore.offsets import Offsets
 from platecore.proc import (CursorKeeper, Proc, client_centre, clip_cursor,
-                            find_game_window, focus_window, foreground_is,
-                            cursor_showing, key_down, pin_cursor)
+                            cursor_pos, cursor_showing, find_game_window,
+                            focus_window, foreground_is, key_down, pin_cursor)
 from platecore.ui import (VK_ESC, VK_F1, VK_F2, VK_X, Menu, Overlay, key_name)
 
 
@@ -569,17 +569,20 @@ def run_selftest() -> int:
     check(client_centre(0) is None, "no window has no client centre", "")
     check(pin_cursor(0) is False, "no window means no cursor pinning", "")
     check(clip_cursor(0, True) is False, "a clip needs a window", "")
-    check(clip_cursor(0, False) is False, "there is nothing to release", "")
     check(isinstance(cursor_showing(), bool),
           "cursor visibility reads as a bool", "GetCursorInfo")
+    check(cursor_pos() is None or len(cursor_pos()) == 2,
+          "the pointer position reads as a pair", "GetCursorPos")
     # The keeper is the brake. Writing the pointer 250 times a second is what
     # made the arrow appear more, because every SetCursorPos repaints the cursor;
-    # so the second call inside one MIN_GAP window must do nothing at all.
+    # so a correction only goes out once the pointer has drifted.
     keeper = CursorKeeper()
-    keeper.tick(0)
-    check(keeper.tick(0) is False,
-          "the pointer is not touched twice inside the gap",
-          f"{keeper.MIN_GAP:.2f}s")
+    check(keeper.MIN_DRIFT > 0 and keeper.CLIP_EVERY > 0,
+          "the keeper drifts before it corrects",
+          f"{keeper.MIN_DRIFT:.0f}px, {keeper.CLIP_EVERY:.2f}s")
+    check(keeper.tick(0) is False, "no window means nothing to keep", "")
+    keeper.release()
+    check(keeper._clipped is False, "a released clip stays released", "")
     check(foreground_is(0) is False, "pid 0 owns no foreground window", "")
 
     # Scoping. The field of view is not a constant: scoping narrows the
@@ -887,6 +890,7 @@ def run_overlay(cfg: Config, game):
 
     def tick():
         try:
+            keeper.watch()      # hand the clip back once the aim goes quiet
             if edge(VK_F1, "f1"):
                 menu.toggle()
             # While a bind row is listening, esc and x belong to it: the capture

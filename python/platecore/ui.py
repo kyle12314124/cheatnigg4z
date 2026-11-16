@@ -902,7 +902,7 @@ class Menu:
             ("error", f"{aim.last_px:.1f} px", "moves", aim.moves),
             ("dx,dy", f"{aim.last_dx:+d},{aim.last_dy:+d}", "clicks", aim.clicks),
             ("dpp", dpp, "skipped", aim.moves_skipped),
-            ("cursor", (f"{aim.keeper.pins}p/{aim.keeper.skips}s"
+            ("cursor", (f"{aim.keeper.pins}p {aim.keeper.drift:.0f}px"
                         if getattr(aim, "keeper", None) else "-"),
              "", ""),
         )

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wt
+import math
 import struct
 import time
 
@@ -267,6 +268,20 @@ u32.ClientToScreen.argtypes = [wt.HWND, ctypes.POINTER(wt.POINT)]
 u32.ClientToScreen.restype = wt.BOOL
 u32.SetCursorPos.argtypes = [wt.INT, wt.INT]
 u32.SetCursorPos.restype = wt.BOOL
+u32.GetCursorPos.argtypes = [ctypes.POINTER(wt.POINT)]
+u32.GetCursorPos.restype = wt.BOOL
+
+
+def cursor_pos():
+    """(x, y) of the hardware pointer in screen coordinates, or None.
+
+    Free to ask: `GetCursorPos` posts no messages, so the overlay can check where
+    the pointer actually is on every aim tick and only correct it when it has
+    drifted. That is the difference between 250 corrections a second and four."""
+    pt = wt.POINT()
+    if not u32.GetCursorPos(ctypes.byref(pt)):
+        return None
+    return (int(pt.x), int(pt.y))
 
 
 def client_centre(hwnd: int):
@@ -313,11 +328,14 @@ def clip_cursor(hwnd: int, on: bool) -> bool:
     A clip is the difference between "the arrow is visible but sitting still on
     the crosshair" and "the arrow is visible and travelling across your second
     monitor with the aim". Windows releases the clip on its own when another
-    window activates, so this is re-asserted, not installed once."""
-    if not hwnd:
-        return False
+    window activates, so this is re-asserted, not installed once.
+
+    Releasing needs no window - the process that holds a clip is the process that
+    has to give it back, and it has to give it back even after the game closed."""
     if not on:
         return bool(u32.ClipCursor(None))
+    if not hwnd:
+        return False
     rect = wt.RECT()
     if not u32.GetClientRect(wt.HWND(hwnd), ctypes.byref(rect)):
         return False
@@ -331,47 +349,79 @@ def clip_cursor(hwnd: int, on: bool) -> bool:
 
 
 class CursorKeeper:
-    """Puts the pointer back on the crosshair - rarely, and only when it shows.
+    """Puts the pointer back on the crosshair *before* it reaches the edge.
 
-    The first version of this called `SetCursorPos` after every correction, 250
-    times a second. That is what made the arrow appear *more*: every call posts
-    WM_SETCURSOR, and that message is precisely how a game that cleared its
-    cursor gets the arrow back. The thing that was supposed to hide the pointer
-    was feeding it.
+    Three attempts, three lessons.
 
-    So the rule is: ask first, act rarely.
+    One: `SetCursorPos` after every correction. 250 a second, and each one posts
+    WM_SETCURSOR, which is exactly how a game that cleared its cursor gets the
+    arrow back. The thing meant to hide the pointer was repainting it.
 
-    - nothing at all while the cursor is hidden, because a hidden pointer cannot
-      be seen and moving it is pure message traffic
-    - at most one correction every `MIN_GAP` seconds while it is visible
-    - and while it is visible, the pointer is clipped into the game window, so
-      even a visible arrow cannot walk off to the desktop
+    Two: leave it alone while hidden. Better, but it misses the actual trigger.
+    The arrow does not appear because the pointer was moved - it appears when the
+    pointer gets **out of the game's window**. CS2, windowed, shows its cursor the
+    moment the pointer leaves the client area, because it can no longer tell a
+    spectator move from a lost mouse. Relative aim moves drift the pointer the
+    same way as hand movement, so the arrow arrives a couple of seconds into a
+    track, and it arrives precisely when a target is held: that is when moves are
+    being sent at all.
 
-    `pins` and `skips` are counters for the status page: a rising `pins` with the
-    arrow still visible means the game is fighting back, and `skips` climbing
-    means the pointer is correctly left alone."""
+    Three, this: keep the pointer **confined** and keep it **near the centre**,
+    by distance rather than by clock. `GetCursorPos` is free - it posts nothing -
+    so asking every move costs nothing, and a correction only goes out when the
+    pointer has actually drifted past `MIN_DRIFT`. In a live track that is a
+    handful of calls a second instead of 250, and the pointer never gets near the
+    edge, so the game never decides the mouse was lost.
 
-    MIN_GAP = 0.15
+    While aiming the pointer is also clipped into the client rect, re-asserted a
+    few times a second because Windows drops a clip on every activation. `pins`,
+    `skips` and `drift` are counters for the status page."""
+
+    MIN_DRIFT = 6.0        # px from the crosshair before it is put back
+    CLIP_EVERY = 0.25      # s between clip re-assertions
+    IDLE_AFTER = 1.5       # s without a pin before the clip is released
 
     def __init__(self):
-        self.last = 0.0
         self.pins = 0
         self.skips = 0
+        self.drift = 0.0
+        self._last_clip = 0.0
+        self._last_tick = 0.0
+        self._clipped = False
 
     def tick(self, hwnd: int) -> bool:
-        now = time.monotonic()
-        if now - self.last < self.MIN_GAP:
+        if not hwnd:
             return False
-        self.last = now
-        if not cursor_showing():
+        now = time.monotonic()
+        self._last_tick = now
+        if now - self._last_clip >= self.CLIP_EVERY:
+            self._last_clip = now
+            clip_cursor(hwnd, True)
+            self._clipped = True
+        centre = client_centre(hwnd)
+        pos = cursor_pos()
+        if centre is None or pos is None:
+            return False
+        self.drift = math.hypot(pos[0] - centre[0], pos[1] - centre[1])
+        if self.drift < self.MIN_DRIFT:
             self.skips += 1
-            clip_cursor(hwnd, False)
             return False
         self.pins += 1
-        clip_cursor(hwnd, True)
         return pin_cursor(hwnd)
 
+    def watch(self) -> None:
+        """Release the clip once the aim has stopped touching the pointer.
+
+        A clip belongs to the process that set it and it outlives the bind, the
+        panel and a crash. Called from the overlay tick, not the aim thread."""
+        if not self._clipped:
+            return
+        if time.monotonic() - self._last_tick < self.IDLE_AFTER:
+            return
+        self.release()
+
     def release(self) -> None:
+        self._clipped = False
         clip_cursor(0, False)
 
 
