@@ -7,12 +7,15 @@ ReadProcessMemory with PROCESS_VM_READ. Nothing is written to the game, nothing
 is injected, no driver, no hook.
 
     python plate.py            overlay + aim
-    python plate.py --why      every candidate, with the reason it was dropped
-    python plate.py --scan     raw entity-list walk, chunk by chunk
+    python plate.py --selftest maths, config, offsets - no game needed
+    python plate.py --demo     synthetic bodies - no game needed
     python plate.py --verify   offsets against the live process
+    python plate.py --scan     raw entity-list walk, chunk by chunk
+    python plate.py --why      every candidate, with the reason it was dropped
+    python plate.py --dump     every non-null slot, nothing filtered
 
 Files next to this script:
-    offsets.cfg      hex offsets, the same file the C++ build reads
+    offsets.cfg      hex offsets, refreshed after a CS2 patch
     plate.ini        settings, created on first run, saved on F2
     plate_trace.txt  one line a second while the overlay runs
 

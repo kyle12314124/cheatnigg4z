@@ -1,25 +1,16 @@
 # build output
-*.exe
-*.obj
-*.o
-*.ilk
-*.pdb
-*.exp
-*.lib
-build/
 dist/
 
 # per-user settings
-plate.cfg
-
-# run artifacts and captures
-*.out
-*.png
-imgui.ini
-
-# vendored dependency - clone it, do not commit it
-third_party/imgui/
-plate_trace.txt
 plate.ini
 python/plate.ini
+
+# run artifacts
+plate_trace.txt
+python/plate_trace.txt
+*.out
+*.png
+
+# python
 __pycache__/
+*.pyc

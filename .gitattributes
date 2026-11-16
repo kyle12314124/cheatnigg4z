@@ -1,12 +1,10 @@
 * text=auto
 
 # cmd.exe tolerates LF in simple scripts but not in ones with labels, so keep
-# the build scripts CRLF and everything else LF.
+# the batch scripts CRLF and everything else LF.
 *.bat   text eol=crlf
 *.cmd   text eol=crlf
-*.ps1   text eol=crlf
-*.cpp   text eol=lf
-*.hpp   text eol=lf
 *.md    text eol=lf
 *.cfg   text eol=lf
+*.py    text eol=lf
 *.txt   text eol=lf

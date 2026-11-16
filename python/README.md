@@ -1,17 +1,16 @@
 # plate — Python edition
 
 A read-only external overlay for CS2, written in plain Python. No compiler, no
-pip, no Visual C++ runtime, no DLL to drop next to the game.
+pip, no runtime to install, no DLL to drop next to the game.
 
 ```
-python run.bat            (or: py -3 plate.py)
+run.bat            (or: py -3 plate.py)
 ```
 
-What it does is what the C++ build does: opens `cs2.exe` with
-`PROCESS_VM_READ`, reads the entity list and the bone arrays, and draws boxes,
-skeletons and health bars on a transparent, click-through window. It never
-writes to the game, never injects, never loads a driver, never creates a thread
-inside the process.
+It opens `cs2.exe` with `PROCESS_VM_READ`, reads the entity list and the bone
+arrays, and draws boxes, skeletons and health bars on a transparent,
+click-through window. It never writes to the game, never injects, never loads a
+driver, never creates a thread inside the process.
 
 ## Requirements
 
@@ -22,8 +21,8 @@ inside the process.
 - Zero packages. `ctypes` and `tkinter` ship with CPython. If `tkinter` is
   missing, re-run the installer and enable *tcl/tk and IDLE*.
 - CS2 in **fullscreen-windowed**. Exclusive fullscreen hides any overlay.
-- `offsets.cfg` — the same file the C++ build reads. The copy next to this
-  script is used first, then `..\offsets.cfg`.
+- `offsets.cfg` — hex offsets, refreshed after a CS2 patch. The copy next to
+  this script is used first, then `..\offsets.cfg`.
 
 ## Keys
 
@@ -227,12 +226,11 @@ aim idx 20 px 12.4  aimable 5  drops [dead x1]
 6. Window visible but no boxes: make sure CS2 is fullscreen-**windowed**, and
    that `esp.on 1` in `plate.ini`.
 
-## Differences from the C++ build
+## Notes
 
-- Same offsets, same walk, same projection, same colours.
 - Reads are batched per chunk and cached for 100 ms; a full sweep is 32 bulk
   reads. Drawing is tkinter canvas items, recreated each frame.
-- The Python build ships no offset dumper and no live calibration; the C++
-  `plate.exe` remains the tool for finding new offsets.
-- Performance: fine at 60 fps with ~10 bodies. Python cannot match the C++
-  build's read throughput, and does not need to at this scale.
+- Performance: fine at 60 fps with ~10 bodies.
+- No offset dumper and no live calibration ship with this build. When a CS2
+  patch moves things, refresh `offsets.cfg` from a new dump and re-run
+  `--verify` in a round.
