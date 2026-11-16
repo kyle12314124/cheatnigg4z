@@ -75,7 +75,8 @@ class Entity:
 
     __slots__ = ("index", "pawn", "health", "team", "life", "origin", "head",
                  "bones", "dormant", "friendly", "known_team", "by_class",
-                 "armour", "spotted", "weapon", "eye", "eye_ang", "name",
+                 "armour", "spotted", "mask", "weapon", "eye", "eye_ang",
+                 "name",
                  "dist", "last_seen")
 
     def __init__(self, index: int, pawn: int):
@@ -92,7 +93,8 @@ class Entity:
         self.known_team = False
         self.by_class = False
         self.armour = -1
-        self.spotted = 0
+        self.spotted = -1          # -1: nobody asked, or the read is untrusted
+        self.mask = (0, 0)         # m_bSpottedByMask, both words
         self.weapon = ""
         self.eye = None
         self.eye_ang = None
@@ -133,6 +135,10 @@ class Game:
         self.vmatrix = 0            # esp.vmatrix; an offset the scan proved
         self._scan_thread = None
         self._scan_done = False
+        # Which bit of m_bSpottedByMask is us, learned at runtime: see vote_slot.
+        self.mask_slot = -1
+        self._slot_votes: dict[int, int] | None = {}
+        self._slot_n = 0
 
     # -- anchors ----------------------------------------------------------
 
@@ -423,28 +429,61 @@ class Game:
     def eye_angles(self, pawn: int):
         return self.p.vec3(pawn + self.off.m_angEyeAngles)
 
-    def spotted(self, pawn: int, mine: int = 0) -> int:
-        """1 if this body is visible to my team, and to *me* when we can tell.
+    def spotted(self, pawn: int, mine: int = 0):
+        """(visible, mask words). 1 visible, 0 not, -1 the read is untrusted.
 
-        `bSpotted` is set when **any** teammate sees the body, which is a
-        different question from "can I see it": an enemy spotted by a teammate
-        across the map passes that test from behind a wall. So when the mask
-        offset is configured and we know our own entity index, our own bit in
-        `bSpottedByMask` decides, and the team bit stays as the fallback for a
-        build with no mask.
+        `bSpotted` alone is **team** visibility - the engine sets it when any
+        teammate sees the body - so a gate built on it lets you lock a body a
+        teammate spotted from across the map. The per-player answer is
+        `m_bSpottedByMask`, and the bit that is *ours* is learned from the mask
+        itself: see `vote_slot`. Until enough samples land the flag is used, so
+        an uncalibrated build still works, just coarser.
+        """
+        raw = self.p.read(pawn + self.off.m_entitySpottedState, 0x18)
+        if not raw:
+            return -1, (0, 0)
+        flag_at = self.off.optional("spotted_bSpotted")
+        if not flag_at or flag_at >= len(raw):
+            return -1, (0, 0)
+        flag = raw[flag_at]
+        if flag > 1:
+            return -1, (0, 0)     # not a bool: this offset is not bSpotted
+        words = (0, 0)
+        mask_at = self.off.get("spotted_bSpottedByMask")
+        if mask_at and mask_at + 8 <= len(raw):
+            words = struct.unpack_from("<II", raw, mask_at)
+        slot = (mine - 1) if 1 <= mine <= 64 else self.mask_slot
+        if 0 <= slot <= 63 and (words[0] or words[1]):
+            word = words[1] if slot >= 32 else words[0]
+            return (1 if word & (1 << (slot % 32)) else 0), words
+        return flag, words
 
-        That is the whole point of the `only when spotted` switch - if it read the
-        team bit it would behave exactly like no gate at all, which is what "the
-        toggle does nothing" looks like."""
-        base = self.p.u64(pawn + self.off.m_entitySpottedState)
-        if not base:
-            return 0
-        mask = self.off.get("spotted_bSpottedByMask", 0xC)
-        if mine > 0 and mask:
-            word = self.p.u32(base + mask + (4 if mine > 32 else 0))
-            if word:
-                return 1 if word & (1 << ((mine - 1) % 32)) else 0
-        return self.p.u8(base + self.off.spotted_bSpotted)
+    def vote_slot(self, slot: int, weight: int) -> None:
+        """One sample toward "which mask bit is me".
+
+        Our own bit is the only one that can be set *and* have the body inside
+        our view frustum: a teammate's bit is set for bodies anywhere on the
+        map. So a set bit on a body we are looking at is evidence for that slot,
+        and a set bit on a body outside the frustum is evidence against it.
+        Nothing is trusted until the winner has a lead, and the flag keeps
+        working until then.
+        """
+        if self._slot_votes is None:
+            return
+        self._slot_votes[slot] = self._slot_votes.get(slot, 0) + weight
+        self._slot_n += 1
+        if self._slot_n < 24:
+            return
+        leader = max(self._slot_votes, key=self._slot_votes.get)
+        score = self._slot_votes[leader]
+        if score >= 8 and leader != self.mask_slot:
+            self.mask_slot = leader
+            self._slot_n = 0
+            self._slot_votes = {leader: score}
+
+    def local_slot(self) -> int:
+        """Which mask bit is us, or -1 until it is learned. See `vote_slot`."""
+        return self.mask_slot
 
     def armour_of(self, pawn: int) -> int:
         off = self.off.optional("m_ArmorValue")
@@ -690,15 +729,6 @@ class Game:
         out: list[Entity] = []
         drops: list[tuple[int, str]] = []
 
-        # Our own entity index, so the spotted gate can ask about *our* bit in
-        # the visibility mask instead of the team's.
-        mine = 0
-        if me and need_spotted:
-            for c in self.cands:
-                if c.pawn == me:
-                    mine = c.index
-                    break
-
         for c in list(self.cands):
             if c.pawn == me:
                 continue                                  # never draw ourselves
@@ -751,7 +781,7 @@ class Game:
             e.last_seen = now
 
             if need_spotted:
-                e.spotted = self.spotted(c.pawn, mine)
+                e.spotted, e.mask = self.spotted(c.pawn)
             if need_weapon:
                 e.weapon = self.weapon_of(c.pawn)
             if need_armour:

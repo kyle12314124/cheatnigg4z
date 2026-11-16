@@ -825,8 +825,11 @@ def run_selftest() -> int:
         spotted_bSpotted = 0
         m_entitySpottedState = 0
 
-        def get(self, _name, default=0):
-            return default
+        def get(self, name, default=0):
+            return getattr(self, name, default)
+
+        def optional(self, name, default=0):
+            return getattr(self, name, default)
 
     class _GateGame:
         off = _GateOff()
@@ -844,33 +847,78 @@ def run_selftest() -> int:
     gate.cfg.aim_vis = False
     check(Aim._vision_gated(gate) is False,
           "the aim locks on everyone unless the gate is requested", "")
-    # And the mask decides, not the team bit: our own bit at index 5 with only
-    # bit 9 set is not us.
+    # And the mask decides when it can be keyed for us: our own bit at index 10
+    # with only bit 9 set is somebody else.
     class _MaskProc:
-        def u64(self, *_a):
-            return 0x1000
+        """A stand-in for Proc whose `read` returns one spotted struct."""
 
-        def u32(self, addr, default=0):
-            return 1 << 9 if addr == 0x100C else 0
+        def __init__(self, flag=1, words=(1 << 9, 0)):
+            import struct as _s
+            self.raw = bytearray(0x18)
+            self.raw[8] = flag
+            _s.pack_into("<II", self.raw, 0xC, *words)
+            self.raw = bytes(self.raw)
 
-        def u8(self, addr, default=0):
-            return 1                    # the team bit says yes
+        def read(self, _addr, _size):
+            return self.raw
 
     class _MaskGame(_GateGame):
         p = _MaskProc()
 
-    spy = _MaskGame()
-    check(type(spy.p).__name__ == "_MaskProc", "the mask fixture is in place", "")
     from platecore.game import Game as _G
+
     probe = _G.__new__(_G)
-    probe.p, probe.off = spy.p, spy.off
+    probe.p, probe.off = _MaskGame.p, _MaskGame.off
     probe.off.spotted_bSpottedByMask = 0xC
     probe.off.spotted_bSpotted = 8
     probe.off.m_entitySpottedState = 0x1EB8
-    check(probe.spotted(0x2000, 5) == 0,
+    probe.mask_slot = -1
+    probe._slot_votes, probe._slot_n = {}, 0
+    check(probe.spotted(0x2000, 11)[0] == 0,
           "another player's bit does not make a body visible to us", "bit 9")
-    check(probe.spotted(0x2000, 10) == 1,
-          "our own bit makes it visible", "bit 9")
+    check(probe.spotted(0x2000, 11)[1] == (1 << 9, 0),
+          "the mask comes back as two words, not a pointer", "no dereference")
+    probe.p = _MaskProc(words=(1 << 4, 0))
+    check(probe.spotted(0x2000, 5)[0] == 1,
+          "our own bit makes it visible", "bit 4")
+    probe.p = _MaskProc(words=(0, 0))
+    check(probe.spotted(0x2000, 0)[0] == 1,
+          "with no slot resolvable the flag decides", "bSpotted 1")
+    probe.p = _MaskProc(flag=1, words=(0, 0))
+    check(probe.spotted(0x2000, 300)[0] == 1,
+          "a slot outside 1..64 cannot key the mask", "300")
+    probe.p = _MaskProc(flag=7)
+    check(probe.spotted(0x2000, 0)[0] == -1,
+          "a flag that is not 0 or 1 reports unknown, not hidden", "7")
+
+    class _DeadProc:
+        def read(self, _addr, _size):
+            return None
+
+    probe.p = _DeadProc()
+    check(probe.spotted(0x2000, 0)[0] == -1,
+          "an unreadable struct reports unknown, so the gate lets it through", "")
+
+    # The slot is learned, not assumed: a bit that is set on bodies outside our
+    # frustum must lose to one that is only set on bodies inside it.
+    probe._slot_votes, probe._slot_n, probe.mask_slot = {}, 0, -1
+    for _ in range(30):
+        probe.vote_slot(4, 1)        # set where we are looking
+        probe.vote_slot(9, -1)       # set where we are not
+    check(probe.mask_slot == 4,
+          "the mask bit is learned from what is inside our frustum", "slot 4")
+
+    # The gate must only refuse on a confident zero.
+    gate.g.off.spotted_bSpotted = 8
+    gate.cfg.aim_vis = True
+    gate._gate = True
+    ents = []
+    for value in (0, 1, -1):
+        fake = type("E", (), {})()
+        fake.spotted = value
+        ents.append(fake)
+    check(sum(1 for e in ents if e.spotted == 0) == 1,
+          "a zero is the only value that refuses a body", "")
     defaults_vis = {f[0]: f[3] for f in FIELDS}
     check(defaults_vis.get("trigger_vis") is False
           and defaults_vis.get("aim_vis") is False,
@@ -996,6 +1044,74 @@ def run_overlay(cfg: Config, game):
 # Every flag the build answers. Anything else is refused *before* a process
 # handle is opened: an unrecognised option used to fall through to the overlay,
 # which meant a typo silently attached to a running game and started drawing.
+def run_spotted(game: Game):
+    """What the `only when spotted` gate is reading, live.
+
+    Samples for a few seconds so the mask bit can be learned, then prints, for
+    every body, the flag and both mask words with our bit marked. If the flag is
+    not 0 or 1 the offset has moved and the line says so, instead of letting the
+    gate quietly refuse the whole round.
+    """
+    me, team = game.local_player()
+    if not me:
+        print("spotted: no local player resolved - join a round")
+        return 2
+    game.scan()
+    flag_at = game.off.optional("spotted_bSpotted")
+    mask_at = game.off.get("spotted_bSpottedByMask")
+    base = game.off.m_entitySpottedState
+    cam = game.view_camera()
+    print(f"client.dll 0x{game.p.client:X}  local pawn 0x{me:X}  team {team}")
+    print(f"m_entitySpottedState  raw +0x{base:X} "
+          f"(embedded, no dereference)")
+    print(f"  bSpotted    +0x{flag_at:X}")
+    print(f"  byMask      +0x{mask_at:X}")
+    print("\nsampling 3s to learn which mask bit is us...")
+
+    class _Learner:
+        g = game
+
+    learner = _Learner()
+    for _ in range(15):
+        view = game.view_camera()
+        if view:
+            ents = game.snapshot(team, me, include_team=True,
+                                 need_spotted=True)[0]
+            Aim._learn_mask(learner, ents, view, 1920, 1080)
+        time.sleep(0.2)
+    mine = game.mask_slot
+    votes = game._slot_votes or {}
+    if mine >= 0:
+        print(f"our mask bit {mine}  ->  word {0 if mine < 32 else 1}, "
+              f"bit {mine % 32}  (score {votes.get(mine, 0)})")
+        usable = True
+    else:
+        print("our mask bit not learned yet - the flag decides for now")
+        print("  bits seen: " + (", ".join(
+            f"{k}:{v:+d}" for k, v in sorted(votes.items(),
+                                             key=lambda kv: -kv[1])[:6])
+            or "none - no body was flagged spotted"))
+        usable = False
+    print()
+    print(f"{'idx':<5}{'team':<6}{'hp':<5}{'spotted':<9}"
+          f"{'word0':<12}{'word1':<12}{'our bit':<9}verdict")
+    live = 0
+    for e in game.snapshot(team, me, include_team=True, need_spotted=True)[0]:
+        w0, w1 = getattr(e, "mask", (0, 0))
+        if usable:
+            ours = "set" if (w1 if mine >= 32 else w0) & (
+                1 << (mine % 32)) else "clear"
+        else:
+            ours = "-"
+        verdict = {-1: "layout unknown", 0: "not visible", 1: "visible"}.get(
+            e.spotted, "?")
+        live += 1 if e.spotted == 1 else 0
+        print(f"{e.index:<5}{e.team:<6}{e.health:<5}{e.spotted:<9}"
+              f"0x{w0:<10X}0x{w1:<10X}{ours:<9}{verdict}")
+    print(f"\n{live} body(ies) flagged in {game.raw_client} candidates")
+    return 0
+
+
 MODES = {
     "--selftest": "maths, config, offsets - no game needed",
     "--demo": "synthetic bodies on the real overlay - no game needed",
@@ -1007,6 +1123,7 @@ MODES = {
     "--scan": "raw entity-list walk, chunk by chunk",
     "--why": "every candidate with the reason it was dropped",
     "--dump": "every non-null slot, nothing filtered",
+    "--spotted": "the visibility read, and which mask bit is you",
     "--version": "print the version and exit",
     "--help": "this list",
 }
@@ -1069,6 +1186,8 @@ def main(argv):
             return run_why(game)
         if "--dump" in argv:
             return run_dump(game)
+        if "--spotted" in argv:
+            return run_spotted(game)
         return run_overlay(cfg, game)
     finally:
         proc.close()

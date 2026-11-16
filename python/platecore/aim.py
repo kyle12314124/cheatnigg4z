@@ -124,6 +124,7 @@ class Aim:
         self.focus_hook = None
         self._gate = False            # aim_vis actually in force this tick
         self.seen_n = -1              # bodies passing the gate, -1 when it is off
+        self.unknown_n = -1           # bodies whose visibility read was untrusted
         self.lead: dict[int, tuple] = {}
         self.hit_flash = 0.0          # monotonic time of the last trigger click
 
@@ -136,6 +137,32 @@ class Aim:
             time.sleep(0.004)
 
     # -- target selection -------------------------------------------------
+
+    def _learn_mask(self, ents, cam, w, h):
+        """Teach the game layer which spotted-mask bit is us.
+
+        `bSpotted` is set when **any** teammate sees a body, which is why a gate
+        on it lets you lock someone your teammate found across the map. The
+        per-player answer is the mask, and the bit is found by correlation: our
+        own bit can only be set for a body inside our own frustum, while a
+        teammate's bit is set for bodies anywhere. So a set bit on a body we are
+        looking at votes for that slot, a set bit on a body behind us votes
+        against it.
+        """
+        g = self.g
+        if not g.off.get("spotted_bSpottedByMask"):
+            return
+        eye, ang = cam
+        for e in ents:
+            mask = getattr(e, "mask", (0, 0))
+            if e.spotted != 1 or not (mask[0] or mask[1]):
+                continue
+            p = g.world_to_screen(eye, ang, e.head, w, h)
+            inside = bool(p) and 0 <= p[0] <= w and 0 <= p[1] <= h
+            for slot in range(64):
+                word = mask[1] if slot >= 32 else mask[0]
+                if word & (1 << (slot % 32)):
+                    g.vote_slot(slot, 1 if inside else -1)
 
     def _vision_gated(self) -> bool:
         """Is the aim allowed to refuse a body it cannot see?
@@ -165,7 +192,7 @@ class Aim:
         cx, cy = w * 0.5, h * 0.5
         best, best_d = None, max(1.0, fov_px) ** 2
         for e in ents:
-            if self._gate and not e.spotted:
+            if self._gate and e.spotted == 0:
                 continue
             point = aim_point_for(e, self.cfg.aim_bone)
             p = self.g.world_to_screen(eye, ang, point, w, h)
@@ -207,7 +234,10 @@ class Aim:
         ents, _drops = self.g.snapshot(team, me, include_team=False,
                                        need_spotted=need_vis)
         self.list_n = len(ents)
-        self.seen_n = sum(1 for e in ents if e.spotted) if self._gate else -1
+        self.seen_n = sum(1 for e in ents if e.spotted == 1) if self._gate else -1
+        self.unknown_n = sum(1 for e in ents if e.spotted < 0) if self._gate else -1
+        if need_vis:
+            self._learn_mask(ents, view, w, h)
 
         e, px = self.pick(ents, view[0], view[1], w, h, cfg.aim_fov_px)
         if e is None:
@@ -309,7 +339,7 @@ class Aim:
         if not cfg.trigger_on or not key_down(cfg.trigger_bind):
             self.burst_left = 0
             return
-        if cfg.trigger_vis and not entity.spotted:
+        if cfg.trigger_vis and entity.spotted == 0:
             return
         if px > cfg.trigger_px:
             return

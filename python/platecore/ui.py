@@ -1214,11 +1214,12 @@ class Menu:
 
         self._section(page, "Behaviour")
         self._toggle(page, "aim_vis", "only when spotted")
-        self._note(page, "off by default. on, the aim refuses every body the "
-                         "game has not marked visible to you - your own bit in "
-                         "the spotted mask, not the team's. STATUS then reads "
-                         "gate <n> seen / lock on. if it never locks, the mask "
-                         "offset in offsets.cfg is wrong for this build.")
+        self._note(page, "off by default. on, the aim refuses any body the "
+                         "game has not marked as seen by YOU. the per-player "
+                         "mask bit is learned while you play - STATUS shows "
+                         "'mask bit N', or 'learn' for the first few seconds, "
+                         "during which the coarser team flag is used. run "
+                         "python plate.py --spotted to watch it learn.")
         self._toggle(page, "aim_rcs", "recoil compensation")
         self._toggle(page, "aim_refocus", "grab focus while aiming")
 
@@ -1370,8 +1371,10 @@ class Menu:
             ("dx,dy", f"{aim.last_dx:+d},{aim.last_dy:+d}", "clicks", aim.clicks),
             ("dpp", dpp, "", ""),
             ("gate", ("off" if getattr(aim, "seen_n", -1) < 0
-                      else f"{aim.seen_n} seen"), "lock",
-             "on" if getattr(aim, "_gate", False) else "off"),
+                      else f"{aim.seen_n} seen"), "mask",
+             "off" if not g.off.get("spotted_bSpottedByMask")
+             else ("learn" if getattr(g, "mask_slot", -1) < 0
+                   else f"bit {g.mask_slot}")),
         )
         text = "\n".join(
             f"{a:<9}{str(b):<11}{c:<9}{d}" if c else f"{a:<9}{b}"

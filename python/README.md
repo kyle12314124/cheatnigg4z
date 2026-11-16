@@ -53,9 +53,10 @@ python plate.py --ceiling   how long one read frame actually takes
 python plate.py --scan      raw entity-list walk, chunk by chunk
 python plate.py --why       every candidate with the reason it was dropped
 python plate.py --dump      every non-null slot, nothing filtered
+python plate.py --spotted   the visibility read: learns which mask bit is you
 ```
 
-`--selftest` is the first thing to run after installing Python. 59 checks, no
+`--selftest` is the first thing to run after installing Python. 94 checks, no
 game required: the projection, the aim sign against the projection, the config
 round-trip, the anchor parser, the pitch detector, that every module imports, and
 that every internal call matches its definition.
@@ -76,6 +77,11 @@ wrong later is a read.
 `--dump` is the one to reach for when bodies are missing. `--why` only shows what
 survived the filters; `--dump` shows whether the player was in the entity list at
 all.
+
+`--spotted` samples for three seconds, learns which bit of `m_bSpottedByMask` is
+you, then prints the flag and both mask words for every body with your bit
+marked. It is the check for the **only when spotted** switch — see *When nothing
+shows up*, item 11.
 
 ## Features
 
@@ -358,13 +364,25 @@ raw 11  aim idx 20 px 12.4  aimable 5  dx +4,-1  dpp 0.0220  drops [dead x1]
       frame; blending removes that shimmer. `0` is raw, `0.5` is the sweet spot,
       above `0.8` starts to feel soft.
 11. **The aim only locks once you can already see the enemy.** That is the
-    **only when spotted** switch on the AIM and TRIGGER tabs. It reads the
-    server's *team visibility* bit, not your line of sight, so with it on the
-    solver refuses any body the game has not marked spotted for your team — which
-    looks exactly like "the aimbot only works when he is in front of me". Both
-    switches default to **off**, and both are ignored automatically on a build
-    with no spotted offset, because a gate that refuses everybody is not a
-    privacy feature, it is an aimbot that never fires.
+    **only when spotted** switch on the AIM and TRIGGER tabs. Two signals back
+    it, and which one is live is shown on STATUS:
+
+    - `mask bit N` — your own bit in `m_bSpottedByMask`, so a body your
+      teammate spotted across the map is **not** targetable. This is the one you
+      want, and it is the one that turns on by itself.
+    - `learn` — for the first couple of seconds after starting there is not
+      enough evidence to say which bit is yours, so the coarser team flag
+      (`bSpotted`) is used instead. It will still lock a teammate's contact.
+
+    The bit is found by correlation, not from an offset: your bit can only be set
+    for a body inside your own view frustum, while a teammate's bit is set for
+    bodies anywhere on the map. `python plate.py --spotted` runs the sampler and
+    prints the score for every bit it has seen, so you can watch it decide.
+
+    Both switches default to **off**, and both are ignored automatically on a
+    build with no spotted offset, because a gate that refuses everybody is not a
+    privacy feature, it is an aimbot that never fires. A body whose read fails is
+    let through rather than refused — bad offsets cost accuracy, never the lock.
 
 ## Layout
 
