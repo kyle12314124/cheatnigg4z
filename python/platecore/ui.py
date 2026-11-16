@@ -898,7 +898,7 @@ class Menu:
             ("aim idx", aim.target, "aimable", aim.list_n),
             ("error", f"{aim.last_px:.1f} px", "moves", aim.moves),
             ("dx,dy", f"{aim.last_dx:+d},{aim.last_dy:+d}", "clicks", aim.clicks),
-            ("dpp", dpp, "", ""),
+            ("dpp", dpp, "skipped", aim.moves_skipped),
         )
         text = "\n".join(
             f"{a:<9}{str(b):<11}{c:<9}{d}" if c else f"{a:<9}{b}"

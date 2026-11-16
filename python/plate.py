@@ -48,7 +48,8 @@ from platecore.mathx import (CHUNK_COUNT, PITCH_CANDIDATES, angles_to,
                              plausible, project, project_matrix, project_tans,
                              tans_from_matrix)
 from platecore.offsets import Offsets
-from platecore.proc import Proc, find_game_window, focus_window, key_down
+from platecore.proc import (Proc, client_centre, find_game_window, focus_window,
+                            foreground_is, key_down, pin_cursor)
 from platecore.ui import (VK_ESC, VK_F1, VK_F2, VK_X, Menu, Overlay, key_name)
 
 
@@ -560,6 +561,14 @@ def run_selftest() -> int:
 
     check(len(AIM_BONES) == 4, "four aim bones offered", str(len(AIM_BONES)))
 
+    # The cursor. A relative mouse move turns the view *and* walks the system
+    # pointer, so the aim both refuses to move when the game does not own the
+    # mouse and puts the pointer back on the crosshair after every move. With no
+    # window there is nothing to pin and nothing to ask about.
+    check(client_centre(0) is None, "no window has no client centre", "")
+    check(pin_cursor(0) is False, "no window means no cursor pinning", "")
+    check(foreground_is(0) is False, "pid 0 owns no foreground window", "")
+
     # Scoping. The field of view is not a constant: scoping narrows the
     # horizontal angle from 106 degrees to about 40, so a projection that
     # assumes the wide one shrinks every body to a speck over a zoomed model.
@@ -832,6 +841,11 @@ def run_overlay(cfg: Config, game):
     menu.on_hide = lambda: ensure_focus(True)
     menu.renderer = renderer
     aim.focus_hook = ensure_focus
+    # The pointer is only ours to move when the game owns the mouse; and after
+    # every move it goes back on the crosshair so a visible cursor cannot walk
+    # around the desktop with the aim.
+    aim.can_move = (lambda: bool(game_hwnd) and foreground_is(pid))
+    aim.pin_hook = (lambda: pin_cursor(game_hwnd))
     overlay.root.after(300, lambda: ensure_focus(True))
 
     import threading

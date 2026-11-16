@@ -259,6 +259,49 @@ def foreground_is(pid: int) -> bool:
     return owner.value == pid
 
 
+# --------------------------------------------------------------- the cursor
+
+u32.GetClientRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+u32.GetClientRect.restype = wt.BOOL
+u32.ClientToScreen.argtypes = [wt.HWND, ctypes.POINTER(wt.POINT)]
+u32.ClientToScreen.restype = wt.BOOL
+u32.SetCursorPos.argtypes = [wt.INT, wt.INT]
+u32.SetCursorPos.restype = wt.BOOL
+
+
+def client_centre(hwnd: int):
+    """Screen coordinates of the middle of the window's client area."""
+    if not hwnd:
+        return None
+    rect = wt.RECT()
+    if not u32.GetClientRect(wt.HWND(hwnd), ctypes.byref(rect)):
+        return None
+    pt = wt.POINT((rect.right - rect.left) // 2, (rect.bottom - rect.top) // 2)
+    if not u32.ClientToScreen(wt.HWND(hwnd), ctypes.byref(pt)):
+        return None
+    return (int(pt.x), int(pt.y))
+
+
+def pin_cursor(hwnd: int) -> bool:
+    """Park the hardware pointer back on the crosshair.
+
+    A relative SendInput move turns the view **and** walks the system cursor: it
+    is one input stream, and Windows moves the arrow along with it. CS2 keeps
+    that arrow invisible only while it owns the mouse, so the moment anything
+    touches focus - the panel, an alt-tab, another overlay activating - the
+    pointer is sitting on the desktop and every correction drags it visibly
+    across the screen.
+
+    Parking it on the client centre after each move means the worst case is a
+    stationary arrow under the crosshair instead of one flying around, and it is
+    the same place CS2 re-centres the pointer itself."""
+    pos = client_centre(hwnd)
+    if pos is None:
+        return False
+    return bool(u32.SetCursorPos(pos[0], pos[1]))
+
+
+
 # --------------------------------------------------------------------- input
 
 MOUSEEVENTF_MOVE = 0x0001
