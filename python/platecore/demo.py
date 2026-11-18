@@ -96,6 +96,15 @@ class DemoGame:
     def read_bomb(self):
         return None
 
+    def apply_vision(self, ents, cam, w: int, h: int) -> None:
+        """The real gate's contract, minus the memory: a body on screen is
+        spotted. The demo already cycles `spotted` itself, so it only has to
+        keep anything inside the frame aimable."""
+        for e in ents:
+            p = self.world_to_screen(cam[0], cam[1], e.head, w, h) if cam else None
+            if p and 0 <= p[0] <= w and 0 <= p[1] <= h:
+                e.spotted = 1
+
     def snapshot(self, team: int, me: int, include_team: bool = True,
                  need_spotted: bool = False, need_weapon: bool = False,
                  need_armour: bool = False):

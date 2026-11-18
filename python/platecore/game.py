@@ -139,6 +139,11 @@ class Game:
         self.mask_slot = -1
         self._slot_votes: dict[int, int] | None = {}
         self._slot_n = 0
+        # What we have actually looked at, when the engine's spotted flag cannot
+        # be trusted: pawn -> last time it was inside our frame. See apply_vision.
+        self.spot_seen: dict[int, float] = {}
+        self.spot_hold = 1.2
+        self.spot_engine = 0         # bodies the engine itself called spotted
 
     # -- anchors ----------------------------------------------------------
 
@@ -480,6 +485,42 @@ class Game:
             self.mask_slot = leader
             self._slot_n = 0
             self._slot_votes = {leader: score}
+
+    def apply_vision(self, ents, cam, w: int, h: int) -> None:
+        """Set `spotted` from evidence that is actually there.
+
+        The engine's `bSpotted` / `m_bSpottedByMask` is the real answer to "can
+        we see him", but it is an offset like every other one: after a patch it
+        can read cleanly and still be somebody else's field, and the symptom is
+        vicious - every body reads 0 forever, so `only when spotted` silently
+        becomes an aimbot that never fires. So the engine flag is only trusted
+        when it is *our* learned bit, and our own frame is the fallback: a body
+        inside the screen is spotted, and stays spotted for `spot_hold` seconds
+        after it leaves, the way the radar keeps it painted.
+
+        Never refuses a body that is on screen, which is the property that made
+        the pure-flag gate useless when the flag went quiet.
+        """
+        now = time.monotonic()
+        for e in ents:
+            inside = False
+            if cam is not None:
+                p = self.world_to_screen(cam[0], cam[1], e.head, w, h)
+                inside = bool(p) and 0 <= p[0] <= w and 0 <= p[1] <= h
+            if inside:
+                with self.lock:
+                    if len(self.spot_seen) > 256:
+                        self.spot_seen.clear()
+                    self.spot_seen[e.pawn] = now
+            # Our own mask bit is the only engine answer that means "we see him";
+            # the plain flag means "a teammate sees him", which is the thing this
+            # gate exists to keep out.
+            if e.spotted == 1 and self.mask_slot >= 0:
+                self.spot_engine += 1
+                continue
+            with self.lock:
+                seen = self.spot_seen.get(e.pawn, 0.0)
+            e.spotted = 1 if (inside or now - seen <= self.spot_hold) else 0
 
     def local_slot(self) -> int:
         """Which mask bit is us, or -1 until it is learned. See `vote_slot`."""

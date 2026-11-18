@@ -32,6 +32,7 @@ import math
 import os
 import struct
 import sys
+import threading
 import time
 
 from array import array
@@ -849,14 +850,44 @@ def run_selftest() -> int:
 
     gate = Aim.__new__(Aim)
     gate.g, gate.cfg, gate._gate = _GateGame(), _GateCfg(), False
-    check(Aim._vision_gated(gate) is False,
-          "a missing spotted offset cannot gate the aim", "")
-    gate.g.off.spotted_bSpotted = 8
     check(Aim._vision_gated(gate) is True,
-          "a configured spotted offset gates when asked", "")
+          "the gate follows the setting, not the spotted offsets", "")
     gate.cfg.aim_vis = False
     check(Aim._vision_gated(gate) is False,
           "the aim locks on everyone unless the gate is requested", "")
+
+    # And it never refuses what is on screen, whatever the engine flag says: a
+    # gate that goes quiet on a patched build is an aimbot that never fires.
+    class _VisStub:
+        mask_slot = -1
+        spot_hold = 1.2
+        spot_engine = 0
+        lock = threading.RLock()
+
+        def __init__(self):
+            self.spot_seen = {}
+
+        def world_to_screen(self, eye, ang, point, w, h):
+            return (10.0, 10.0) if point[2] >= 0.0 else None
+
+    class _VisBody:
+        def __init__(self, pawn, head, spotted=-1):
+            self.pawn, self.head, self.spotted = pawn, head, spotted
+
+    stub = _VisStub()
+    seen = _VisBody(1, (0.0, 0.0, 0.0))
+    hidden = _VisBody(2, (0.0, 0.0, -1.0))
+    team_seen = _VisBody(3, (0.0, 0.0, -1.0), spotted=1)
+    Game.apply_vision(stub, [seen, hidden, team_seen],
+                      ((0.0, 0.0, 0.0), (0.0, 0.0)), 100, 100)
+    check(seen.spotted == 1, "a body inside the frame is aimable", "")
+    check(hidden.spotted == 0, "a body outside the frame is refused", "")
+    check(team_seen.spotted == 0,
+          "a teammate-spotted body does not open the gate", "")
+    stub.spot_seen[2] = time.monotonic()
+    Game.apply_vision(stub, [hidden], None, 100, 100)
+    check(hidden.spotted == 1,
+          "a body that just left the frame stays spotted for the hold", "")
     # And the mask decides when it can be keyed for us: our own bit at index 10
     # with only bit 9 set is somebody else.
     class _MaskProc:
@@ -1103,22 +1134,36 @@ def run_spotted(game: Game):
             or "none - no body was flagged spotted"))
         usable = False
     print()
-    print(f"{'idx':<5}{'team':<6}{'hp':<5}{'spotted':<9}"
-          f"{'word0':<12}{'word1':<12}{'our bit':<9}verdict")
+    print(f"{'idx':<5}{'team':<6}{'hp':<5}{'engine':<8}"
+          f"{'word0':<12}{'word1':<12}{'our bit':<9}{'gate':<7}verdict")
+    view = game.view_camera()
+    ents = game.snapshot(team, me, include_team=True, need_spotted=True)[0]
+    engine_vals = {e.pawn: e.spotted for e in ents}
+    if view:
+        game.apply_vision(ents, view, 1920, 1080)
     live = 0
-    for e in game.snapshot(team, me, include_team=True, need_spotted=True)[0]:
+    for e in ents:
         w0, w1 = getattr(e, "mask", (0, 0))
         if usable:
             ours = "set" if (w1 if mine >= 32 else w0) & (
                 1 << (mine % 32)) else "clear"
         else:
             ours = "-"
-        verdict = {-1: "layout unknown", 0: "not visible", 1: "visible"}.get(
-            e.spotted, "?")
+        engine = engine_vals.get(e.pawn, -1)
+        verdict = {-1: "engine says nothing", 0: "not visible",
+                   1: "visible"}.get(e.spotted, "?")
         live += 1 if e.spotted == 1 else 0
-        print(f"{e.index:<5}{e.team:<6}{e.health:<5}{e.spotted:<9}"
-              f"0x{w0:<10X}0x{w1:<10X}{ours:<9}{verdict}")
-    print(f"\n{live} body(ies) flagged in {game.raw_client} candidates")
+        print(f"{e.index:<5}{e.team:<6}{e.health:<5}{engine:<8}"
+              f"0x{w0:<10X}0x{w1:<10X}{ours:<9}{e.spotted:<7}{verdict}")
+    print(f"\n{live} body(ies) aimable in {game.raw_client} candidates")
+    if live == 0:
+        print("gate refuses everything: no body is inside the frame - "
+              "look at an enemy, or the frame is not reaching us at all")
+    if usable:
+        print(f"engine spotted {game.spot_engine} time(s) on our bit")
+    else:
+        print("engine flagged nothing on a learned bit - the gate is using "
+              "our own frame, so a body you can see is always aimable")
     return 0
 
 

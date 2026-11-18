@@ -379,26 +379,30 @@ raw 11  aim idx 20 px 12.4  aimable 5  dx +4,-1  dpp 0.0220  drops [dead x1]
       a running animation, so a walking body moves its head a pixel or two every
       frame; blending removes that shimmer. `0` is raw, `0.5` is the sweet spot,
       above `0.8` starts to feel soft.
-11. **The aim only locks once you can already see the enemy.** That is the
+11. **The aim only locks once you can see the enemy.** That is the
     **only when spotted** switch on the AIM and TRIGGER tabs. Two signals back
-    it, and which one is live is shown on STATUS:
+    it, and the one that decides is printed by `--spotted`:
 
     - `mask bit N` — your own bit in `m_bSpottedByMask`, so a body your
       teammate spotted across the map is **not** targetable. This is the one you
-      want, and it is the one that turns on by itself.
-    - `learn` — for the first couple of seconds after starting there is not
-      enough evidence to say which bit is yours, so the coarser team flag
-      (`bSpotted`) is used instead. It will still lock a teammate's contact.
+      want, and it is the one that turns on by itself when the field is live.
+    - `our own frame` — the fallback, and the only one that can never refuse a
+      body you are looking at. A body inside the screen is spotted, and stays
+      spotted for 1.2 s after it leaves, the way the radar keeps it painted. It
+      kicks in whenever the engine's flag stops updating, which is what happens
+      when the patch moves the struct: every body reads 0 forever, and a pure
+      flag gate then refuses everybody — the switch looks broken because it is.
 
     The bit is found by correlation, not from an offset: your bit can only be set
     for a body inside your own view frustum, while a teammate's bit is set for
     bodies anywhere on the map. `python plate.py --spotted` runs the sampler and
-    prints the score for every bit it has seen, so you can watch it decide.
+    prints the engine value, both mask words, the decided gate value and the
+    verdict for every body, so a dead flag is one glance away.
 
-    Both switches default to **off**, and both are ignored automatically on a
-    build with no spotted offset, because a gate that refuses everybody is not a
-    privacy feature, it is an aimbot that never fires. A body whose read fails is
-    let through rather than refused — bad offsets cost accuracy, never the lock.
+    Both switches default to **off**. The frame fallback cannot tell a body in
+    the open from one behind a wall that happens to project on screen — that
+    answer costs a map trace, which this build does not do — so treat it as
+    "only bodies in front of me", not as "no walls".
 
 ## Layout
 

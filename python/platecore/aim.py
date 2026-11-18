@@ -167,21 +167,13 @@ class Aim:
     def _vision_gated(self) -> bool:
         """Is the aim allowed to refuse a body it cannot see?
 
-        Only when the setting is on **and** the visibility data exists. The gate
-        reads our own bit in the spotted mask, so it means "can I see him", not
-        "has any teammate ever seen him" - which is the whole difference between a
-        gate that works and a switch that appears to do nothing.
-
-        When the build has none of those offsets the gate is ignored rather than
-        left refusing everybody: a gate that never passes is not a privacy
-        feature, it is an aimbot that never fires."""
-        if not bool(self.cfg.aim_vis):
-            return False
-        off = self.g.off
-        data = (getattr(off, "spotted_bSpotted", 0)
-                or off.get("spotted_bSpottedByMask", 0)
-                or getattr(off, "m_entitySpottedState", 0))
-        return bool(data)
+        The decision itself lives in `Game.apply_vision`, which trusts the
+        engine's per-player spotted bit when it is learned and falls back to our
+        own frame when it is not. So the gate is worth having whenever the
+        setting is on: it can no longer be a switch that refuses everybody
+        because an offset went stale, which is exactly what it was doing - every
+        body read 0, so nothing was ever aimable with it on."""
+        return bool(self.cfg.aim_vis)
 
     def pick(self, ents, eye, ang, w, h, fov_px):
         """The enemy closest to the crosshair, in pixels.
@@ -234,10 +226,14 @@ class Aim:
         ents, _drops = self.g.snapshot(team, me, include_team=False,
                                        need_spotted=need_vis)
         self.list_n = len(ents)
+        if need_vis:
+            # Learn on the engine flag first, then replace it with the decision
+            # the gate actually uses: once apply_vision has run, `spotted` is our
+            # answer, not the engine's, so it must not be fed back as evidence.
+            self._learn_mask(ents, view, w, h)
+            self.g.apply_vision(ents, view, w, h)
         self.seen_n = sum(1 for e in ents if e.spotted == 1) if self._gate else -1
         self.unknown_n = sum(1 for e in ents if e.spotted < 0) if self._gate else -1
-        if need_vis:
-            self._learn_mask(ents, view, w, h)
 
         e, px = self.pick(ents, view[0], view[1], w, h, cfg.aim_fov_px)
         if e is None:

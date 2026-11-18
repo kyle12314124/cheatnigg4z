@@ -149,6 +149,10 @@ class Renderer:
                                  need_armour=cfg.armour)
         live = set()
         now = time.monotonic()
+        if need_vis:
+            # One decision, shared with the aim: engine bit when it is ours,
+            # our own frame when it is not. See Game.apply_vision.
+            g.apply_vision(ents, cam, w, h)
 
         for e in ents:
             live.add(e.pawn)
