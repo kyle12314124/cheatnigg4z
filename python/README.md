@@ -54,6 +54,7 @@ python plate.py --scan      raw entity-list walk, chunk by chunk
 python plate.py --why       every candidate with the reason it was dropped
 python plate.py --dump      every non-null slot, nothing filtered
 python plate.py --spotted   the visibility read: learns which mask bit is you
+python plate.py --doctor    every stage the aim needs, live, with a verdict
 ```
 
 `--selftest` is the first thing to run after installing Python. 94 checks, no
@@ -344,7 +345,12 @@ raw 11  aim idx 20 px 12.4  aimable 5  dx +4,-1  dpp 0.0220  drops [dead x1]
 | `hfov` | the horizontal field of view in use right now; it must drop when you scope |
 
 ## When nothing shows up
-
+0. `python plate.py --doctor` — one pass over every stage the aim needs, with a
+   verdict on each: focus, camera, camera liveness, frame, bodies, bones, gate,
+   aim, bind. It names the stage that is failing instead of guessing. The camera
+   liveness line is the one that catches the nasty case: if the eye angles stop
+   updating, every body projects thousands of pixels off the crosshair and the
+   aim looks dead while every anchor still reads PASS.
 1. `python plate.py --selftest` — if this fails, it is the install, not the game.
 2. `python plate.py --anchors` — read it in a **round**. A stale anchor shows here.
 3. `python plate.py --verify` — both lines should PASS. Run it **in a round**:

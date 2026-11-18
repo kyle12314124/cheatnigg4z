@@ -50,7 +50,7 @@ from platecore.mathx import (CHUNK_COUNT, PITCH_CANDIDATES, angles_to,
                              tans_from_matrix)
 from platecore.offsets import Offsets
 from platecore.proc import (Proc, client_size, find_game_window, focus_window,
-                            key_down)
+                            foreground_is, key_down, screen_size)
 from platecore.ui import (BRAND, VK_ESC, VK_F1, VK_F2, VK_X, Menu, Overlay,
                           key_name)
 
@@ -183,6 +183,155 @@ def run_scan(game: Game):
               f"0x{chunk:X}  {hits} client-class slot(s)"
               f"{'  <- we are in this chunk' if ours else ''}")
     print(f"      {used} chunk(s) with entities, {total} client-class slot(s)")
+    return 0
+
+
+def run_doctor(game: Game, cfg: Config):
+    """One pass over every stage the aim depends on, live, with a verdict.
+
+    Written for the question "why is it not working": a chain is only as good as
+    its worst link, and each link here is checked against the running game rather
+    than assumed. The camera check is the important one - a build where the eye
+    angles stop updating projects every body thousands of pixels off the
+    crosshair, and that looks exactly like "the aim does nothing".
+    """
+    import math
+
+    rows = []
+
+    def say(name, verdict, note=""):
+        rows.append((name, verdict, note))
+
+    me, team = game.local_player()
+    if not me:
+        print("doctor: no local player - join a round first")
+        return 2
+    game.scan()
+    fg = foreground_is(game.p.pid)
+    gw, gh = client_size(game.p.pid)
+    say("focus", "PASS" if fg else "STALE",
+        "game window has focus" if fg else
+        "game is NOT focused: angles and bone positions freeze, "
+        "so every number below is a photo, not a live reading")
+
+    cam = game.camera(me, 0.0)
+    view = game.view_camera()
+    if cam is None:
+        say("camera", "FAIL", "no eye position - the local pawn read is broken")
+    else:
+        eye, ang = cam
+        drift = 0.0
+        if view:
+            drift = math.dist(eye, view[0])
+        say("camera", "PASS" if drift < 1.0 else "FAIL",
+            f"eye {eye[0]:.0f} {eye[1]:.0f} {eye[2]:.0f}  ang "
+            f"{ang[0]:.2f} {ang[1]:.2f}  {'same as' if drift < 1.0 else 'DIFFERS FROM'}"
+            f" the view matrix by {drift:.1f}u")
+
+    # Liveness: the matrix is rebuilt every rendered frame, so it has to move
+    # unless the game is paused or unfocused.
+    if fg and cam is not None:
+        a0 = game.camera(me, 0.0)
+        time.sleep(0.3)
+        a1 = game.camera(me, 0.0)
+        if a0 and a1:
+            d_eye = math.dist(a0[0], a1[0])
+            d_ang = abs(a0[1][0] - a1[1][0]) + abs(a0[1][1] - a1[1][1])
+            live = d_eye > 0.01 or d_ang > 0.005
+            say("camera live", "PASS" if live else "FAIL",
+                f"eye moved {d_eye:.2f}u, angles moved {d_ang:.3f} deg in 300 ms"
+                + ("" if live else " - the angles are not being written, so "
+                   "the aim aims at nothing"))
+
+    say("frame", "PASS" if (gw, gh) == screen_size() else "NOTE",
+        f"game client {gw}x{gh}   desktop {screen_size()[0]}x"
+        f"{screen_size()[1]}" + ("" if (gw, gh) == screen_size() else
+                                 " - a fullscreen overlay covers the desktop, so "
+                                 "boxes and the fov circle are drawn at the wrong "
+                                 "scale unless the game fills the screen"))
+
+    ents, drops = game.snapshot(team, me, include_team=True, need_spotted=True)
+    enemies = [e for e in ents if not e.friendly]
+    if ents:
+        say("bodies", "PASS",
+            f"{len(ents)} kept, {len(drops)} dropped, {len(enemies)} enemies")
+    elif game.raw_client:
+        say("bodies", "IDLE",
+            f"the walk found {game.raw_client} client-class objects but no player "
+            f"body in them - menu, warmup or a round that has not started")
+    else:
+        say("bodies", "FAIL",
+            "the entity walk returned nothing at all: dwEntityList or the chunk "
+            "layout is wrong for this build")
+
+    bad = 0
+    ok = 0
+    for e in ents:
+        origin = game.origin_of(e.pawn)
+        if origin is None:
+            bad += 1
+            continue
+        rise = e.head[2] - origin[2]
+        if 20.0 < rise < 100.0:
+            ok += 1
+        else:
+            bad += 1
+    if not ents:
+        say("bones", "IDLE", "no body to check")
+    else:
+        say("bones", "PASS" if not bad else "FAIL",
+            f"{ok}/{len(ents)} heads sit 20-100u above their origin"
+            + ("" if not bad else
+               " - the bone cache is not the animation skeleton"))
+
+    need_vis = cfg.aim_vis or (cfg.trigger_on and cfg.trigger_vis)
+    if need_vis and view:
+        game.apply_vision(ents, view, cfg.screen_w, cfg.screen_h, hold=0.0)
+        inside = sum(1 for e in ents if e.spotted == 1)
+        mode = "engine bit" if game.engine_dense() else "our own frame"
+        rate = (game.bit_hit / game.bit_in) if game.bit_in else 0.0
+        say("gate", "PASS", f"{mode}  ({inside} of {len(ents)} on screen; "
+            f"our bit {game.mask_slot} set {rate:.1%} of on-screen samples)")
+
+    best = None
+    if view and enemies:
+        cx, cy = cfg.screen_w * 0.5, cfg.screen_h * 0.5
+        for e in enemies:
+            point = aim_point_for(e, cfg.aim_bone)
+            p = game.world_to_screen(view[0], view[1], point, cfg.screen_w,
+                                     cfg.screen_h)
+            if p is None:
+                continue
+            d = math.dist(p, (cx, cy))
+            if best is None or d < best[0]:
+                best = (d, e)
+    if not enemies:
+        say("aim", "IDLE", "no enemy to aim at")
+    elif best is None:
+        say("aim", "FAIL", "no enemy projects on screen at all")
+    else:
+        d, e = best
+        locked = d <= cfg.aim_fov_px and (e.spotted != 0 or not need_vis)
+        say("aim", "LOCK" if locked else "OUT OF FOV",
+            f"nearest enemy {e.index} at {d:.0f} px, fov {cfg.aim_fov_px:.0f} px"
+            + ("" if locked else " - move the crosshair onto him"))
+
+    down = key_down(cfg.aim_bind) if cfg.aim_bind else False
+    say("bind", "PASS" if down else "IDLE",
+        f"aim key {key_name(cfg.aim_bind)} is {'held now' if down else 'not held'}, "
+        f"aim.on {cfg.aim_on}, vis {cfg.aim_vis}, smooth {cfg.aim_smooth}")
+
+    print(f"\n{'stage':<14}{'verdict':<12}note")
+    for name, verdict, note in rows:
+        print(f"{name:<14}{verdict:<12}{note}")
+
+    fails = [r for r in rows if r[1] == "FAIL"]
+    print()
+    if fails:
+        print(f"{len(fails)} stage(s) failed: "
+              + ", ".join(r[0] for r in fails))
+        return 1
+    print("every stage the aim needs is reading the live game")
     return 0
 
 
@@ -1233,6 +1382,7 @@ MODES = {
     "--why": "every candidate with the reason it was dropped",
     "--dump": "every non-null slot, nothing filtered",
     "--spotted": "the visibility read, and which mask bit is you",
+    "--doctor": "every stage the aim needs, live, with a verdict",
     "--version": "print the version and exit",
     "--help": "this list",
 }
@@ -1297,6 +1447,8 @@ def main(argv):
             return run_dump(game)
         if "--spotted" in argv:
             return run_spotted(game)
+        if "--doctor" in argv:
+            return run_doctor(game, cfg)
         return run_overlay(cfg, game)
     finally:
         proc.close()

@@ -235,6 +235,11 @@ def find_game_window(pid: int) -> int:
     return best
 
 
+def screen_size() -> tuple[int, int]:
+    """The primary desktop size in pixels."""
+    return (u32.GetSystemMetrics(0), u32.GetSystemMetrics(1))
+
+
 def client_size(pid: int, fallback=(1920, 1080)) -> tuple[int, int]:
     """The game's client area in pixels, or the fallback.
 
