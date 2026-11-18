@@ -193,6 +193,19 @@ class Proc:
             return ""
         return text.split("\x00", 1)[0].strip()
 
+    def astr(self, addr: int, chars: int = 64) -> str:
+        """A narrow (UTF-8) C string: stops at the first NUL, rejects control junk.
+
+        Used for `CUtlString`, whose characters live behind a pointer rather than
+        inline. A wrong address reads as bytes that decode into box-drawing
+        garbage, so anything that is not printable comes back empty instead of
+        drawing nonsense on the overlay."""
+        raw = self.read(addr, chars)
+        if not raw:
+            return ""
+        text = raw.split(b"\x00", 1)[0].decode("utf-8", "replace").strip()
+        return text if text and text.isprintable() else ""
+
     def vec3(self, addr: int, default=(0.0, 0.0, 0.0)):
         raw = self.read(addr, 12)
         return struct.unpack("<3f", raw) if raw else default
