@@ -390,6 +390,100 @@ def run_gate(game: Game, cfg: Config, seconds: float = 20.0):
     return 0
 
 
+def run_aim(game: Game, cfg: Config, seconds: float = 15.0):
+    """The aim's own decision, sampled live, without touching the mouse.
+
+    "It will not lock" is finally a question about `pick()`: given this frame,
+    this fov and this gate, did it take anybody. So this runs the same pick the
+    aim runs and prints the nearest body beside it, because the ways it refuses
+    are different bugs:
+
+        held False   the bind is not down, so the aim was never trying
+        px > fov     the crosshair was not on him - the fov is a pixel radius
+        gate 0       the gate refused him; run --gate for the reason
+        no rows      nothing was in the entity list at all
+
+    Nothing here moves the mouse, so it can run while you play.
+    """
+    me, team = game.local_player()
+    if not me:
+        print("aim: no local player - join a round first")
+        return 2
+    w, h = client_size(game.p.pid)
+    cx, cy = w * 0.5, h * 0.5
+    probe = Aim(game, cfg)
+    print(f"local pawn 0x{me:X} team {team}  frame {w}x{h}  aim.on {cfg.aim_on}  "
+          f"aim.vis {cfg.aim_vis}  fov {cfg.aim_fov_px:.0f} px  "
+          f"bone {cfg.aim_bone}")
+    print(f"sampling {seconds:.0f}s. hold the aim key, then move the crosshair "
+          f"onto a body.\n")
+    print(f"{'t':<6}{'hp':<6}{'held':<7}{'bodies':<8}{'near':<6}{'px':<7}"
+          f"{'gate':<6}{'why':<12}{'picked':<8}px")
+
+    t0 = time.monotonic()
+    last = 0.0
+    held_any = False
+    picked_any = False
+    while time.monotonic() - t0 < seconds:
+        cam = game.camera(me, 0.0)
+        if cam is None:
+            time.sleep(0.05)
+            continue
+        view = game.view_camera() or cam
+        gate = bool(cfg.aim_vis)
+        ents = game.snapshot(team, me, include_team=False,
+                            need_spotted=gate)[0]
+        if gate:
+            game.apply_vision(ents, view, w, h, hold=0.0)
+        probe._gate = gate
+        held = bool(cfg.bind_down())
+        held_any = held_any or held
+        best, px = probe.pick(ents, view[0], view[1], w, h, cfg.aim_fov_px)
+        picked_any = picked_any or best is not None
+        hp = game.p.i32(me + game.off.m_iHealth)
+
+        near, near_d = None, float("inf")
+        for e in ents:
+            p = game.world_to_screen(view[0], view[1],
+                                     aim_point_for(e, cfg.aim_bone), w, h)
+            if p is None:
+                continue
+            d = math.dist(p, (cx, cy))
+            if d < near_d:
+                near, near_d = e, d
+
+        now = time.monotonic() - t0
+        if now - last < 0.25:
+            time.sleep(0.02)
+            continue
+        last = now
+        if near is None:
+            print(f"{now:<6.1f}{hp:<6}{str(held):<7}{len(ents):<8}"
+                  f"{'-':<6}{'-':<7}{'-':<6}{'nothing projects':<12}")
+        else:
+            spot = near.spotted
+            why = getattr(near, "why", "?")
+            print(f"{now:<6.1f}{hp:<6}{str(held):<7}{len(ents):<8}"
+                  f"{near.index:<6}{near_d:<7.0f}{spot:<6}{why:<12}"
+                  f"{(best.index if best else '-'):<8}"
+                  f"{(f'{px:.0f}' if best else '-')}")
+        time.sleep(0.02)
+
+    print()
+    if not held_any:
+        print(f"the bind never read as down. aim.bind is "
+              f"{cfg.aim_bind}: that is the button the overlay listens for, and "
+              f"nothing else fires the aim.")
+    elif not picked_any:
+        print("the bind was down and nothing was ever picked: the crosshair "
+              "never came within the fov of a body that projects on screen.")
+    else:
+        print("the bind was down and bodies were picked: if the mouse still did "
+              "not move, the problem is after the pick - smooth, settle_px, or "
+              "focus.")
+    return 0
+
+
 def run_doctor(game: Game, cfg: Config):
     """One pass over every stage the aim depends on, live, with a verdict.
 
@@ -1634,6 +1728,7 @@ MODES = {
     "--doctor": "every stage the aim needs, live, with a verdict",
     "--hunt": "find the spotted flag on this build by watching it change",
     "--gate": "per body: why the gate refused a man you can see",
+    "--aim": "the aim's own pick, live, without moving the mouse",
     "--version": "print the version and exit",
     "--help": "this list",
 }
@@ -1669,7 +1764,8 @@ def main(argv):
         print(usage())
         return 0
     unknown = [a for a in argv if a.startswith("-") and a not in MODES
-               and not a.startswith("--hunt=") and not a.startswith("--gate=")]
+               and not a.startswith("--hunt=") and not a.startswith("--gate=")
+               and not a.startswith("--aim=")]
     if unknown:
         print(f"{BRAND}: unknown option {unknown[0]}")
         print()
@@ -1716,6 +1812,8 @@ def main(argv):
             return run_hunt(game, mode_seconds(argv, "--hunt", 60.0))
         if any(a == "--gate" or a.startswith("--gate=") for a in argv):
             return run_gate(game, cfg, mode_seconds(argv, "--gate", 20.0))
+        if any(a == "--aim" or a.startswith("--aim=") for a in argv):
+            return run_aim(game, cfg, mode_seconds(argv, "--aim", 15.0))
         return run_overlay(cfg, game)
     finally:
         proc.close()

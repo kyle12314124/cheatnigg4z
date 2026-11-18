@@ -76,7 +76,7 @@ class Entity:
     __slots__ = ("index", "pawn", "health", "team", "life", "origin", "head",
                  "bones", "dormant", "friendly", "known_team", "by_class",
                  "armour", "spotted", "mask", "weapon", "eye", "eye_ang",
-                 "name",
+                 "name", "why",
                  "dist", "last_seen")
 
     def __init__(self, index: int, pawn: int):
@@ -94,6 +94,7 @@ class Entity:
         self.by_class = False
         self.armour = -1
         self.spotted = -1          # -1: nobody asked, or the read is untrusted
+        self.why = ""              # what decided `spotted`; see apply_vision
         self.mask = (0, 0)         # m_bSpottedByMask, both words
         self.weapon = ""
         self.eye = None

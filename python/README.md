@@ -57,6 +57,7 @@ python plate.py --spotted   the visibility read: learns which mask bit is you
 python plate.py --doctor    every stage the aim needs, live, with a verdict
 python plate.py --hunt      find the spotted flag on this build by watching it change
 python plate.py --gate      per body: why the gate refused a man you can see
+python plate.py --aim       the aim's own pick, live, without moving the mouse
 ```
 
 `--selftest` is the first thing to run after installing Python. 94 checks, no
@@ -502,6 +503,25 @@ raw 11  aim idx 20 px 12.4  aimable 5  dx +4,-1  dpp 0.0220  drops [dead x1]
     lock": the aim takes a target within `aim.fov_px` of the crosshair, which is
     110 px by default, not anywhere on the 1366-wide screen. A box at the edge of
     the screen is 400 px away and will not be taken until the crosshair moves.
+
+    ### `--aim`: what `pick()` decided, per quarter second
+
+    `python plate.py --aim` runs the aim's own selection and prints it — no mouse
+    movement, so it is safe while playing:
+
+    ```
+    t     hp    held   bodies  near  px     gate  why         picked  px
+    0.2   0     False  4       331   524    1     on screen   -       -
+    1.3   100   True   4       331   38     1     on screen   331     38
+    ```
+
+    `near` / `px` is the closest body to the crosshair and how far it is. `picked`
+    is what the aim actually took. `held` is whether the bind read as down at all,
+    which is the first thing to check and the cheapest to miss: with `aim.bind 6`
+    the button has to be the one Windows calls mouse5. Three failures, three
+    shapes — `held False` (the aim was never trying), `px` over the fov (the
+    crosshair was not on him), `gate 0` (the gate refused him; `--gate` has the
+    reason), and no rows at all (nothing in the entity list).
 
     ### Where the map trace stands
 
