@@ -231,7 +231,9 @@ class Aim:
             # the gate actually uses: once apply_vision has run, `spotted` is our
             # answer, not the engine's, so it must not be fed back as evidence.
             self._learn_mask(ents, view, w, h)
-            self.g.apply_vision(ents, view, w, h)
+            # hold=0.0: the aim gets today's frame, not a tail. A body that has
+            # left the screen is not a target, however recently it was one.
+            self.g.apply_vision(ents, view, w, h, hold=0.0)
         self.seen_n = sum(1 for e in ents if e.spotted == 1) if self._gate else -1
         self.unknown_n = sum(1 for e in ents if e.spotted < 0) if self._gate else -1
 

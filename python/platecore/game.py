@@ -103,6 +103,26 @@ class Entity:
         self.last_seen = 0.0
 
 
+SPOT_MIN_SAMPLES = 150   # in-frame samples before the engine may answer alone
+SPOT_MIN_RATE = 3        # numerator of 1/3; hit * 3 >= samples
+
+
+def spot_dense(mask_slot: int, bit_in: int, bit_hit: int) -> bool:
+    """Is the learned spotted bit common enough to be believed on its own?
+
+    Our own bit of `m_bSpottedByMask` can only be set for a body inside our
+    frustum, so counting how often it is set while a body is on screen measures
+    how much the engine is actually telling us. Measured on the 2026-11-18
+    client that rate is about 0.003 - bits 1 and 2 were set nineteen times
+    across 80 s of sweeps. A bit like that is real evidence and useless as a
+    gate: believe it alone and the aim refuses the enemy standing in the open,
+    which is the exact failure the frame fallback exists to prevent. So the
+    engine only decides alone once it has proved it keeps up.
+    """
+    return (mask_slot >= 0 and bit_in >= SPOT_MIN_SAMPLES
+            and bit_hit * SPOT_MIN_RATE >= bit_in)
+
+
 class Game:
     def __init__(self, proc: Proc, off: Offsets):
         self.p = proc
@@ -144,6 +164,11 @@ class Game:
         self.spot_seen: dict[int, float] = {}
         self.spot_hold = 1.2
         self.spot_engine = 0         # bodies the engine itself called spotted
+        # How often our own mask bit is set *while we are looking at the body*.
+        # A bit that lights up for one body in a hundred is telling us something
+        # real but it cannot decide a trigger pull; see engine_dense().
+        self.bit_in = 0              # body on screen, mask readable
+        self.bit_hit = 0             # ... and our bit was set
 
     # -- anchors ----------------------------------------------------------
 
@@ -486,7 +511,12 @@ class Game:
             self._slot_n = 0
             self._slot_votes = {leader: score}
 
-    def apply_vision(self, ents, cam, w: int, h: int) -> None:
+    def engine_dense(self) -> bool:
+        """Has our spotted bit proved it keeps up? See `spot_dense`."""
+        return spot_dense(self.mask_slot, self.bit_in, self.bit_hit)
+
+    def apply_vision(self, ents, cam, w: int, h: int,
+                     hold: float | None = None) -> None:
         """Set `spotted` from evidence that is actually there.
 
         The engine's `bSpotted` / `m_bSpottedByMask` is the real answer to "can
@@ -494,19 +524,23 @@ class Game:
         can read cleanly and still be somebody else's field, and the symptom is
         vicious - every body reads 0 forever, so `only when spotted` silently
         becomes an aimbot that never fires. So the engine flag is only trusted
-        when it is *our* learned bit, and our own frame is the fallback: a body
-        inside the screen is spotted, and stays spotted for `spot_hold` seconds
-        after it leaves, the way the radar keeps it painted.
+        when it is *our* learned bit *and* it is dense enough to keep up
+        (see `engine_dense`), and our own frame is the fallback: a body inside
+        the screen is spotted, and stays spotted for `hold` seconds after it
+        leaves, the way the radar keeps it painted.
+
+        `hold` is the caller's answer to "does a body that just left the screen
+        still count". ESP wants the tail - it keeps the box painted while the
+        body steps behind cover. The aim must not: a 1.2 s tail means it can
+        fire at a body that is already behind the player, which is worse than
+        refusing him. So the aim passes 0.0 and gets today's frame, exactly.
 
         Never refuses a body that is on screen, which is the property that made
         the pure-flag gate useless when the flag went quiet.
         """
         now = time.monotonic()
-        # Once our own mask bit is learned the engine is telling us something
-        # real about *us*, walls included, so it decides alone. Until then - and
-        # on a build where the field never updates, which is how this one
-        # behaved - the frame fallback keeps the gate from refusing everybody.
-        strict = self.mask_slot >= 0
+        tail = self.spot_hold if hold is None else hold
+        strict = spot_dense(self.mask_slot, self.bit_in, self.bit_hit)
         for e in ents:
             inside = False
             if cam is not None:
@@ -517,9 +551,18 @@ class Game:
                     if len(self.spot_seen) > 256:
                         self.spot_seen.clear()
                     self.spot_seen[e.pawn] = now
+            # Measure the engine bit against our own eyes whenever we have both:
+            # this is what decides whether it may ever answer alone.
+            raw = getattr(e, "mask", (0, 0))
+            if inside and self.mask_slot >= 0 and (raw[0] or raw[1]):
+                word = raw[1] if self.mask_slot >= 32 else raw[0]
+                self.bit_in += 1
+                if word & (1 << (self.mask_slot % 32)):
+                    self.bit_hit += 1
             if strict and e.spotted in (0, 1):
-                # Our own mask bit, so this is "can *we* see him" - believe it
-                # even when it says no.
+                # Our own bit, and it has proved it keeps up, so this is
+                # "can *we* see him" - walls included. Believe it even when it
+                # says no.
                 self.spot_engine += 1 if e.spotted == 1 else 0
                 continue
             if e.dormant:
@@ -531,7 +574,7 @@ class Game:
                 continue
             with self.lock:
                 seen = self.spot_seen.get(e.pawn, 0.0)
-            e.spotted = 1 if (inside or now - seen <= self.spot_hold) else 0
+            e.spotted = 1 if (inside or now - seen <= tail) else 0
 
     def local_slot(self) -> int:
         """Which mask bit is us, or -1 until it is learned. See `vote_slot`."""

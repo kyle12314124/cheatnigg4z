@@ -235,6 +235,24 @@ def find_game_window(pid: int) -> int:
     return best
 
 
+def client_size(pid: int, fallback=(1920, 1080)) -> tuple[int, int]:
+    """The game's client area in pixels, or the fallback.
+
+    The overlay draws at whatever size its own window is, so a diagnostic that
+    hard-codes 1920x1080 answers a question nobody asked: at 2560x1440 a body
+    twenty pixels past the right edge of a 1080p frame is still on screen.
+    """
+    hwnd = find_game_window(pid)
+    if hwnd:
+        rect = wt.RECT()
+        if u32.GetClientRect(hwnd, ctypes.byref(rect)):
+            w = rect.right - rect.left
+            h = rect.bottom - rect.top
+            if w > 320 and h > 240:
+                return w, h
+    return fallback
+
+
 def focus_window(hwnd: int) -> bool:
     """Give the game focus back. SwitchToThisWindow works from a background
     process, which SetForegroundWindow on its own does not."""

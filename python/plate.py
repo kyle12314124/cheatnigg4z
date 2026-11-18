@@ -49,7 +49,8 @@ from platecore.mathx import (CHUNK_COUNT, PITCH_CANDIDATES, angles_to,
                              plausible, project, project_matrix, project_tans,
                              tans_from_matrix)
 from platecore.offsets import Offsets
-from platecore.proc import Proc, find_game_window, focus_window, key_down
+from platecore.proc import (Proc, client_size, find_game_window, focus_window,
+                            key_down)
 from platecore.ui import (BRAND, VK_ESC, VK_F1, VK_F2, VK_X, Menu, Overlay,
                           key_name)
 
@@ -862,6 +863,8 @@ def run_selftest() -> int:
         mask_slot = -1
         spot_hold = 1.2
         spot_engine = 0
+        bit_in = 0
+        bit_hit = 0
         lock = threading.RLock()
 
         def __init__(self):
@@ -892,16 +895,41 @@ def run_selftest() -> int:
     Game.apply_vision(stub, [hidden], None, 100, 100)
     check(hidden.spotted == 1,
           "a body that just left the frame stays spotted for the hold", "")
-    # Once the mask bit is learned the engine decides alone, occlusion and all.
+    # The aim asks for no tail at all: a body that left the screen is not a
+    # target, however recently it was one.
+    hold_body = _VisBody(7, (0.0, 0.0, -1.0))
+    stub.spot_seen[7] = time.monotonic() - 0.5
+    Game.apply_vision(stub, [hold_body], None, 100, 100, hold=0.0)
+    check(hold_body.spotted == 0,
+          "with hold=0 a body that left the frame is refused at once", "")
+    # Once the mask bit is learned *and* it keeps up, the engine decides alone,
+    # occlusion and all.
     stub.mask_slot = 7
+    stub.bit_in, stub.bit_hit = 300, 250
     walled = _VisBody(4, (0.0, 0.0, 0.0), spotted=0)
     clear = _VisBody(5, (0.0, 0.0, 0.0), spotted=1)
     Game.apply_vision(stub, [walled, clear],
                       ((0.0, 0.0, 0.0), (0.0, 0.0)), 100, 100)
     check(walled.spotted == 0,
-          "a learned bit refuses a body the engine calls hidden", "")
+          "a dense learned bit refuses a body the engine calls hidden", "")
     check(clear.spotted == 1,
-          "a learned bit keeps the body the engine calls visible", "")
+          "a dense learned bit keeps the body the engine calls visible", "")
+    # ... and a bit that does not keep up never gets that power, however many
+    # votes it won: measuring it on this client gives about 0.3%, and believing
+    # it alone would refuse the enemy standing in the open.
+    stub.bit_in, stub.bit_hit = 300, 1
+    sparse_hidden = _VisBody(8, (0.0, 0.0, 0.0), spotted=0)
+    Game.apply_vision(stub, [sparse_hidden],
+                      ((0.0, 0.0, 0.0), (0.0, 0.0)), 100, 100)
+    check(sparse_hidden.spotted == 1,
+          "a sparse learned bit is ignored: the frame still decides", "0.3%")
+    stub.bit_in, stub.bit_hit = 20, 20
+    stub.spot_seen.clear()
+    few = _VisBody(9, (0.0, 0.0, 0.0), spotted=0)
+    Game.apply_vision(stub, [few], ((0.0, 0.0, 0.0), (0.0, 0.0)), 100, 100)
+    check(few.spotted == 1,
+          "a bit proved on too few samples is not trusted either", "20 < 150")
+    stub.bit_in, stub.bit_hit = 0, 0
     # And the mask decides when it can be keyed for us: our own bit at index 10
     # with only bit 9 set is somebody else.
     class _MaskProc:
@@ -1127,12 +1155,13 @@ def run_spotted(game: Game):
         g = game
 
     learner = _Learner()
+    gw, gh = client_size(game.p.pid)
     for _ in range(15):
         view = game.view_camera()
         if view:
             ents = game.snapshot(team, me, include_team=True,
                                  need_spotted=True)[0]
-            Aim._learn_mask(learner, ents, view, 1920, 1080)
+            Aim._learn_mask(learner, ents, view, gw, gh)
         time.sleep(0.2)
     mine = game.mask_slot
     votes = game._slot_votes or {}
@@ -1153,8 +1182,10 @@ def run_spotted(game: Game):
     view = game.view_camera()
     ents = game.snapshot(team, me, include_team=True, need_spotted=True)[0]
     engine_vals = {e.pawn: e.spotted for e in ents}
+    gw, gh = client_size(game.p.pid)
+    print(f"frame {gw}x{gh} (the game's client area), holder = esp")
     if view:
-        game.apply_vision(ents, view, 1920, 1080)
+        game.apply_vision(ents, view, gw, gh)
     live = 0
     for e in ents:
         w0, w1 = getattr(e, "mask", (0, 0))
@@ -1174,7 +1205,16 @@ def run_spotted(game: Game):
         print("gate refuses everything: no body is inside the frame - "
               "look at an enemy, or the frame is not reaching us at all")
     if usable:
+        rate = (game.bit_hit / game.bit_in) if game.bit_in else 0.0
         print(f"engine spotted {game.spot_engine} time(s) on our bit")
+        print(f"our bit set on {game.bit_hit} of {game.bit_in} on-screen "
+              f"samples = {rate:.1%}   (needs 150 samples and 33% "
+              f"to decide alone)")
+        if game.engine_dense():
+            print("the bit keeps up - the engine decides, walls included")
+        else:
+            print("the bit is too sparse to decide - the gate is using our "
+                  "own frame, so a body you can see is always aimable")
     else:
         print("engine flagged nothing on a learned bit - the gate is using "
               "our own frame, so a body you can see is always aimable")
