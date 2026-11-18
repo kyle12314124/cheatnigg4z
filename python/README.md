@@ -150,26 +150,45 @@ Two things exist because they were the failure mode:
 - **Body acceptance is decoupled from our own class.** While spectating, our pawn
   is a different class; matching it dropped every player in the match.
 
-## Optional offsets
+## Offsets: build 14198, confirmed twice
 
-`offsets.cfg` ships with a block of fields set to `0`. A `0` means the feature
-that needs it switches itself off — no wrong bar, no invented name:
+`offsets.cfg` is built from two independent dumps of the same client — an ExitScam
+schema dump and an a2x offsets dump, both of build 14198. They agree field for
+field, so every anchor and every struct field is a value two tools found rather
+than one tool's guess. `--anchors` prints the winners.
+
+Anchors carry every build's values, newest first, and each is re-validated against
+the live process on first use — a stale entry is skipped, not trusted:
 
 ```
-m_ArmorValue 0
-m_bHasHelmet 0
-m_bIsScoped 0
-m_flFlashDuration 0
-m_pWeaponServices 0
-m_hActiveWeapon 0
-m_iItemDefinitionIndex 0
-m_flC4Blow 0
-...
+dwEntityList 270C680   dwLocalPlayerPawn 2557538   dwViewMatrix 255CE50
+dwGameRules  2556E78   dwPlantedC4       24BD9E8   dwGlobalVars 2223AD0
 ```
 
-Fill them from a dump of your own build (`--anchors` lists what is still unset)
-and armour, gear flags, weapon names and the bomb timer light up without touching
-a line of code.
+The block that used to ship as `0` is filled — armour, gear flags, the weapon
+chain, movement, the bomb timer — so `--anchors` reports no dark features. The
+three keys still at `0` are deliberate and commented in the file:
+
+```
+m_pClippingWeapon   gone from the schema; the active-handle chain is the only
+                    weapon read left
+m_iPawnHealth       the controller's HUD mirror disagreed with the pawn's own
+                    m_iHealth on 5 of 17 alive bodies
+m_iTeamNumCtrl      controllers inherit m_iTeamNum from C_BaseEntity at 3E7
+```
+
+Two fields needed code, not a number, and both failed in a way that looked exactly
+like an offset nobody had filled in:
+
+- **Weapon name.** `m_AttributeManager` holds a `C_AttributeContainer` *inline*,
+  not a pointer to one. The reader dereferenced it and pulled the item id out of
+  whatever the container's first eight bytes pointed at. The chain is
+  `ent + AttributeManager + Item + iItemDefinitionIndex` — no dereference anywhere.
+- **Player name.** `m_sSanitizedPlayerName` is a `CUtlString`: the characters sit
+  behind the field's first qword. Reading it inline as UTF-16 returned
+  box-drawing garbage that still passed a printable check, so names "worked" and
+  were unreadable. The reader follows the pointer, with the old inline wide read
+  kept as the fallback.
 
 ## How the overlay works
 
