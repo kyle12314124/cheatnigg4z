@@ -55,6 +55,7 @@ python plate.py --why       every candidate with the reason it was dropped
 python plate.py --dump      every non-null slot, nothing filtered
 python plate.py --spotted   the visibility read: learns which mask bit is you
 python plate.py --doctor    every stage the aim needs, live, with a verdict
+python plate.py --hunt      find the spotted flag on this build by watching it change
 ```
 
 `--selftest` is the first thing to run after installing Python. 94 checks, no
@@ -454,6 +455,20 @@ raw 11  aim idx 20 px 12.4  aimable 5  dx +4,-1  dpp 0.0220  drops [dead x1]
     `--spotted` also reads the game's real client area instead of assuming
     1920x1080. At 1366x768 a body at x=1500 is off screen, and a hard-coded frame
     would have called it visible.
+
+    ### `--hunt`: finding it again after a patch
+
+    `python plate.py --hunt` watches the object every body keeps at
+    `m_entitySpottedState`, byte by byte, while bodies go in and out of your view.
+    For each offset it counts how often the byte holds 1 with the body on screen
+    against how often it holds 1 with the body elsewhere, and ranks by the
+    difference. A real per-player flag scores near 1.0; a team-wide flag scores
+    near 0 with a lot of out-of-frame hits; noise scores near 0 with plenty of
+    both.
+
+    If a winner shows up it prints the two lines to put in `offsets.cfg`. On the
+    2026-11-18 client there is no winner - which is the measurement, not a
+    failure of the scan - and the gate stays on your own frame.
 
     ### Where the map trace stands
 

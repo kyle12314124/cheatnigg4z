@@ -186,6 +186,96 @@ def run_scan(game: Game):
     return 0
 
 
+def run_hunt(game: Game, seconds: float = 60.0):
+    """Find where this build keeps "can we see him", by watching it change.
+
+    The offset from the schema dump is not the whole story: the field is dead on
+    some builds and sparse on others, and the only thing that survives a patch is
+    the *shape* of the answer - a flag that is set on a body inside our frame and
+    clear on a body outside it, with a pair of words next to it. So watch the
+    object a body keeps at `m_entitySpottedState`, byte by byte, while bodies go
+    in and out of the frame, and rank every offset by that difference.
+    """
+    import array
+    import struct
+
+    SIZE = 0x100
+    me, team = game.local_player()
+    if not me:
+        print("hunt: no local player - join a round first")
+        return 2
+    w, h = client_size(game.p.pid)
+    base = game.off.get("m_entitySpottedState")
+    print(f"local pawn 0x{me:X} team {team}  frame {w}x{h}  "
+          f"object at pawn+0x{base:X}")
+    if not team:
+        print("hunt: you are not on a team yet (menu or spectator) - the scan "
+              "needs a round")
+        return 2
+    print(f"watching {seconds:.0f}s. look at enemies, then look away.\n")
+
+    # offset -> [ones_inside, inside, ones_outside, outside]
+    stats = [[0, 0, 0, 0] for _ in range(SIZE)]
+    sweeps = 0
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < seconds:
+        cam = game.camera(me, 0.0)
+        if cam is None:
+            time.sleep(0.05)
+            continue
+        ents = game.snapshot(team, me, include_team=False,
+                             need_spotted=True)[0]
+        sweeps += 1
+        for e in ents:
+            p = game.world_to_screen(cam[0], cam[1], e.head, w, h)
+            inside = bool(p) and 0 <= p[0] <= w and 0 <= p[1] <= h
+            blob = game.p.read(e.pawn + base, SIZE)
+            if not blob:
+                continue
+            for i in range(SIZE):
+                row = stats[i]
+                if inside:
+                    row[1] += 1
+                    if blob[i] == 1:
+                        row[0] += 1
+                else:
+                    row[3] += 1
+                    if blob[i] == 1:
+                        row[2] += 1
+        time.sleep(0.03)
+
+    rows = []
+    for i in range(SIZE):
+        on, inn, out1, outn = stats[i]
+        if inn < 20 or outn < 20:
+            continue
+        rows.append(((on / inn) - (out1 / outn), i, on, inn, out1, outn))
+    rows.sort(reverse=True)
+    print(f"{sweeps} sweeps\n"
+          f"{'off':<8}{'set/on-screen':<16}{'on':<7}{'set/off':<10}{'off':<7}"
+          f"{'score':<8}verdict")
+    for score, i, on, inn, out1, outn in rows[:12]:
+        verdict = ("OURS - set only when we can see him" if score > 0.4
+                   else "team vision" if score < -0.1 else "")
+        print(f"+0x{i:03X}  {on:<16}{inn:<7}{out1:<10}{outn:<7}"
+              f"{score:<8.3f}{verdict}")
+
+    best = [r for r in rows if r[0] > 0.4 and r[2] >= 30]
+    print()
+    if not best:
+        print("no offset separates 'we see him' from 'we do not' on this build.")
+        print("the gate stays on our own frame, which is what it is doing now.")
+        return 0
+    score, off, on, inn, out1, outn = best[0]
+    blob_off = off
+    print(f"this build answers at pawn+0x{base + blob_off:X} "
+          f"({on}/{inn} on screen, {out1}/{outn} off).")
+    print(f"put this in offsets.cfg to use it:\n")
+    print(f"    spotted_bSpotted=0x{blob_off:X}")
+    print(f"    spotted_bSpottedByMask=0x{blob_off + 4:X}")
+    return 0
+
+
 def run_doctor(game: Game, cfg: Config):
     """One pass over every stage the aim depends on, live, with a verdict.
 
@@ -1383,6 +1473,7 @@ MODES = {
     "--dump": "every non-null slot, nothing filtered",
     "--spotted": "the visibility read, and which mask bit is you",
     "--doctor": "every stage the aim needs, live, with a verdict",
+    "--hunt": "find the spotted flag on this build by watching it change",
     "--version": "print the version and exit",
     "--help": "this list",
 }
@@ -1406,7 +1497,8 @@ def main(argv):
     if "--help" in argv or "-h" in argv or "/?" in argv:
         print(usage())
         return 0
-    unknown = [a for a in argv if a.startswith("-") and a not in MODES]
+    unknown = [a for a in argv if a.startswith("-") and a not in MODES
+               and not a.startswith("--hunt=")]
     if unknown:
         print(f"{BRAND}: unknown option {unknown[0]}")
         print()
@@ -1449,6 +1541,15 @@ def main(argv):
             return run_spotted(game)
         if "--doctor" in argv:
             return run_doctor(game, cfg)
+        if any(a == "--hunt" or a.startswith("--hunt=") for a in argv):
+            secs = 60.0
+            for other in argv:
+                if other.startswith("--hunt="):
+                    try:
+                        secs = float(other.split("=", 1)[1])
+                    except ValueError:
+                        pass
+            return run_hunt(game, secs)
         return run_overlay(cfg, game)
     finally:
         proc.close()
