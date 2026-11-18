@@ -152,7 +152,7 @@ class Renderer:
         if need_vis:
             # One decision, shared with the aim: engine bit when it is ours,
             # our own frame when it is not. See Game.apply_vision.
-            g.apply_vision(ents, cam, w, h)
+            g.apply_vision(ents, cam, w, h, me=me)
 
         for e in ents:
             live.add(e.pawn)

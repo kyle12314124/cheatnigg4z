@@ -290,6 +290,28 @@ Yaw is left-handed: the right vector is `(sin yaw, -cos yaw)`, so turning right
 downward and `dy` positive is downward too. If a build ever reports the opposite
 handedness, `aim.flip_yaw 1` / `aim.flip_pitch 1` flips it without touching code.
 
+### Dead, spectating, and the round boundary
+
+Two refusals are not about visibility, and both look exactly like the gate being
+broken:
+
+- **Dead.** `tick` returns before picking while `m_iHealth <= 0`, so nothing
+  locks while you are spectating, however clearly you can see the enemy. The
+  corpse keeps an eye position and an eye angle, so without that guard the solver
+  would drag the mouse around while a teammate plays.
+- **Dormant, but only while alive.** `e.dormant` means the server stopped
+  updating the body because it left *our* PVS. While we are dead the camera is the
+  spectator camera — somebody else's eyes — so dormancy says nothing about what is
+  on screen. It used to refuse anyway, which meant that watching an enemy die
+  showed his box with no lock, and the lock came back the moment you respawned or
+  the round restarted. It is now refused only while we are alive, where it is a
+  real fact about our own view.
+
+Toggling **only when spotted** now also clears what the last run measured — the
+density and specificity counters, the learned mask slot, the frame history. Those
+numbers described the previous setting, and a mask slot learned while the gate was
+off may have been taught by somebody else's bit.
+
 Three things keep the lock stable:
 
 - **One correction per game frame.** The eye angle only changes after the game

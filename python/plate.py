@@ -342,7 +342,7 @@ def run_gate(game: Game, cfg: Config, seconds: float = 20.0):
         # whether the engine is even talking is lost.
         engine = {e.pawn: e.spotted for e in ents}
         view = game.view_camera() or cam
-        game.apply_vision(ents, cam, w, h, hold=0.0)
+        game.apply_vision(ents, cam, w, h, hold=0.0, me=me)
         now = time.monotonic() - t0
         if now - last < 0.5:
             time.sleep(0.02)
@@ -425,6 +425,7 @@ def run_aim(game: Game, cfg: Config, seconds: float = 15.0):
     last = 0.0
     held_any = False
     picked_any = False
+    dead_any = False
     while time.monotonic() - t0 < seconds:
         cam = game.camera(me, 0.0)
         if cam is None:
@@ -435,13 +436,14 @@ def run_aim(game: Game, cfg: Config, seconds: float = 15.0):
         ents = game.snapshot(team, me, include_team=False,
                             need_spotted=gate)[0]
         if gate:
-            game.apply_vision(ents, view, w, h, hold=0.0)
+            game.apply_vision(ents, view, w, h, hold=0.0, me=me)
         probe._gate = gate
         held = bool(cfg.bind_down())
         held_any = held_any or held
         best, px = probe.pick(ents, view[0], view[1], w, h, cfg.aim_fov_px)
         picked_any = picked_any or best is not None
         hp = game.p.i32(me + game.off.m_iHealth)
+        dead_any = dead_any or hp <= 0
 
         near, near_d = None, float("inf")
         for e in ents:
@@ -471,6 +473,11 @@ def run_aim(game: Game, cfg: Config, seconds: float = 15.0):
         time.sleep(0.02)
 
     print()
+    if dead_any:
+        print("you were dead for part of this run. The aim does not run while "
+              "dead, and 'on screen' is then the spectator camera, so a body you "
+              "can watch die is not a target by design. A lock that comes back "
+              "the moment you respawn is this, not the gate.")
     if not held_any:
         print(f"the bind never read as down. aim.bind is "
               f"{cfg.aim_bind}: that is the button the overlay listens for, and "
@@ -585,7 +592,8 @@ def run_doctor(game: Game, cfg: Config):
 
     need_vis = cfg.aim_vis or (cfg.trigger_on and cfg.trigger_vis)
     if need_vis and view:
-        game.apply_vision(ents, view, cfg.screen_w, cfg.screen_h, hold=0.0)
+        game.apply_vision(ents, view, cfg.screen_w, cfg.screen_h, hold=0.0,
+                          me=me)
         inside = sum(1 for e in ents if e.spotted == 1)
         mode = "engine bit" if game.engine_dense() else "our own frame"
         rate = (game.bit_hit / game.bit_in) if game.bit_in else 0.0
@@ -1211,6 +1219,16 @@ def run_selftest() -> int:
         bad.append(f"source will not parse: {exc}")
     check(not bad, "every internal call matches its def", "; ".join(bad) or "")
 
+    # The demo stands in for the game in --demo, so it has to accept everything
+    # the real gate accepts. A parameter added to one and not the other is a
+    # crash that only shows up in the demo, which is the one mode nobody runs
+    # before shipping.
+    import inspect
+    real = list(inspect.signature(Game.apply_vision).parameters)
+    demo = list(inspect.signature(DemoGame.apply_vision).parameters)
+    check(real == demo, "the demo accepts the same arguments as the real gate",
+          ", ".join(real))
+
     # every module in the package imports and every entity attribute the
     # renderer touches exists
     try:
@@ -1328,8 +1346,10 @@ def run_selftest() -> int:
         bit_out_hit = 0
         lock = threading.RLock()
 
-        def __init__(self):
+        def __init__(self, hp=100):
             self.spot_seen = {}
+            self.p = type("P", (), {"i32": lambda _s, _a: hp})()
+            self.off = type("O", (), {"m_iHealth": 0x34C})()
 
         def world_to_screen(self, eye, ang, point, w, h):
             return (10.0, 10.0) if point[2] >= 0.0 else None
@@ -1433,6 +1453,24 @@ def run_selftest() -> int:
           "the reason names the engine when the engine decides", "engine bit")
     stub.bit_in, stub.bit_hit = 0, 0
     stub.bit_out, stub.bit_out_hit = 0, 0
+    # Dormant is a fact about *our* PVS, so it only means something while we are
+    # alive. Dead, the camera is the spectator camera and the frame is somebody
+    # else's eyes: refusing on dormancy there refuses the enemy you are watching,
+    # which reads as "it will not lock even though I can see them" until the
+    # round restarts.
+    spectating = _VisStub(hp=0)
+    watched = _VisBody(41, (0.0, 0.0, 0.0), dormant=True)
+    Game.apply_vision(spectating, [watched],
+                      ((0.0, 0.0, 0.0), (0.0, 0.0)), 100, 100, me=0x1000)
+    check(watched.spotted == 1,
+          "while dead the frame decides, not our PVS", "spectating")
+    alive_stub = _VisStub(hp=100)
+    walled = _VisBody(42, (0.0, 0.0, 0.0), dormant=True)
+    Game.apply_vision(alive_stub, [walled],
+                      ((0.0, 0.0, 0.0), (0.0, 0.0)), 100, 100, me=0x1000)
+    check(walled.spotted == 0,
+          "while alive a dormant body is still refused", "PVS")
+    # They add nothing else to the story.
     stub.bit_in, stub.bit_hit = 0, 0
     # And the mask decides when it can be keyed for us: our own bit at index 10
     # with only bit 9 set is somebody else.
@@ -1494,6 +1532,19 @@ def run_selftest() -> int:
         probe.vote_slot(9, -1)       # set where we are not
     check(probe.mask_slot == 4,
           "the mask bit is learned from what is inside our frustum", "slot 4")
+    # Turning the gate off and on again must not inherit the previous run: the
+    # density and specificity numbers were measured under the other setting, and
+    # a mask slot learned then may have been taught by somebody else's eyes.
+    reset_stub = _VisStub()
+    reset_stub.bit_in, reset_stub.bit_hit = 500, 400
+    reset_stub.bit_out, reset_stub.bit_out_hit = 200, 1
+    reset_stub.mask_slot = 7
+    reset_stub._slot_votes, reset_stub._slot_n = {7: 9}, 30
+    reset_stub.spot_seen[5] = 1.0
+    reset_stub.vision_reset()
+    check(reset_stub.bit_in == 0 and reset_stub.mask_slot == -1
+          and not reset_stub.spot_seen,
+          "toggling the gate clears what the last run taught it", "reset")
 
     # The gate must only refuse on a confident zero.
     gate.g.off.spotted_bSpotted = 8
@@ -1689,7 +1740,7 @@ def run_spotted(game: Game):
     gw, gh = client_size(game.p.pid)
     print(f"frame {gw}x{gh} (the game's client area), holder = esp")
     if view:
-        game.apply_vision(ents, view, gw, gh)
+        game.apply_vision(ents, view, gw, gh, me=me)
     live = 0
     for e in ents:
         w0, w1 = getattr(e, "mask", (0, 0))

@@ -140,6 +140,7 @@ class Aim:
         self.dpp = 0.0
         self.focus_hook = None
         self._gate = False            # aim_vis actually in force this tick
+        self._gate_prev: bool | None = None   # last value, for toggle detection
         self.seen_n = -1              # bodies passing the gate, -1 when it is off
         self.unknown_n = -1           # bodies whose visibility read was untrusted
         self.lead: dict[int, tuple] = {}
@@ -238,6 +239,11 @@ class Aim:
         now = time.monotonic()
 
         self._gate = self._vision_gated()
+        # The gate was turned on or off: the measurements were about the other
+        # setting, so they are not evidence for this one.
+        if self._gate_prev is not None and self._gate != self._gate_prev:
+            self.g.vision_reset()
+        self._gate_prev = self._gate
         need_vis = self._gate or (cfg.trigger_on and cfg.trigger_vis)
         ents, _drops = self.g.snapshot(team, me, include_team=False,
                                        need_spotted=need_vis)
@@ -249,7 +255,7 @@ class Aim:
             self._learn_mask(ents, view, w, h)
             # hold=0.0: the aim gets today's frame, not a tail. A body that has
             # left the screen is not a target, however recently it was one.
-            self.g.apply_vision(ents, view, w, h, hold=0.0)
+            self.g.apply_vision(ents, view, w, h, hold=0.0, me=me)
         self.seen_n = sum(1 for e in ents if e.spotted == 1) if self._gate else -1
         self.unknown_n = sum(1 for e in ents if e.spotted < 0) if self._gate else -1
 

@@ -539,6 +539,24 @@ class Game:
         return spot_dense(self.mask_slot, self.bit_in, self.bit_hit,
                           self.bit_out, self.bit_out_hit)
 
+    def vision_reset(self) -> None:
+        """Forget everything the gate learned, because the setting changed.
+
+        The counters describe one run of the feature: density and specificity
+        measured under some other setting, a mask slot learned while somebody
+        else's eyes were in the sample, a frame history from the previous round.
+        Carrying them across a toggle means the next run starts by trusting
+        numbers that were never about it.
+        """
+        with self.lock:
+            self.spot_seen.clear()
+            self.bit_in = self.bit_hit = 0
+            self.bit_out = self.bit_out_hit = 0
+            self.spot_engine = 0
+            self.mask_slot = -1
+            self._slot_votes = {}
+            self._slot_n = 0
+
     def on_screen(self, e, cam, w: int, h: int) -> bool:
         """Is any part of this body inside the frame?
 
@@ -571,7 +589,7 @@ class Game:
         return False
 
     def apply_vision(self, ents, cam, w: int, h: int,
-                     hold: float | None = None) -> None:
+                     hold: float | None = None, me: int = 0) -> None:
         """Set `spotted` from evidence that is actually there.
 
         The engine's `bSpotted` / `m_bSpottedByMask` is the real answer to "can
@@ -596,6 +614,12 @@ class Game:
         now = time.monotonic()
         tail = self.spot_hold if hold is None else hold
         strict = self.engine_dense()
+        # Whether the PVS fact is about *us*. While dead it is not: the camera is
+        # the spectator camera and our own visibility set says nothing about the
+        # frame being drawn. See the dormant branch below.
+        alive = True
+        if me:
+            alive = self.p.i32(me + self.off.m_iHealth) > 0
         for e in ents:
             inside = False
             if cam is not None:
@@ -628,11 +652,19 @@ class Game:
                 self.spot_engine += 1 if e.spotted == 1 else 0
                 e.why = "engine bit"
                 continue
-            if e.dormant:
+            if e.dormant and alive:
                 # Dormant is the one visibility fact this build still tells us:
                 # the server has stopped updating the body because it is outside
                 # our PVS, so it is behind geometry or on the far side of the
                 # map. It cannot be on screen, whatever the frustum says.
+                #
+                # But that reasoning is about *our own* eyes, and while we are
+                # dead the camera is the spectator camera - somebody else's
+                # eyes entirely. Then dormancy says nothing about what is on
+                # screen, and refusing on it means the gate refuses the enemy
+                # you are watching die, which reads as "it will not lock even
+                # though I can see them" until the round restarts and you are
+                # alive again.
                 e.spotted = 0
                 e.why = "dormant"
                 continue
