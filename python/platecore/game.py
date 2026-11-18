@@ -502,6 +502,11 @@ class Game:
         the pure-flag gate useless when the flag went quiet.
         """
         now = time.monotonic()
+        # Once our own mask bit is learned the engine is telling us something
+        # real about *us*, walls included, so it decides alone. Until then - and
+        # on a build where the field never updates, which is how this one
+        # behaved - the frame fallback keeps the gate from refusing everybody.
+        strict = self.mask_slot >= 0
         for e in ents:
             inside = False
             if cam is not None:
@@ -512,11 +517,10 @@ class Game:
                     if len(self.spot_seen) > 256:
                         self.spot_seen.clear()
                     self.spot_seen[e.pawn] = now
-            # Our own mask bit is the only engine answer that means "we see him";
-            # the plain flag means "a teammate sees him", which is the thing this
-            # gate exists to keep out.
-            if e.spotted == 1 and self.mask_slot >= 0:
-                self.spot_engine += 1
+            if strict and e.spotted in (0, 1):
+                # Our own mask bit, so this is "can *we* see him" - believe it
+                # even when it says no.
+                self.spot_engine += 1 if e.spotted == 1 else 0
                 continue
             with self.lock:
                 seen = self.spot_seen.get(e.pawn, 0.0)

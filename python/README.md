@@ -404,6 +404,15 @@ raw 11  aim idx 20 px 12.4  aimable 5  dx +4,-1  dpp 0.0220  drops [dead x1]
     answer costs a map trace, which this build does not do — so treat it as
     "only bodies in front of me", not as "no walls".
 
+    Measured on the 2026-11-18 client, ~4,900 samples over 250 s across seven
+    bodies: every byte on the pawn that holds 0/1 and is not constant fails the
+    test, either by agreeing with "we see him" no better than chance or by never
+    flipping when a body goes behind cover. There is no sparse 64-bit mask
+    anywhere in the pawn either. So on this build the field the gate was built
+    for is not being written for us at all, and the switch can only mean what
+    the fallback does. A real wall test means parsing the map's collision and
+    tracing against it, which is a separate build.
+
 ## Layout
 
 ```

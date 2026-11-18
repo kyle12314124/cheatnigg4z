@@ -888,6 +888,16 @@ def run_selftest() -> int:
     Game.apply_vision(stub, [hidden], None, 100, 100)
     check(hidden.spotted == 1,
           "a body that just left the frame stays spotted for the hold", "")
+    # Once the mask bit is learned the engine decides alone, occlusion and all.
+    stub.mask_slot = 7
+    walled = _VisBody(4, (0.0, 0.0, 0.0), spotted=0)
+    clear = _VisBody(5, (0.0, 0.0, 0.0), spotted=1)
+    Game.apply_vision(stub, [walled, clear],
+                      ((0.0, 0.0, 0.0), (0.0, 0.0)), 100, 100)
+    check(walled.spotted == 0,
+          "a learned bit refuses a body the engine calls hidden", "")
+    check(clear.spotted == 1,
+          "a learned bit keeps the body the engine calls visible", "")
     # And the mask decides when it can be keyed for us: our own bit at index 10
     # with only bit 9 set is somebody else.
     class _MaskProc:
