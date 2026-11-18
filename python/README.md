@@ -119,9 +119,11 @@ smooth, settle, step ceiling, lead, humanise, spotted-only.
 **Triggerbot** — on-target px, minimum gap, burst count, spotted-only.
 
 **Hud** — watermark with fps and body counts, crosshair, hit marker, and a C4
-timer once the bomb offsets are filled in.
+timer (the bomb offsets are filled from the build 14198 dump; the timer only has
+something to say while a C4 is actually planted).
 
-Fields marked `*` need an optional offset from your own build — see below.
+Fields marked `*` need an optional offset — all of them are filled for build
+14198, see below.
 
 ## How it reads the game
 
@@ -150,26 +152,51 @@ Two things exist because they were the failure mode:
 - **Body acceptance is decoupled from our own class.** While spectating, our pawn
   is a different class; matching it dropped every player in the match.
 
-## Optional offsets
+## Offsets: what build 14198 ships with
 
-`offsets.cfg` ships with a block of fields set to `0`. A `0` means the feature
-that needs it switches itself off — no wrong bar, no invented name:
+`offsets.cfg` is filled from the ExitScam dump of **build 14198** (2026-11-18), so
+the block that used to read `0` is now live — armour, weapon names, gear flags,
+the bomb timer. `--anchors` lists anything still unset; today that is one key and
+one only:
 
 ```
-m_ArmorValue 0
-m_bHasHelmet 0
-m_bIsScoped 0
-m_flFlashDuration 0
-m_pWeaponServices 0
-m_hActiveWeapon 0
-m_iItemDefinitionIndex 0
-m_flC4Blow 0
-...
+m_pClippingWeapon 0     gone from the schema
 ```
 
-Fill them from a dump of your own build (`--anchors` lists what is still unset)
-and armour, gear flags, weapon names and the bomb timer light up without touching
-a line of code.
+`m_pClippingWeapon` no longer exists, so the active-handle chain is the only
+weapon read left. Everything else is real:
+
+```
+m_ArmorValue 1F00       m_pWeaponServices 12F0    m_hActiveWeapon 60
+m_AttributeManager 1290 m_Item 50                 m_iItemDefinitionIndex 1BA
+m_flC4Blow 12B8         m_flTimerLength 12C0      m_flDefuseCountDown 12D8
+m_fFlags 3F4            m_vecVelocity 430         m_bIsScoped 1ED0
+```
+
+Two of these were quietly broken rather than merely missing:
+
+- **`m_AttributeManager` is embedded, not a pointer.** The reader dereferenced
+  it, so the item id was read from the container's first eight bytes and every
+  weapon name came back blank — which looks exactly like an offset that has not
+  been filled in yet. It is a straight field chain now:
+  `ent + AttributeManager + Item + iItemDefinitionIndex`.
+- **The punch angle moved out of `0x48`.** That slot is
+  `m_predictableBaseTick` on this build. `vecPunchAngle 50` is
+  `m_predictableBaseAngle`, the QAngle the client applies to the view while
+  firing, which is the number the ESP subtracts so boxes hold during a spray.
+- **`m_sSanitizedPlayerName` is a `CUtlString`.** The characters live behind a
+  pointer in the field's first qword, so reading the field inline as UTF-16 gave
+  box-drawing garbage that still passed a printable check — names were "working"
+  and unreadable. The reader follows the pointer and falls back to the inline
+  wide read, so a build that stores the text in place still works.
+
+Anchors carry every build's values, newest first, and each is re-validated
+against the live process on first use, so an install that has not taken the patch
+falls through to the older entry instead of going blind.
+
+What is left to confirm live: the bomb timer needs a planted C4 to show nonzero,
+and `dwGameRules` validates to the older candidate because the new value is a
+pointer into `client.dll`'s own data rather than the heap — nothing reads it.
 
 ## How the overlay works
 

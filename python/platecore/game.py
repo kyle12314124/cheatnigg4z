@@ -55,18 +55,18 @@ MATRIX_SOURCES = ("dwViewProj", "dwViewMatrix")
 
 HEAP_LO, HEAP_HI = 0x10000, 0x7F0000000000
 
-# A handful of weapon ids, so the label is not a bare number. Unknown ids fall
-# back to the raw value rather than a wrong name.
+# A handful of weapon ids, so the label is not a bare number. Anything else is
+# shown as `w<id>`: a wrong name is worse than a number you can look up.
 WEAPONS = {
     1: "deagle", 2: "elite", 3: "fiveseven", 4: "glock", 7: "ak47", 8: "aug",
     9: "awp", 10: "famas", 11: "g3sg1", 13: "galil", 14: "m249", 16: "m4a4",
-    17: "mac10", 19: "p90", 24: "ump45", 25: "xm1014", 26: "bizon",
+    17: "mac10", 19: "p90", 23: "mp5sd", 24: "ump45", 25: "xm1014", 26: "bizon",
     27: "mag7", 28: "negev", 29: "sawedoff", 30: "tec9", 31: "taser",
     32: "hkp2000", 33: "mp7", 34: "mp9", 35: "nova", 36: "p250",
-    38: "scar20", 39: "sg556", 40: "ssg08", 60: "m4a1_silencer", 61: "usp_silencer",
-    63: "cz75a", 64: "revolver", 43: "flashbang", 44: "hegrenade",
-    45: "smokegrenade", 46: "molotov", 47: "decoy", 48: "incgrenade",
-    49: "c4", 59: "knife",
+    38: "scar20", 39: "sg556", 40: "ssg08", 42: "knife", 60: "m4a1_silencer",
+    61: "usp_silencer", 63: "cz75a", 64: "revolver", 43: "flashbang",
+    44: "hegrenade", 45: "smokegrenade", 46: "molotov", 47: "decoy",
+    48: "incgrenade", 49: "c4", 59: "knife_t",
 }
 
 
@@ -511,11 +511,14 @@ class Game:
         defidx = self.off.optional("m_iItemDefinitionIndex")
         if not (attr and item and defidx):
             return ""
-        base = self.p.u64(ent + attr)
-        if not base:
+        # m_AttributeManager holds a C_AttributeContainer *inline*, not a pointer
+        # to one. Dereferencing it read the container's first eight bytes as an
+        # address, so the item id came back as noise and every weapon name was
+        # blank - which looked exactly like a missing offset.
+        sid = self.p.u32(ent + attr + item + defidx) & 0xFFFF
+        if not sid:
             return ""
-        sid = self.p.u32(base + item + defidx) & 0xFFFF
-        return WEAPONS.get(sid, "")
+        return WEAPONS.get(sid) or f"w{sid}"
 
     def controller_names(self) -> dict:
         """pawn pointer -> sanitised player name, from the controller objects.
@@ -537,7 +540,17 @@ class Game:
             pawn = self.entity(handle)
             if not pawn:
                 continue
-            text = self.p.wstr(c.pawn + name_off, 32)
+            # m_sSanitizedPlayerName is a CUtlString: a 16-byte header whose
+            # first qword is the character pointer. Reading the header inline as
+            # UTF-16 produced box-drawing garbage that looked like a successful
+            # read. A build that stores the characters inline instead falls
+            # through to the wide read, so both shapes are handled.
+            text = ""
+            ptr = self.p.u64(c.pawn + name_off)
+            if HEAP_LO <= ptr < HEAP_HI:
+                text = self.p.astr(ptr, 32)
+            if not text:
+                text = self.p.wstr(c.pawn + name_off, 32)
             if text and text.isprintable():
                 names[pawn] = text
         return names

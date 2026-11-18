@@ -88,11 +88,12 @@ def run_anchors(game: Game):
     optional = [(k, v) for k, v in sorted(game.off.values.items())
                 if k.startswith("m_") and game.off.optional(k) == 0]
     print(f"\n  {len(optional)} optional feature field(s) unset "
-          f"- those features switch themselves off:")
+          f"- a 0 switches the feature off rather than guessing:")
     for key, _v in optional:
         print(f"    {key}")
-    print("\n  fill them from a dump of your own build to light up armour,")
-    print("  flags, weapon names and the bomb timer.")
+    if optional:
+        print("\n  a 0 means the field is not in this build's schema, so the feature\n"
+              "  that reads it stays quiet instead of drawing a wrong number.")
 
 
 def run_verify(game: Game):
