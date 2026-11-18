@@ -538,7 +538,11 @@ class Game:
             if not pawn:
                 continue
             text = self.p.wstr(c.pawn + name_off, 32)
-            if text and text.isprintable():
+            # A wrong name offset does not fail - it decodes whatever wide bytes
+            # sit there, which is how the boxes ended up labelled with CJK soup
+            # after a patch. A real sanitised name is ASCII, so anything else is
+            # dropped and the label simply stays blank.
+            if text and text.isprintable() and text.isascii():
                 names[pawn] = text
         return names
 
