@@ -392,6 +392,10 @@ raw 11  aim idx 20 px 12.4  aimable 5  dx +4,-1  dpp 0.0220  drops [dead x1]
       kicks in whenever the engine's flag stops updating, which is what happens
       when the patch moves the struct: every body reads 0 forever, and a pure
       flag gate then refuses everybody — the switch looks broken because it is.
+    - `dormant` — refused outright, even inside the frame. A dormant body is one
+      the server stopped updating because it is outside your PVS: behind
+      geometry or across the map. It cannot be on screen, so nothing it says is
+      worth aiming at.
 
     The bit is found by correlation, not from an offset: your bit can only be set
     for a body inside your own view frustum, while a teammate's bit is set for

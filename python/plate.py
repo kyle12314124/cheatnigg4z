@@ -871,19 +871,23 @@ def run_selftest() -> int:
             return (10.0, 10.0) if point[2] >= 0.0 else None
 
     class _VisBody:
-        def __init__(self, pawn, head, spotted=-1):
+        def __init__(self, pawn, head, spotted=-1, dormant=False):
             self.pawn, self.head, self.spotted = pawn, head, spotted
+            self.dormant = dormant
 
     stub = _VisStub()
     seen = _VisBody(1, (0.0, 0.0, 0.0))
     hidden = _VisBody(2, (0.0, 0.0, -1.0))
     team_seen = _VisBody(3, (0.0, 0.0, -1.0), spotted=1)
-    Game.apply_vision(stub, [seen, hidden, team_seen],
+    asleep = _VisBody(6, (0.0, 0.0, 0.0), dormant=True)
+    Game.apply_vision(stub, [seen, hidden, team_seen, asleep],
                       ((0.0, 0.0, 0.0), (0.0, 0.0)), 100, 100)
     check(seen.spotted == 1, "a body inside the frame is aimable", "")
     check(hidden.spotted == 0, "a body outside the frame is refused", "")
     check(team_seen.spotted == 0,
           "a teammate-spotted body does not open the gate", "")
+    check(asleep.spotted == 0,
+          "a dormant body is refused even inside the frame", "")
     stub.spot_seen[2] = time.monotonic()
     Game.apply_vision(stub, [hidden], None, 100, 100)
     check(hidden.spotted == 1,

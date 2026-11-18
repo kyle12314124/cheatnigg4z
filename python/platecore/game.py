@@ -522,6 +522,13 @@ class Game:
                 # even when it says no.
                 self.spot_engine += 1 if e.spotted == 1 else 0
                 continue
+            if e.dormant:
+                # Dormant is the one visibility fact this build still tells us:
+                # the server has stopped updating the body because it is outside
+                # our PVS, so it is behind geometry or on the far side of the
+                # map. It cannot be on screen, whatever the frustum says.
+                e.spotted = 0
+                continue
             with self.lock:
                 seen = self.spot_seen.get(e.pawn, 0.0)
             e.spotted = 1 if (inside or now - seen <= self.spot_hold) else 0
