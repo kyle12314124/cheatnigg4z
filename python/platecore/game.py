@@ -625,6 +625,7 @@ class Game:
                 # "can *we* see him" - walls included. Believe it even when it
                 # says no.
                 self.spot_engine += 1 if e.spotted == 1 else 0
+                e.why = "engine bit"
                 continue
             if e.dormant:
                 # Dormant is the one visibility fact this build still tells us:
@@ -632,10 +633,16 @@ class Game:
                 # our PVS, so it is behind geometry or on the far side of the
                 # map. It cannot be on screen, whatever the frustum says.
                 e.spotted = 0
+                e.why = "dormant"
                 continue
             with self.lock:
                 seen = self.spot_seen.get(e.pawn, 0.0)
             e.spotted = 1 if (inside or now - seen <= tail) else 0
+            # The reason is recorded, not re-derived by the caller: the caller
+            # would have to project again, and a projection taken a millisecond
+            # later can disagree with the one the decision used.
+            e.why = ("on screen" if inside
+                     else "holding" if e.spotted else "off screen")
 
     def local_slot(self) -> int:
         """Which mask bit is us, or -1 until it is learned. See `vote_slot`."""

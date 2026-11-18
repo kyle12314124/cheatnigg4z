@@ -490,11 +490,18 @@ raw 11  aim idx 20 px 12.4  aimable 5  dx +4,-1  dpp 0.0220  drops [dead x1]
     ### `--gate`: why a man you can see was refused
 
     `python plate.py --gate` prints, per body, per half second: on screen or not,
-    dormant or not, the engine's flag, our mask bit, the value the gate decided
-    and the reason it decided that. It ends with the two numbers the decision is
-    made from - our bit set on N% of on-screen samples, M% of off-screen ones -
-    and whether the engine is allowed to answer alone. If a lock is ever refused
-    with an enemy in the middle of the screen, this names the line that did it.
+    dormant or not, the engine's flag, our mask bit, the value the gate decided,
+    how many pixels the body sits from the crosshair, whether the aim would take
+    it, and the reason. It ends with the two numbers the engine decision is made
+    from, and with notes naming the two config values that cause most of the rest:
+    `esp.ghost_ms` (a box stays painted after the body leaves the entity list,
+    and nothing outside the list can be locked) and `esp.vis 0` (the ESP draws
+    everything and never asks the gate, so a bright box means nothing).
+
+    The `px` and `lock` columns are the answer to "I can see him and it will not
+    lock": the aim takes a target within `aim.fov_px` of the crosshair, which is
+    110 px by default, not anywhere on the 1366-wide screen. A box at the edge of
+    the screen is 400 px away and will not be taken until the crosshair moves.
 
     ### Where the map trace stands
 

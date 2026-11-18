@@ -298,13 +298,19 @@ def run_hunt(game: Game, seconds: float = 60.0):
     return 0
 
 
-def run_gate(game: Game, seconds: float = 20.0):
+def run_gate(game: Game, cfg: Config, seconds: float = 20.0):
     """Why the gate refused a body you can see, live, per body.
 
     "Sometimes it locks and sometimes it will not, with the enemy plainly in
     front of me" is a statement about one boolean per body per frame. This prints
     that boolean, the reason it came out that way, and the counters the decision
     is made from - so the answer is a number instead of a feeling.
+
+    It also prints the two numbers that decide whether the *aim* would take the
+    body at all: how many pixels it sits from the crosshair, and the fov. A box
+    you can see at the edge of the screen is a body 400 px from the crosshair,
+    and a 110 px fov will not take it - which looks exactly like "I can see him
+    and it will not lock" until the number is on screen.
     """
     me, team = game.local_player()
     if not me:
@@ -314,11 +320,12 @@ def run_gate(game: Game, seconds: float = 20.0):
     if not team:
         print("gate: you are not on a team yet - the gate needs a round")
         return 2
+    cx, cy = w * 0.5, h * 0.5
     print(f"local pawn 0x{me:X} team {team}  frame {w}x{h}  "
-          f"aim.vis unknown, the lived-in config decides")
+          f"aim fov {cfg.aim_fov_px:.0f} px around the crosshair")
     print(f"watching {seconds:.0f}s. keep an enemy on screen, then off it.\n")
     print(f"{'t':<6}{'idx':<5}{'hp':<5}{'on scr':<8}{'dorm':<6}{'engine':<8}"
-          f"{'ours':<6}{'gate':<6}reason")
+          f"{'ours':<6}{'gate':<6}{'px':<7}{'lock':<6}reason")
 
     t0 = time.monotonic()
     last = 0.0
@@ -329,7 +336,11 @@ def run_gate(game: Game, seconds: float = 20.0):
             continue
         ents = game.snapshot(team, me, include_team=False,
                              need_spotted=True)[0]
-        strict = game.engine_dense()
+        # The engine's own answer has to be read *before* the gate overwrites it,
+        # or this table prints the decision twice and the one column that says
+        # whether the engine is even talking is lost.
+        engine = {e.pawn: e.spotted for e in ents}
+        view = game.view_camera() or cam
         game.apply_vision(ents, cam, w, h, hold=0.0)
         now = time.monotonic() - t0
         if now - last < 0.5:
@@ -343,17 +354,15 @@ def run_gate(game: Game, seconds: float = 20.0):
             if game.mask_slot >= 0 and (raw[0] or raw[1]):
                 word = raw[1] if game.mask_slot >= 32 else raw[0]
                 ours = str(1 if word & (1 << (game.mask_slot % 32)) else 0)
-            if strict:
-                reason = "engine bit decides"
-            elif e.dormant:
-                reason = "dormant: outside our PVS, refused"
-            elif inside:
-                reason = "on screen"
-            else:
-                reason = "off screen, refused"
+            point = aim_point_for(e, cfg.aim_bone)
+            p = game.world_to_screen(view[0], view[1], point, w, h)
+            px = math.dist(p, (cx, cy)) if p else -1.0
+            lock = px >= 0.0 and px <= cfg.aim_fov_px and e.spotted != 0
             print(f"{now:<6.1f}{e.index:<5}{e.health:<5}{str(inside):<8}"
-                  f"{int(bool(e.dormant)):<6}{e.spotted:<8}{ours:<6}"
-                  f"{e.spotted:<6}{reason}")
+                  f"{int(bool(e.dormant)):<6}{engine.get(e.pawn, -1):<8}"
+                  f"{ours:<6}{e.spotted:<6}"
+                  f"{('off' if px < 0 else f'{px:.0f}'):<7}"
+                  f"{str(lock):<6}{getattr(e, 'why', '?')}")
         time.sleep(0.02)
 
     rate = (game.bit_hit / game.bit_in) if game.bit_in else 0.0
@@ -364,6 +373,20 @@ def run_gate(game: Game, seconds: float = 20.0):
           f"({game.bit_out_hit}/{game.bit_out})")
     print(f"engine decides alone: {game.engine_dense()} (needs 33% on screen, "
           f"under 2% off screen)")
+    if not game.bit_in and not game.bit_out:
+        print("the mask is silent this run: no body carried a nonzero mask, so "
+              "there is nothing to learn a slot from and our own frame decides.")
+    print("note: 'on screen' is a frustum test. A body behind a wall that "
+          "projects inside the frame still counts as on screen, so this gate "
+          "means 'in front of me', not 'nothing in the way'.")
+    if cfg.ghost_ms:
+        print(f"note: esp.ghost_ms is {cfg.ghost_ms} - a box stays painted for "
+              f"{cfg.ghost_ms / 1000:.1f}s after the body leaves the entity "
+              f"list, and a body that is not in the list cannot be locked. "
+              f"A box you can see with no line above it is a ghost.")
+    if cfg.vis_mode == 0:
+        print("note: esp.vis is 0, so the ESP draws every body and never asks "
+              "the gate. Set esp.vis 1 to dim the bodies the aim cannot take.")
     return 0
 
 
@@ -1294,6 +1317,16 @@ def run_selftest() -> int:
     Game.apply_vision(edge, [close], ((0.0, 0.0, 0.0), (0.0, 0.0)), 100, 100)
     check(close.spotted == 1,
           "a body whose head is off the top is still on screen", "pelvis")
+    check(getattr(close, "why", "") == "on screen",
+          "the reason is recorded on the body, not re-derived", "on screen")
+    stub.bit_in, stub.bit_hit = 400, 300
+    stub.bit_out, stub.bit_out_hit = 400, 2
+    named = _VisBody(31, (0.0, 0.0, 0.0), spotted=0)
+    Game.apply_vision(stub, [named], ((0.0, 0.0, 0.0), (0.0, 0.0)), 100, 100)
+    check(getattr(named, "why", "") == "engine bit",
+          "the reason names the engine when the engine decides", "engine bit")
+    stub.bit_in, stub.bit_hit = 0, 0
+    stub.bit_out, stub.bit_out_hit = 0, 0
     stub.bit_in, stub.bit_hit = 0, 0
     # And the mask decides when it can be keyed for us: our own bit at index 10
     # with only bit 9 set is somebody else.
@@ -1682,7 +1715,7 @@ def main(argv):
         if any(a == "--hunt" or a.startswith("--hunt=") for a in argv):
             return run_hunt(game, mode_seconds(argv, "--hunt", 60.0))
         if any(a == "--gate" or a.startswith("--gate=") for a in argv):
-            return run_gate(game, mode_seconds(argv, "--gate", 20.0))
+            return run_gate(game, cfg, mode_seconds(argv, "--gate", 20.0))
         return run_overlay(cfg, game)
     finally:
         proc.close()
