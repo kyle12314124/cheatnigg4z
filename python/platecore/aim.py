@@ -77,6 +77,22 @@ def lead_point(prev, head, at, lead_ms):
     return head if math.sqrt(dx * dx + dy * dy + dz * dz) > 64.0 else out
 
 
+def frame_smooth(smooth: float, frame: float) -> float:
+    """`smooth` corrected for the measured frame time, 60 Hz baseline.
+
+    `smooth` divides each correction, and a correction happens once per rendered
+    frame: smooth 4 removes a quarter of the error every frame, so the same
+    slider converges five times faster at 300 fps than at 60. That is not a
+    preference, it is a unit error, and it makes every tuned lock time a lie the
+    moment the frame rate changes. Scaling by the frame time keeps one setting
+    meaning one speed.
+    """
+    if smooth <= 1.0:
+        return smooth
+    speed = min(4.0, max(0.25, frame * 60.0))
+    return max(1.0, min(40.0, smooth / speed))
+
+
 def aim_point_for(entity, level: int):
     """The bone this build aims at, falling back along the chain when a skeleton
     is partial: head, then neck, then chest, then pelvis."""
@@ -118,6 +134,7 @@ class Aim:
         self.burst_left = 0
         self.sent_ang = None
         self.sent_dx = 0
+        self.sent_at = None           # when the last correction was sent
         self.last_dx = 0
         self.last_dy = 0
         self.dpp = 0.0
@@ -307,8 +324,16 @@ class Aim:
             solve_ang = ang
 
         dpp = self.dpp or max(0.0005, cfg.sens * cfg.m_yaw)
+        # A per-frame fraction is only the same speed at one frame rate; see
+        # frame_smooth. The frame time is the gap since the last correction, not
+        # the gap since the last tick, because the ticks in between do nothing.
+        frame = 1.0 / 60.0
+        if (self.sent_ang is not None and self.sent_at is not None
+                and 0.001 < now - self.sent_at < 0.25):
+            frame = now - self.sent_at
+        smooth = frame_smooth(cfg.aim_smooth, frame)
         dx, dy, d_yaw, d_pitch = aim_counts(eye, solve_ang, target, dpp,
-                                            cfg.aim_smooth, cfg.aim_max_step,
+                                            smooth, cfg.aim_max_step,
                                             cfg.aim_flip_yaw, cfg.aim_flip_pitch)
         dx, dy = humanise(dx, dy, cfg.aim_human)
 
@@ -326,6 +351,7 @@ class Aim:
         move_mouse(ix, iy)
         self.moves += 1
         self.sent_ang = ang
+        self.sent_at = now
         self.sent_dx = ix
         self.last_dx, self.last_dy = ix, iy
 

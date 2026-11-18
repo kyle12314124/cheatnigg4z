@@ -38,7 +38,8 @@ import time
 from array import array
 
 from platecore import __version__
-from platecore.aim import Aim, aim_counts, aim_point_for, humanise, lead_point
+from platecore.aim import (Aim, aim_counts, aim_point_for, frame_smooth,
+                           humanise, lead_point)
 from platecore.config import BY_ATTR, FIELDS, Config
 from platecore.demo import DemoGame
 from platecore.esp import Renderer
@@ -934,6 +935,17 @@ def run_selftest() -> int:
     _, dyfp, _, _ = aim_counts(eye0, ang0, (10.0, 0.0, 10.0), 0.022,
                                max_step=10000.0, flip_pitch=True)
     check(dyfp > 0, "flip_pitch inverts the pitch term", f"dy {dyfp:.0f}")
+
+    # Smoothing is a speed, not a per-frame fraction: the same setting has to
+    # remove the same share of the error per *second* whatever the frame rate.
+    check(frame_smooth(4.0, 1 / 60) == 4.0,
+          "smooth is unchanged at 60 fps", "4.0")
+    check(frame_smooth(4.0, 1 / 300) == 16.0,
+          "smooth gets 4x stronger at 300 fps", "16.0")
+    check(frame_smooth(4.0, 1 / 15) == 1.0 and frame_smooth(4.0, 1 / 240) == 16.0,
+          "the compensation is clamped to 4x either way", "1.0 / 16.0")
+    check(frame_smooth(1.0, 1 / 300) == 1.0,
+          "smooth 1 stays exact: no smoothing to correct", "1.0")
 
     # lead
     lp = lead_point(((110.0, 0.0, 0.0), 0.0), (113.0, 0.0, 0.0), 0.01, 30.0)

@@ -53,7 +53,7 @@ FIELDS = [
     ("aim_fov_draw", "aim.fov_draw", "bool", True),
     ("aim_smooth", "aim.smooth", "float", 1.0),
     ("aim_settle_px", "aim.settle_px", "float", 0.6),
-    ("aim_max_step", "aim.max_step", "float", 90.0),
+    ("aim_max_step", "aim.max_step", "float", 160.0),
     ("aim_bone", "aim.bone", "int", 0),              # 0 head 1 neck 2 chest 3 pelvis
     ("aim_vis", "aim.vis", "bool", False),
     ("aim_rcs", "aim.rcs", "bool", True),

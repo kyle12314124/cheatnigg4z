@@ -310,7 +310,7 @@ Three things keep the lock stable:
 | `aim.fov_px` | how far from the crosshair a target can be, in pixels |
 | `aim.smooth` | divide each correction by this; 1 = lock, 2-3 = a visible pull |
 | `aim.settle_px` | stop correcting inside this error |
-| `aim.max_step` | ceiling on one correction, in mouse counts |
+| `aim.max_step` | ceiling on one correction, in mouse counts (default 160) |
 | `aim.bone` | 0 head, 1 neck, 2 chest, 3 pelvis — falls back down the chain |
 | `aim.human` | hold back a random fraction of each correction |
 | `aim.vis` | only take bodies the server says you can see |
@@ -322,6 +322,33 @@ Three things keep the lock stable:
 
 The STATUS tab shows `dx` (last correction sent) and `dpp` (learned degrees per
 count). If `dpp` settles near your real `sens * m_yaw`, calibration has converged.
+
+### Lock speed, and why the slider lied
+
+A correction happens once per rendered frame, and `aim.smooth` divides each one.
+That makes it a *per-frame* fraction, which is a unit error: smooth 4 removes a
+quarter of the remaining error every frame, so on a 300 fps client the same
+setting converges five times faster than on a 60 fps one, and a lock time tuned
+on one machine is wrong on the next. `frame_smooth` now scales the divisor by the
+measured frame time against a 60 Hz baseline, so a setting means one speed
+everywhere. At 60 fps nothing changed.
+
+If locking is slow, three settings decide it, in this order:
+
+```
+aim.smooth     1 is a lock. 2-3 is a visible pull. 4+ is a deliberate drag,
+               and at 4 a 10 degree error needs about a second to close.
+aim.max_step   ceiling per correction, in mouse counts. At aim.m_yaw 0.022,
+               50 counts is about 1.1 degrees per frame, so a 10 degree snap
+               takes eight frames before smoothing is even considered.
+               Default is 160; the panel goes to 400.
+aim.fov_px     how far off the crosshair a body can be and still be taken.
+               At 110 px the aim only starts moving once the body is inside a
+               circle 220 px wide, so most of the travel is yours, not its.
+```
+
+`python plate.py --aim` shows that travel as the `px` column: a body 400 px away
+is out of a 110 px fov no matter how clearly you can see it.
 
 ## Files it writes
 
