@@ -347,7 +347,10 @@ raw 11  aim idx 20 px 12.4  aimable 5  dx +4,-1  dpp 0.0220  drops [dead x1]
 
 1. `python plate.py --selftest` — if this fails, it is the install, not the game.
 2. `python plate.py --anchors` — read it in a **round**. A stale anchor shows here.
-3. `python plate.py --verify` — both lines should PASS.
+3. `python plate.py --verify` — both lines should PASS. Run it **in a round**:
+   on the main menu the engine has not allocated the entity system yet, so every
+   world pointer is null and `--verify` says `no world loaded` instead of blaming
+   the offsets. A null entity system proves nothing about `offsets.cfg`.
 4. `python plate.py --why` — every candidate and every drop reason.
 5. `pitch 0x. (not detected)` in the panel is normal in the menu: there is no
    pawn to find. In a round it means `dwEntityList` is wrong for this build.

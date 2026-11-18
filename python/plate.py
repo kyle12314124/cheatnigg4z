@@ -102,6 +102,16 @@ def run_verify(game: Game):
     for name, value in (("entity list pointer", root), ("local pawn", me)):
         print(f"  [{'PASS' if value else 'FAIL'}] {name:28s} 0x{value:X}")
         ok = ok and bool(value)
+    if not root:
+        # A null entity system is not a moved offset: the engine only allocates
+        # it once a map loads, so every world read fails on the main menu and
+        # says nothing about the numbers in offsets.cfg.
+        ctrl = game.p.module_ptr(game.anchor("dwLocalPlayerController"))
+        print("  no world loaded: the entity system "
+              f"{'and the local controller are' if not ctrl else 'is'} null.")
+        print("  that is CS2 sitting at the main menu, not a bad offset - "
+              "join a match or a bot practice, then run --verify again.")
+        return 1
     if me:
         eye = game.eye_position(me)
         print(f"  team {team}   eye "
