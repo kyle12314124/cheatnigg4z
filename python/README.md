@@ -417,6 +417,20 @@ raw 11  aim idx 20 px 12.4  aimable 5  dx +4,-1  dpp 0.0220  drops [dead x1]
     the fallback does. A real wall test means parsing the map's collision and
     tracing against it, which is a separate build.
 
+    A second run of 2,524 sweeps over 80 s shows the field is not dead, only
+    useless for this purpose. `bSpotted` was set 88 times on a body inside our
+    frame and 100 times on a body outside it, which is team vision, not ours:
+    somebody else's eyes set the flag as readily as ours do, so gating on it
+    would lock onto bodies a teammate is watching through a wall. It is also
+    sparse, about 3% of the time a body is on screen at all.
+
+    The per-player mask is the half that should disambiguate, and it does respond:
+    bits 1 and 2 were set 10 and 9 times, every one of them with the body inside
+    our frame and never once outside it. That is the signature of our own bit.
+    Ten samples over 80 s is not a gate, though - a bit that is set a tenth of a
+    percent of the time cannot decide whether to fire. So the mask is worth
+    building on later, and it is not what this build can use now.
+
     ### Where the map trace stands
 
     A wall test needs the map's own collision geometry and a ray against it. What
