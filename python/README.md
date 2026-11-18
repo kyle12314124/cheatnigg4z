@@ -56,6 +56,7 @@ python plate.py --dump      every non-null slot, nothing filtered
 python plate.py --spotted   the visibility read: learns which mask bit is you
 python plate.py --doctor    every stage the aim needs, live, with a verdict
 python plate.py --hunt      find the spotted flag on this build by watching it change
+python plate.py --gate      per body: why the gate refused a man you can see
 ```
 
 `--selftest` is the first thing to run after installing Python. 94 checks, no
@@ -440,17 +441,26 @@ raw 11  aim idx 20 px 12.4  aimable 5  dx +4,-1  dpp 0.0220  drops [dead x1]
 
     Two things follow from that measurement, and both are in this build:
 
-    - **The engine only decides alone once it has proved it keeps up.** Learning
-      which mask bit is ours is not enough: `spot_dense` also wants 150 in-frame
-      samples and our bit set on a third of them before `apply_vision` hands the
-      decision over. On this client the measured rate is about 0.3%, so the bit
-      is learned, reported by `--spotted`, and never given the wheel. Without
-      that guard the gate would learn a bit, go strict, and then refuse the enemy
-      standing in the open - the exact failure the frame fallback exists to stop.
+    - **The engine only decides alone once it has proved it is both dense and
+      ours.** Learning which mask bit is ours is not enough. `spot_dense` wants
+      150 in-frame samples, our bit set on a third of them, *and* our bit quiet
+      on bodies outside our frame (under 2% of at least 100 off-screen samples).
+      The second test is the one that matters: `bSpotted` passes the density test
+      and fails this one, because a teammate's eyes set it as readily as ours do.
+      A gate on that is the reported symptom in one line - **sometimes it locks,
+      sometimes it will not, with the enemy plain in front of you**, because it is
+      really gating on whether a stranger happens to be watching him. Density
+      alone was the bug; specificity is what makes the bit ours.
     - **The aim gets today's frame, the ESP gets the tail.** `apply_vision` takes
       a `hold`: the ESP keeps the 1.2 s tail so a box stays painted while a body
       steps behind cover, and the aim passes `0.0` so it can never fire at a body
       that already left the screen. A tail on the aim is a target behind you.
+
+    The frame test asks the body, not the head: head first, then the pelvis, then
+    the origin, and any one of them inside the frame counts. A head-only test
+    refuses the enemy close enough to fill the screen - his head is above the top
+    edge while his chest covers the crosshair - which reads as "it will not lock
+    even though I can see him".
 
     `--spotted` also reads the game's real client area instead of assuming
     1920x1080. At 1366x768 a body at x=1500 is off screen, and a hard-coded frame
@@ -460,15 +470,31 @@ raw 11  aim idx 20 px 12.4  aimable 5  dx +4,-1  dpp 0.0220  drops [dead x1]
 
     `python plate.py --hunt` watches the object every body keeps at
     `m_entitySpottedState`, byte by byte, while bodies go in and out of your view.
-    For each offset it counts how often the byte holds 1 with the body on screen
-    against how often it holds 1 with the body elsewhere, and ranks by the
-    difference. A real per-player flag scores near 1.0; a team-wide flag scores
-    near 0 with a lot of out-of-frame hits; noise scores near 0 with plenty of
-    both.
+    For each offset it counts three rates: set with the body on screen, set with
+    the body elsewhere, and set while the body is within 150 px of your
+    crosshair - the moment a gate actually has to answer.
+
+    Ranking is by **specificity first**, which is a correction: ranking by "fires
+    more often on screen" alone promoted `+0x055`, a byte set 74% of the time on
+    screen and 32% of the time off it, and called it ours. 32% is a team-wide
+    flag, not a per-player one, and a gate on it is exactly the intermittent
+    locking that got reported. A byte that ever holds a value other than 0 or 1 is
+    thrown out before ranking - it is not a bool - and a winner must now be set on
+    at least half of the aimed-at samples *and* on under 5% of the off-screen ones.
 
     If a winner shows up it prints the two lines to put in `offsets.cfg`. On the
-    2026-11-18 client there is no winner - which is the measurement, not a
-    failure of the scan - and the gate stays on your own frame.
+    2026-11-18 client the best candidate is the low byte of the mask itself,
+    quiet off screen and set on 8% of on-screen samples - real, ours, and too
+    sparse to gate on - so the gate stays on your own frame.
+
+    ### `--gate`: why a man you can see was refused
+
+    `python plate.py --gate` prints, per body, per half second: on screen or not,
+    dormant or not, the engine's flag, our mask bit, the value the gate decided
+    and the reason it decided that. It ends with the two numbers the decision is
+    made from - our bit set on N% of on-screen samples, M% of off-screen ones -
+    and whether the engine is allowed to answer alone. If a lock is ever refused
+    with an enemy in the middle of the screen, this names the line that did it.
 
     ### Where the map trace stands
 

@@ -157,8 +157,7 @@ class Aim:
             mask = getattr(e, "mask", (0, 0))
             if e.spotted != 1 or not (mask[0] or mask[1]):
                 continue
-            p = g.world_to_screen(eye, ang, e.head, w, h)
-            inside = bool(p) and 0 <= p[0] <= w and 0 <= p[1] <= h
+            inside = g.on_screen(e, (eye, ang), w, h)
             for slot in range(64):
                 word = mask[1] if slot >= 32 else mask[0]
                 if word & (1 << (slot % 32)):

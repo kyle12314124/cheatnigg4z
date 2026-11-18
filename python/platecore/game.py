@@ -105,22 +105,40 @@ class Entity:
 
 SPOT_MIN_SAMPLES = 150   # in-frame samples before the engine may answer alone
 SPOT_MIN_RATE = 3        # numerator of 1/3; hit * 3 >= samples
+SPOT_MIN_OUT = 100       # off-screen samples before the leak test means anything
+SPOT_MAX_OFF_RATE = 50   # denominator: off-screen hits * 50 <= off samples
 
 
-def spot_dense(mask_slot: int, bit_in: int, bit_hit: int) -> bool:
-    """Is the learned spotted bit common enough to be believed on its own?
+def spot_dense(mask_slot: int, bit_in: int, bit_hit: int,
+               bit_out: int = 0, bit_out_hit: int = 0) -> bool:
+    """May the engine's spotted bit answer "can we see him" on its own?
 
-    Our own bit of `m_bSpottedByMask` can only be set for a body inside our
-    frustum, so counting how often it is set while a body is on screen measures
-    how much the engine is actually telling us. Measured on the 2026-11-18
-    client that rate is about 0.003 - bits 1 and 2 were set nineteen times
-    across 80 s of sweeps. A bit like that is real evidence and useless as a
-    gate: believe it alone and the aim refuses the enemy standing in the open,
-    which is the exact failure the frame fallback exists to prevent. So the
-    engine only decides alone once it has proved it keeps up.
+    Two separate questions, and the gate needs both answered yes.
+
+    *Density.* Our own bit of `m_bSpottedByMask` can only be set for a body
+    inside our frustum, so how often it is set while a body is on screen is how
+    much the engine is actually telling us. Measured on the 2026-11-18 client
+    that rate is between 0.003 and 0.085 depending on the round. A bit like that
+    is real evidence and useless as a gate: believe it alone and the aim refuses
+    the enemy standing in the open.
+
+    *Specificity.* A bit that also lights up for bodies nowhere near our screen
+    is somebody else's vision - on this build the team's. A gate on it means
+    "only when a teammate happens to be watching him", which is the reported
+    symptom exactly: sometimes it locks, sometimes it will not, with the enemy
+    plain as day in front of you. Only a bit that stays quiet off screen is ours.
+
+    Both tests are needed, and that is not belt and braces: `bSpotted` is dense
+    enough to pass the first and team-scoped enough to fail the second, so
+    density alone is what let a teammate's eyes refuse our shot.
     """
-    return (mask_slot >= 0 and bit_in >= SPOT_MIN_SAMPLES
-            and bit_hit * SPOT_MIN_RATE >= bit_in)
+    if mask_slot < 0 or bit_in < SPOT_MIN_SAMPLES:
+        return False
+    if bit_hit * SPOT_MIN_RATE < bit_in:
+        return False
+    if bit_out >= SPOT_MIN_OUT and bit_out_hit * SPOT_MAX_OFF_RATE > bit_out:
+        return False
+    return True
 
 
 class Game:
@@ -164,11 +182,15 @@ class Game:
         self.spot_seen: dict[int, float] = {}
         self.spot_hold = 1.2
         self.spot_engine = 0         # bodies the engine itself called spotted
-        # How often our own mask bit is set *while we are looking at the body*.
-        # A bit that lights up for one body in a hundred is telling us something
-        # real but it cannot decide a trigger pull; see engine_dense().
+        # How often our own mask bit is set *while we are looking at the body*,
+        # and how often it is set for a body we are not looking at at all. The
+        # first is density, the second is specificity, and a gate needs both: a
+        # team-scoped bit is dense and leaks, which is what "sometimes it locks,
+        # sometimes it does not" is made of. See spot_dense().
         self.bit_in = 0              # body on screen, mask readable
         self.bit_hit = 0             # ... and our bit was set
+        self.bit_out = 0             # body off screen, mask readable
+        self.bit_out_hit = 0         # ... and our bit was set anyway (leak)
 
     # -- anchors ----------------------------------------------------------
 
@@ -512,8 +534,40 @@ class Game:
             self._slot_votes = {leader: score}
 
     def engine_dense(self) -> bool:
-        """Has our spotted bit proved it keeps up? See `spot_dense`."""
-        return spot_dense(self.mask_slot, self.bit_in, self.bit_hit)
+        """Has our spotted bit proved it keeps up *and* stays ours? See `spot_dense`."""
+        return spot_dense(self.mask_slot, self.bit_in, self.bit_hit,
+                          self.bit_out, self.bit_out_hit)
+
+    def on_screen(self, e, cam, w: int, h: int) -> bool:
+        """Is any part of this body inside the frame?
+
+        The head alone is the wrong test and it fails on exactly the body that
+        matters: an enemy close enough to fill the screen has his head above the
+        top edge while his chest fills the middle of it. Refusing him reads as
+        "it will not lock even though I can see him", which is a report about
+        the test, not about the enemy. So the head is asked first, then the
+        pelvis and the origin - the other end of the same body the overlay is
+        already reading - and any one of them inside the frame counts.
+        """
+        points = [e.head]
+        # `bones` is a bone-id -> position dict on a real body, and a plain
+        # sequence in the tests; both shapes are accepted here.
+        bones = getattr(e, "bones", None) or {}
+        if isinstance(bones, dict):
+            for key in (PELVIS, SPINE2):
+                point = bones.get(key)
+                if point:
+                    points.append(point)
+        elif len(bones) > 1 and bones[1]:
+            points.append(bones[1])
+        origin = getattr(e, "origin", None)
+        if origin:
+            points.append(origin)
+        for point in points:
+            p = self.world_to_screen(cam[0], cam[1], point, w, h)
+            if p and 0 <= p[0] <= w and 0 <= p[1] <= h:
+                return True
+        return False
 
     def apply_vision(self, ents, cam, w: int, h: int,
                      hold: float | None = None) -> None:
@@ -540,25 +594,32 @@ class Game:
         """
         now = time.monotonic()
         tail = self.spot_hold if hold is None else hold
-        strict = spot_dense(self.mask_slot, self.bit_in, self.bit_hit)
+        strict = self.engine_dense()
         for e in ents:
             inside = False
             if cam is not None:
-                p = self.world_to_screen(cam[0], cam[1], e.head, w, h)
-                inside = bool(p) and 0 <= p[0] <= w and 0 <= p[1] <= h
+                inside = self.on_screen(e, cam, w, h)
             if inside:
                 with self.lock:
                     if len(self.spot_seen) > 256:
                         self.spot_seen.clear()
                     self.spot_seen[e.pawn] = now
-            # Measure the engine bit against our own eyes whenever we have both:
-            # this is what decides whether it may ever answer alone.
+            # Measure the engine bit against our own eyes whenever we have both.
+            # Both halves matter: how often it fires while we are looking at the
+            # body, and how often it fires while we are not. A bit that fires off
+            # screen is not our vision, however dense it is.
             raw = getattr(e, "mask", (0, 0))
-            if inside and self.mask_slot >= 0 and (raw[0] or raw[1]):
+            if self.mask_slot >= 0 and (raw[0] or raw[1]):
                 word = raw[1] if self.mask_slot >= 32 else raw[0]
-                self.bit_in += 1
-                if word & (1 << (self.mask_slot % 32)):
-                    self.bit_hit += 1
+                hit = bool(word & (1 << (self.mask_slot % 32)))
+                if inside:
+                    self.bit_in += 1
+                    if hit:
+                        self.bit_hit += 1
+                else:
+                    self.bit_out += 1
+                    if hit:
+                        self.bit_out_hit += 1
             if strict and e.spotted in (0, 1):
                 # Our own bit, and it has proved it keeps up, so this is
                 # "can *we* see him" - walls included. Believe it even when it

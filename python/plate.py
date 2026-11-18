@@ -189,17 +189,20 @@ def run_scan(game: Game):
 def run_hunt(game: Game, seconds: float = 60.0):
     """Find where this build keeps "can we see him", by watching it change.
 
-    The offset from the schema dump is not the whole story: the field is dead on
-    some builds and sparse on others, and the only thing that survives a patch is
-    the *shape* of the answer - a flag that is set on a body inside our frame and
-    clear on a body outside it, with a pair of words next to it. So watch the
-    object a body keeps at `m_entitySpottedState`, byte by byte, while bodies go
-    in and out of the frame, and rank every offset by that difference.
-    """
-    import array
-    import struct
+    A build can keep a field at the same address and stop writing it, and the
+    schema dump will not tell you which. What survives a patch is the *shape* of
+    the answer: a flag that is set on a body inside our frame, clear on a body
+    outside it, and - the part that decides everything - never set for a body we
+    are not looking at at all.
 
+    Ranking by "fires more often on screen" alone is what made this tool lie: a
+    team-scoped flag fires for everyone your teammates watch, scores 0.42, and
+    gets called ours. So specificity is what is reported and what is required,
+    and a byte that ever holds a value other than 0 or 1 is not a bool at all and
+    is thrown out before ranking.
+    """
     SIZE = 0x100
+    NEAR_PX = 150.0          # "we are aiming at him", a little wider than the fov
     me, team = game.local_player()
     if not me:
         print("hunt: no local player - join a round first")
@@ -212,10 +215,11 @@ def run_hunt(game: Game, seconds: float = 60.0):
         print("hunt: you are not on a team yet (menu or spectator) - the scan "
               "needs a round")
         return 2
+    cx, cy = w * 0.5, h * 0.5
     print(f"watching {seconds:.0f}s. look at enemies, then look away.\n")
 
-    # offset -> [ones_inside, inside, ones_outside, outside]
-    stats = [[0, 0, 0, 0] for _ in range(SIZE)]
+    # offset -> [ones_in, in_n, ones_out, out_n, near_on, near_n, not_bool]
+    stats = [[0, 0, 0, 0, 0, 0, 0] for _ in range(SIZE)]
     sweeps = 0
     t0 = time.monotonic()
     while time.monotonic() - t0 < seconds:
@@ -227,52 +231,139 @@ def run_hunt(game: Game, seconds: float = 60.0):
                              need_spotted=True)[0]
         sweeps += 1
         for e in ents:
+            inside = game.on_screen(e, cam, w, h)
             p = game.world_to_screen(cam[0], cam[1], e.head, w, h)
-            inside = bool(p) and 0 <= p[0] <= w and 0 <= p[1] <= h
+            near = bool(p) and math.dist(p, (cx, cy)) <= NEAR_PX
             blob = game.p.read(e.pawn + base, SIZE)
             if not blob:
                 continue
             for i in range(SIZE):
                 row = stats[i]
+                v = blob[i]
+                if v > 1:
+                    row[6] += 1
                 if inside:
                     row[1] += 1
-                    if blob[i] == 1:
+                    if v == 1:
                         row[0] += 1
                 else:
                     row[3] += 1
-                    if blob[i] == 1:
+                    if v == 1:
                         row[2] += 1
+                if near:
+                    row[5] += 1
+                    if v == 1:
+                        row[4] += 1
         time.sleep(0.03)
 
     rows = []
     for i in range(SIZE):
-        on, inn, out1, outn = stats[i]
-        if inn < 20 or outn < 20:
+        on, inn, out1, outn, near_on, near_n, bad = stats[i]
+        if bad or inn < 20 or outn < 20 or near_n < 20:
             continue
-        rows.append(((on / inn) - (out1 / outn), i, on, inn, out1, outn))
-    rows.sort(reverse=True)
+        on_rate = on / inn
+        off_rate = out1 / outn
+        near_rate = near_on / near_n
+        rows.append((on_rate, off_rate, near_rate, i, on, inn, out1, outn,
+                     near_n))
+    rows.sort(key=lambda r: (r[0] - r[1]), reverse=True)
     print(f"{sweeps} sweeps\n"
-          f"{'off':<8}{'set/on-screen':<16}{'on':<7}{'set/off':<10}{'off':<7}"
-          f"{'score':<8}verdict")
-    for score, i, on, inn, out1, outn in rows[:12]:
-        verdict = ("OURS - set only when we can see him" if score > 0.4
-                   else "team vision" if score < -0.1 else "")
-        print(f"+0x{i:03X}  {on:<16}{inn:<7}{out1:<10}{outn:<7}"
-              f"{score:<8.3f}{verdict}")
+          f"{'off':<8}{'on screen':<12}{'on':<7}{'off screen':<12}{'off':<7}"
+          f"{'aimed at':<11}{'verdict'}")
+    for on_rate, off_rate, near_rate, i, on, inn, out1, outn, near_n in rows[:12]:
+        if off_rate <= 0.05 and on_rate >= 0.5:
+            verdict = "OURS - quiet off screen"
+        elif off_rate > 0.15:
+            verdict = "leaks off screen: somebody else's eyes"
+        elif off_rate <= 0.05:
+            verdict = "ours but too rare to gate on"
+        else:
+            verdict = ""
+        print(f"+0x{i:03X}  {on_rate:<12.3f}{inn:<7}{off_rate:<12.3f}{outn:<7}"
+              f"{near_rate:<11.3f}{verdict}")
 
-    best = [r for r in rows if r[0] > 0.4 and r[2] >= 30]
+    best = [r for r in rows if r[1] <= 0.05 and r[0] >= 0.5 and r[2] >= 0.5]
     print()
     if not best:
-        print("no offset separates 'we see him' from 'we do not' on this build.")
+        print("no offset is both ours and dense on this build.")
         print("the gate stays on our own frame, which is what it is doing now.")
         return 0
-    score, off, on, inn, out1, outn = best[0]
-    blob_off = off
-    print(f"this build answers at pawn+0x{base + blob_off:X} "
-          f"({on}/{inn} on screen, {out1}/{outn} off).")
+    on_rate, off_rate, near_rate, off, on, inn, out1, outn, near_n = best[0]
+    print(f"this build answers at pawn+0x{base + off:X}: set {on_rate:.0%} of the "
+          f"time we can see him, {off_rate:.1%} of the time we cannot, "
+          f"{near_rate:.0%} of the time we are aiming at him.")
     print(f"put this in offsets.cfg to use it:\n")
-    print(f"    spotted_bSpotted=0x{blob_off:X}")
-    print(f"    spotted_bSpottedByMask=0x{blob_off + 4:X}")
+    print(f"    spotted_bSpotted=0x{off:X}")
+    print(f"    spotted_bSpottedByMask=0x{off + 4:X}")
+    return 0
+
+
+def run_gate(game: Game, seconds: float = 20.0):
+    """Why the gate refused a body you can see, live, per body.
+
+    "Sometimes it locks and sometimes it will not, with the enemy plainly in
+    front of me" is a statement about one boolean per body per frame. This prints
+    that boolean, the reason it came out that way, and the counters the decision
+    is made from - so the answer is a number instead of a feeling.
+    """
+    me, team = game.local_player()
+    if not me:
+        print("gate: no local player - join a round first")
+        return 2
+    w, h = client_size(game.p.pid)
+    if not team:
+        print("gate: you are not on a team yet - the gate needs a round")
+        return 2
+    print(f"local pawn 0x{me:X} team {team}  frame {w}x{h}  "
+          f"aim.vis unknown, the lived-in config decides")
+    print(f"watching {seconds:.0f}s. keep an enemy on screen, then off it.\n")
+    print(f"{'t':<6}{'idx':<5}{'hp':<5}{'on scr':<8}{'dorm':<6}{'engine':<8}"
+          f"{'ours':<6}{'gate':<6}reason")
+
+    t0 = time.monotonic()
+    last = 0.0
+    while time.monotonic() - t0 < seconds:
+        cam = game.camera(me, 0.0)
+        if cam is None:
+            time.sleep(0.05)
+            continue
+        ents = game.snapshot(team, me, include_team=False,
+                             need_spotted=True)[0]
+        strict = game.engine_dense()
+        game.apply_vision(ents, cam, w, h, hold=0.0)
+        now = time.monotonic() - t0
+        if now - last < 0.5:
+            time.sleep(0.02)
+            continue
+        last = now
+        for e in ents:
+            inside = game.on_screen(e, cam, w, h)
+            raw = getattr(e, "mask", (0, 0))
+            ours = "-"
+            if game.mask_slot >= 0 and (raw[0] or raw[1]):
+                word = raw[1] if game.mask_slot >= 32 else raw[0]
+                ours = str(1 if word & (1 << (game.mask_slot % 32)) else 0)
+            if strict:
+                reason = "engine bit decides"
+            elif e.dormant:
+                reason = "dormant: outside our PVS, refused"
+            elif inside:
+                reason = "on screen"
+            else:
+                reason = "off screen, refused"
+            print(f"{now:<6.1f}{e.index:<5}{e.health:<5}{str(inside):<8}"
+                  f"{int(bool(e.dormant)):<6}{e.spotted:<8}{ours:<6}"
+                  f"{e.spotted:<6}{reason}")
+        time.sleep(0.02)
+
+    rate = (game.bit_hit / game.bit_in) if game.bit_in else 0.0
+    leak = (game.bit_out_hit / game.bit_out) if game.bit_out else 0.0
+    print(f"\nmask slot {game.mask_slot}   on screen: our bit set {rate:.1%} "
+          f"({game.bit_hit}/{game.bit_in})")
+    print(f"{'':17}off screen: our bit set {leak:.1%} "
+          f"({game.bit_out_hit}/{game.bit_out})")
+    print(f"engine decides alone: {game.engine_dense()} (needs 33% on screen, "
+          f"under 2% off screen)")
     return 0
 
 
@@ -1098,12 +1189,14 @@ def run_selftest() -> int:
 
     # And it never refuses what is on screen, whatever the engine flag says: a
     # gate that goes quiet on a patched build is an aimbot that never fires.
-    class _VisStub:
+    class _VisStub(Game):
         mask_slot = -1
         spot_hold = 1.2
         spot_engine = 0
         bit_in = 0
         bit_hit = 0
+        bit_out = 0
+        bit_out_hit = 0
         lock = threading.RLock()
 
         def __init__(self):
@@ -1168,6 +1261,39 @@ def run_selftest() -> int:
     Game.apply_vision(stub, [few], ((0.0, 0.0, 0.0), (0.0, 0.0)), 100, 100)
     check(few.spotted == 1,
           "a bit proved on too few samples is not trusted either", "20 < 150")
+    # Specificity is the other half of trust, and it is the half that was
+    # missing. A bit that also fires for bodies nowhere near our screen is
+    # somebody else's eyes - on this build the team's - so it is dense enough to
+    # pass the rate test and wrong every time it answers. A gate on it is the
+    # reported symptom: locks when a teammate happens to be watching, refuses the
+    # enemy standing in the open otherwise.
+    stub.mask_slot = 7
+    stub.bit_in, stub.bit_hit = 400, 300          # dense enough
+    stub.bit_out, stub.bit_out_hit = 400, 180     # and leaking off screen
+    leaky = _VisBody(11, (0.0, 0.0, 0.0), spotted=0)
+    Game.apply_vision(stub, [leaky], ((0.0, 0.0, 0.0), (0.0, 0.0)), 100, 100)
+    check(leaky.spotted == 1,
+          "a dense bit that also fires off screen never decides", "team vision")
+    stub.bit_out, stub.bit_out_hit = 400, 2       # dense and quiet off screen
+    trusted = _VisBody(12, (0.0, 0.0, 0.0), spotted=0)
+    Game.apply_vision(stub, [trusted], ((0.0, 0.0, 0.0), (0.0, 0.0)), 100, 100)
+    check(trusted.spotted == 0,
+          "a dense bit that stays quiet off screen decides alone", "")
+    stub.bit_in, stub.bit_hit = 0, 0
+    stub.bit_out, stub.bit_out_hit = 0, 0
+    # A close enemy's head leaves the top of the frame while his chest fills the
+    # middle of it. A head-only test refuses exactly the man standing in front of
+    # you, which reads as "it will not lock even though I can see him".
+    class _EdgeStub(_VisStub):
+        def world_to_screen(self, eye, ang, point, w, h):
+            return None if point[2] > 0.0 else (50.0, 50.0)
+
+    edge = _EdgeStub()
+    close = _VisBody(21, (0.0, 0.0, 1.0))
+    close.bones = ((0.0, 0.0, 1.0), (0.0, 0.0, -1.0))
+    Game.apply_vision(edge, [close], ((0.0, 0.0, 0.0), (0.0, 0.0)), 100, 100)
+    check(close.spotted == 1,
+          "a body whose head is off the top is still on screen", "pelvis")
     stub.bit_in, stub.bit_hit = 0, 0
     # And the mask decides when it can be keyed for us: our own bit at index 10
     # with only bit 9 set is somebody else.
@@ -1474,9 +1600,21 @@ MODES = {
     "--spotted": "the visibility read, and which mask bit is you",
     "--doctor": "every stage the aim needs, live, with a verdict",
     "--hunt": "find the spotted flag on this build by watching it change",
+    "--gate": "per body: why the gate refused a man you can see",
     "--version": "print the version and exit",
     "--help": "this list",
 }
+
+
+def mode_seconds(argv, flag: str, default: float) -> float:
+    """`--flag=12` -> 12.0. Anything unparseable keeps the default."""
+    for arg in argv:
+        if arg.startswith(flag + "="):
+            try:
+                return float(arg.split("=", 1)[1])
+            except ValueError:
+                return default
+    return default
 
 
 def usage() -> str:
@@ -1498,7 +1636,7 @@ def main(argv):
         print(usage())
         return 0
     unknown = [a for a in argv if a.startswith("-") and a not in MODES
-               and not a.startswith("--hunt=")]
+               and not a.startswith("--hunt=") and not a.startswith("--gate=")]
     if unknown:
         print(f"{BRAND}: unknown option {unknown[0]}")
         print()
@@ -1542,14 +1680,9 @@ def main(argv):
         if "--doctor" in argv:
             return run_doctor(game, cfg)
         if any(a == "--hunt" or a.startswith("--hunt=") for a in argv):
-            secs = 60.0
-            for other in argv:
-                if other.startswith("--hunt="):
-                    try:
-                        secs = float(other.split("=", 1)[1])
-                    except ValueError:
-                        pass
-            return run_hunt(game, secs)
+            return run_hunt(game, mode_seconds(argv, "--hunt", 60.0))
+        if any(a == "--gate" or a.startswith("--gate=") for a in argv):
+            return run_gate(game, mode_seconds(argv, "--gate", 20.0))
         return run_overlay(cfg, game)
     finally:
         proc.close()
