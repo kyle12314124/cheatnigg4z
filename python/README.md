@@ -417,6 +417,49 @@ raw 11  aim idx 20 px 12.4  aimable 5  dx +4,-1  dpp 0.0220  drops [dead x1]
     the fallback does. A real wall test means parsing the map's collision and
     tracing against it, which is a separate build.
 
+    ### Where the map trace stands
+
+    A wall test needs the map's own collision geometry and a ray against it. What
+    has been mapped so far, all of it measured on the installed client:
+
+    ```
+    map archive     game/csgo/maps/de_dust2.vpk, 262,476,433 bytes
+    container       VPK v2: 28-byte header, 36,011-byte tree, 632 entries
+    payload base    byte 44,197. Entry offsets are contiguous from 0 and their
+                    lengths sum to the declared data size exactly, so the base
+                    and the walk are both right.
+    collision       maps/de_dust2/world_physics.vmdl_c   21,843,224 bytes
+    visibility      maps/de_dust2/world_visibility.vvis_c  3,902,072 bytes
+    ```
+
+    The collision file is not geometry at the byte level. Its first 523,772
+    bytes are raw, the rest is two zstd frames (`28 b5 2f fd`) that expand to
+    2,936,294 and 46,593,900 bytes, and the file's tail is an uncompressed
+    block dictionary: `PHYS` 1,901, `CTRL` 183, `RED2` 1,000, `DATA` 868 bytes
+    at offsets 44 / 1,936 / 2,116 / 3,112, plus a KV3 document that ends in
+    `DD EE FF` and carries `m_physInfo`, `m_vHullMin`, `m_nFlags`.
+
+    Inside the 49.5 MB the collision mesh itself is not a plain array. Scanned
+    for it directly:
+
+    ```
+    float32 triples, 12-byte stride     best 1 MB bucket was 0.092 triangle-like
+    float32 planes, 16-byte stride      best bucket 0.043 unit-normal-like
+    int16 triples, 6 / 8-byte stride    no scale beat chance (0.55 - 0.66 either way)
+    block tags PHYS/CTRL/DATA/MDAT      absent from the expanded bytes
+    ```
+
+    So the expanded payload holds further-compressed or quantised sub-resources,
+    and reading it means implementing Valve's compiled-resource block layout plus
+    whatever the hull stream is — the same ground ValveResourceFormat covers in
+    several thousand lines of C#, by hand, in standard-library Python, with no
+    network access to the spec. That is a research project, not a patch, and a
+    half-correct parser is worse than none: it would call a body behind a wall
+    visible and a body in the open blocked.
+
+    Until that changes, **only when spotted** is honest about what it is: the
+    body must be awake and in front of you. It is not a wall test.
+
 ## Layout
 
 ```
