@@ -363,6 +363,13 @@ class Overlay:
         self.canvas.create_rectangle(x0, y0, x1, y1, fill=colour, outline="",
                                      stipple=stipple)
 
+    def solid(self, x0, y0, x1, y1, colour):
+        """An opaque rectangle: name plates need a background that reads over
+        any wall, which the stippled fill does not give."""
+        if x1 - x0 < 0.5 or y1 - y0 < 0.5:
+            return
+        self.canvas.create_rectangle(x0, y0, x1, y1, fill=colour, outline="")
+
     def oval(self, x0, y0, x1, y1, outline="", width=1, fill="", dash=None):
         self.canvas.create_oval(x0, y0, x1, y1, outline=outline, width=width,
                                 fill=fill, dash=dash)
@@ -472,6 +479,7 @@ ENUMS = {
     "vis_mode": ["all", "fade", "seen only"],
     "aim_bone": ["head", "neck", "chest", "pelvis"],
     "radar_corner": ["top-left", "top-right", "bottom-left", "bottom-right"],
+    "snapline_from": ["bottom", "crosshair"],
 }
 
 SLIDERS = {
@@ -507,6 +515,15 @@ NOTES = {
     "aim_bone": "which bone the solver goes for. falls back down the chain when\nthe skeleton is partial.",
     "trigger_burst": "0 is a plain held trigger. above 0 fires that many clicks\nper press.",
     "sens": "the real ratio is measured at runtime, so these only seed it.",
+    "dist_fade": "dims a box as it approaches the max distance instead of\npopping it off at the line.",
+    "flags": "short tags above the name: S scoped, DF defusing, K defuser,\nH helmet, F flashed. each needs its offset in offsets.cfg.",
+    "ammo": "rounds in the magazine, read from the active weapon. needs\nm_iClip1 in offsets.cfg.",
+    "spectators": "names of players currently watching you. needs\nm_hObserverTarget or m_hObserverPawn.",
+    "radar_bomb": "marks the planted C4 on the radar when one is down.",
+    "radar_cone": "draws the live view wedge on the radar.",
+    "snaplines": "a line from the screen edge to each body's feet.",
+    "name_bg": "a solid plate behind each name so it reads over bright walls.",
+    "skeleton_health": "tint the skeleton by health instead of one colour.",
 }
 
 
@@ -1189,6 +1206,9 @@ class Menu:
         self.vars[attr] = var
         self.switches = getattr(self, "switches", {})
         self.switches[attr] = switch
+        note = NOTES.get(attr)
+        if note:
+            self._note(parent, note)
 
     def _enum(self, parent, attr, text):
         row = self._row(parent, text)
@@ -1387,19 +1407,27 @@ class Menu:
         self._toggle(page, "skeleton", "skeleton")
         self._toggle(page, "head_dot", "head dot")
         self._toggle(page, "eye_ray", "eye ray")
+        self._toggle(page, "snaplines", "snaplines")
+        self._enum(page, "snapline_from", "snapline from")
+        self._toggle(page, "target_line", "target line")
 
         self._section(page, "Info")
         self._toggle(page, "health", "health bar")
         self._toggle(page, "health_num", "health number")
         self._toggle(page, "armour", "armour bar")
         self._toggle(page, "names", "names")
+        self._toggle(page, "name_bg", "name plate")
         self._toggle(page, "distance", "distance")
         self._toggle(page, "weapon", "weapon")
+        self._toggle(page, "ammo", "ammo")
+        self._toggle(page, "flags", "flags")
+        self._toggle(page, "skeleton_health", "health skeleton")
 
         self._section(page, "Filter")
         self._toggle(page, "teammates", "draw teammates")
         self._enum(page, "vis_mode", "visibility")
         self._toggle(page, "offscreen", "offscreen arrows")
+        self._toggle(page, "dist_fade", "fade with distance")
         self._slider(page, "max_dist_m", "max distance")
         self._slider(page, "ghost_ms", "ghost box")
         self._slider(page, "fov_override", "fov override")
@@ -1424,6 +1452,8 @@ class Menu:
         self._slider(page, "radar_size", "size")
         self._slider(page, "radar_zoom", "zoom")
         self._toggle(page, "radar_rotate", "rotate with view")
+        self._toggle(page, "radar_cone", "view cone")
+        self._toggle(page, "radar_bomb", "bomb marker")
         self._note(page, "rotate keeps your facing up, like the game's own radar.\n"
                          "without it, north is up.")
 
@@ -1490,6 +1520,7 @@ class Menu:
         self._toggle(page, "watermark", "watermark")
         self._toggle(page, "crosshair", "crosshair")
         self._toggle(page, "hit_marker", "hit marker")
+        self._toggle(page, "spectators", "spectator list")
 
         self._section(page, "Sensitivity")
         self._slider(page, "sens", "game sens")

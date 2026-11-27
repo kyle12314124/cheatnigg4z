@@ -29,6 +29,13 @@ FIELDS = [
     ("flags", "esp.flags", "bool", False),
     ("head_dot", "esp.head_dot", "bool", True),
     ("eye_ray", "esp.eye_ray", "bool", False),
+    ("snaplines", "esp.snaplines", "bool", False),
+    ("snapline_from", "esp.snapline_from", "int", 0),   # 0 bottom, 1 crosshair
+    ("target_line", "esp.target_line", "bool", False),
+    ("name_bg", "esp.name_bg", "bool", False),
+    ("skeleton_health", "esp.skeleton_health", "bool", False),
+    ("ammo", "esp.ammo", "bool", False),
+    ("dist_fade", "esp.dist_fade", "bool", True),
     ("teammates", "esp.teammates", "bool", True),
     ("max_dist_m", "esp.max_dist_m", "float", 0.0),
     ("ghost_ms", "esp.ghost_ms", "float", 3000.0),
@@ -45,6 +52,8 @@ FIELDS = [
     ("radar_size", "radar.size", "float", 190.0),
     ("radar_zoom", "radar.zoom", "float", 1.6),
     ("radar_rotate", "radar.rotate", "bool", True),
+    ("radar_bomb", "radar.bomb", "bool", True),
+    ("radar_cone", "radar.cone", "bool", True),
 
     # -- aim -------------------------------------------------------------
     ("aim_on", "aim.on", "bool", False),
@@ -84,6 +93,7 @@ FIELDS = [
     ("crosshair", "misc.crosshair", "bool", False),
     ("watermark", "misc.watermark", "bool", True),
     ("hit_marker", "misc.hit_marker", "bool", True),
+    ("spectators", "misc.spectators", "bool", False),
     ("stream_key", "misc.stream_key", "int", 0),
 ]
 

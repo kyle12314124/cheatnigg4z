@@ -54,9 +54,11 @@ python plate.py --scan      raw entity-list walk, chunk by chunk
 python plate.py --why       every candidate with the reason it was dropped
 python plate.py --dump      every non-null slot, nothing filtered
 python plate.py --spotted   the visibility read: learns which mask bit is you
+python plate.py --update    fetch the current dump and rewrite offsets.cfg
+python plate.py --no-update skip the automatic refresh for this run
 ```
 
-`--selftest` is the first thing to run after installing Python. 94 checks, no
+`--selftest` is the first thing to run after installing Python. 98 checks, no
 game required: the projection, the aim sign against the projection, the config
 round-trip, the anchor parser, the pitch detector, that every module imports, and
 that every internal call matches its definition.
@@ -189,6 +191,17 @@ like an offset nobody had filled in:
   box-drawing garbage that still passed a printable check, so names "worked" and
   were unreadable. The reader follows the pointer, with the old inline wide read
   kept as the fallback.
+
+## Offsets refresh themselves
+
+`plate.py` fetches the current public dump on startup (a2x/cs2-dumper, raw with
+a jsDelivr mirror), maps every field onto the keys this build reads, and prepends
+the values to `offsets.cfg`; the old values stay as fallbacks. Anchors are still
+validated against the live process, so a dump from a newer build cannot hijack a
+working one. ETag keeps the check cheap, the dump is cached for 30 minutes under
+`python/_offsets_cache/`, and the previous file is saved as
+`_offsets_cache/offsets.cfg.bak`. `--update` forces a refresh and prints the
+diff; `--no-update` skips it for a run.
 
 ## How the overlay works
 

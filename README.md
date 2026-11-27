@@ -51,6 +51,8 @@ python plate.py --ceiling   how long one read frame actually takes
 python plate.py --scan      raw entity-list walk, chunk by chunk
 python plate.py --why       every candidate with the reason it was dropped
 python plate.py --dump      every non-null slot, nothing filtered
+python plate.py --update    fetch the current dump and rewrite offsets.cfg
+python plate.py --no-update skip the automatic refresh for this run
 ```
 
 Run `--selftest` first after installing Python. If it passes, the machine is
@@ -80,6 +82,18 @@ dwEntityList 27130E8, 21BD9A0
 the optional feature fields still unset. Fill those from a dump of your own build
 and armour, gear flags, weapon names and the bomb timer light up without touching
 code.
+
+### They refresh themselves
+
+On startup the overlay asks
+[a2x/cs2-dumper](https://github.com/a2x/cs2-dumper) for the current
+`client_dll.json` and `offsets.json`, maps the schema fields onto the keys this
+build reads, and prepends the fresh values to `offsets.cfg`. Old values stay
+behind as fallbacks, so a stale file still works. The fetch is ETag-revalidated,
+cached for 30 minutes in `python/_offsets_cache/`, and an offline launch keeps
+the last good dump. `python plate.py --update` forces it and prints the diff;
+`--no-update` skips it for one run. The previous file is kept as
+`_offsets_cache/offsets.cfg.bak`.
 
 ## Docs
 

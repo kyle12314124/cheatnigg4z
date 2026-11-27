@@ -47,6 +47,7 @@ class DemoGame:
         self.ctrls = []
         self.raw_client = 4
         self.names = {}
+        self.bomb_pos = None
 
     @property
     def pitch_in_use(self) -> int:
@@ -98,7 +99,8 @@ class DemoGame:
 
     def snapshot(self, team: int, me: int, include_team: bool = True,
                  need_spotted: bool = False, need_weapon: bool = False,
-                 need_armour: bool = False):
+                 need_armour: bool = False, need_flags: bool = False,
+                 need_ammo: bool = False):
         t = time.monotonic() - self.t0
         out = []
         for i in range(4):
@@ -123,6 +125,9 @@ class DemoGame:
             e.eye_ang = (0.0, 30.0 * math.sin(t * 0.7 + i), 0.0)
             e.armour = 100 - i * 20
             e.weapon = DEMO_WEAPONS[i]
+            e.ammo = 30 - i * 5
+            e.flags = {"scoped": i == 1, "helmet": i % 2 == 0,
+                       "defuser": i == 0, "flashed": i == 3}
             out.append(e)
         if not include_team:
             out = [e for e in out if not e.friendly]

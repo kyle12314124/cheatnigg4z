@@ -75,8 +75,8 @@ class Entity:
 
     __slots__ = ("index", "pawn", "health", "team", "life", "origin", "head",
                  "bones", "dormant", "friendly", "known_team", "by_class",
-                 "armour", "spotted", "mask", "weapon", "eye", "eye_ang",
-                 "name",
+                 "armour", "spotted", "mask", "weapon", "ammo", "flags", "eye",
+                 "eye_ang", "name",
                  "dist", "last_seen")
 
     def __init__(self, index: int, pawn: int):
@@ -96,6 +96,8 @@ class Entity:
         self.spotted = -1          # -1: nobody asked, or the read is untrusted
         self.mask = (0, 0)         # m_bSpottedByMask, both words
         self.weapon = ""
+        self.ammo = -1
+        self.flags: dict[str, bool] = {}
         self.eye = None
         self.eye_ang = None
         self.name = ""
@@ -125,6 +127,7 @@ class Game:
         self.snap_cache: dict[tuple, tuple[float, list, list]] = {}
         self.bomb = None            # (blow_at, defuse_at, defused, being_defused)
         self.bomb_at = 0.0
+        self.bomb_pos = None        # world position of the planted C4, for radar
         self._tans = None           # (when, (tan_h, tan_v)) fallback projection
         self._layout = None         # (when, (source, offset, flip) or None)
         self._vp = None             # (when, (matrix, flip, source, offset))
@@ -209,6 +212,15 @@ class Game:
         if name in ("dwLocalPlayerPawn", "dwLocalPlayerController"):
             return self.looks_like_entity(ptr)
         return True
+
+    def anchor_live(self, name: str) -> bool:
+        """True when at least one candidate for this anchor validates now.
+
+        The updater uses this after a patch: a file full of candidates that all
+        fail is the signal to refetch, while one good candidate means the file
+        already works and no network is needed."""
+        return any(self._valid(name, value)
+                   for value in self.off.candidates(name))
 
     def reset_anchors(self):
         with self.lock:
@@ -492,18 +504,22 @@ class Game:
         v = self.p.u8(pawn + off)
         return v if 0 <= v <= 100 else -1
 
-    def weapon_of(self, pawn: int) -> str:
+    def weapon_entity(self, pawn: int) -> int:
+        """The active weapon entity, or 0 when the chain is incomplete."""
         services = self.off.optional("m_pWeaponServices")
         handle = self.off.optional("m_hActiveWeapon")
         if not services or not handle:
-            return ""
+            return 0
         svc = self.p.u64(pawn + services)
         if not svc:
-            return ""
+            return 0
         idx = self.p.u32(svc + handle) & 0xFFF
         if not idx:
-            return ""
-        ent = self.entity(idx)
+            return 0
+        return self.entity(idx)
+
+    def weapon_of(self, pawn: int) -> str:
+        ent = self.weapon_entity(pawn)
         if not ent:
             return ""
         attr = self.off.optional("m_AttributeManager")
@@ -520,6 +536,94 @@ class Game:
             return ""
         return WEAPONS.get(sid) or f"w{sid}"
 
+    def ammo_of(self, pawn: int) -> int:
+        """Rounds in the magazine, or -1 when the field is unset/unreadable."""
+        clip = self.off.optional("m_iClip1")
+        if not clip:
+            return -1
+        ent = self.weapon_entity(pawn)
+        if not ent:
+            return -1
+        v = self.p.i32(ent + clip)
+        return v if 0 <= v <= 999 else -1
+
+    def flags_of(self, pawn: int) -> dict:
+        """Small state bits the ESP can print, each only when its offset exists.
+
+        Nothing here is required: an unset key simply drops the flag, so the
+        label stays clean on a build where the optional fields were never filled.
+        """
+        flags: dict[str, bool] = {}
+        scoped = self.off.optional("m_bIsScoped")
+        if scoped:
+            flags["scoped"] = self.p.u8(pawn + scoped) == 1
+        defusing = self.off.optional("m_bIsDefusing")
+        if defusing:
+            flags["defusing"] = self.p.u8(pawn + defusing) == 1
+        flash = self.off.optional("m_flFlashDuration")
+        if flash:
+            flags["flashed"] = self.p.f32(pawn + flash) > 0.05
+        services = self.off.optional("m_pItemServices")
+        defuser = self.off.optional("m_bHasDefuser")
+        helmet = self.off.optional("m_bHasHelmet")
+        if services and (defuser or helmet):
+            svc = self.p.u64(pawn + services)
+            if svc:
+                if defuser:
+                    flags["defuser"] = self.p.u8(svc + defuser) == 1
+                if helmet:
+                    flags["helmet"] = self.p.u8(svc + helmet) == 1
+        return flags
+
+    def spectators(self, me: int) -> list:
+        """Names of players currently watching us, best effort.
+
+        The observer target lives on the pawn (and, on some builds, on the
+        controller); both are tried, and a missing offset returns an empty list
+        rather than a wrong one. Only dead players observe, so this is quiet
+        while everyone is alive - which is exactly when it should be.
+        """
+        target_off = (self.off.optional("m_hObserverTarget")
+                      or self.off.optional("m_hObserverPawn"))
+        if not me or not target_off:
+            return []
+        pawn_off = self.off.m_hPlayerPawn
+        names = self.names or self.controller_names()
+        out = []
+        with self.lock:
+            controllers = list(self.ctrls)
+        for c in controllers:
+            player = self.entity(self.p.u32(c.pawn + pawn_off) & 0x7FFF) \
+                if pawn_off else 0
+            if player == me:
+                continue
+            watching = False
+            for base in (player, c.pawn):
+                if not base:
+                    continue
+                handle = self.p.u32(base + target_off) & 0x7FFF
+                if handle and self.entity(handle) == me:
+                    watching = True
+                    break
+            if watching:
+                out.append(names.get(player) or self._controller_name(c.pawn)
+                           or f"#{c.index}")
+        return out
+
+    def _controller_name(self, controller: int) -> str:
+        """One controller's sanitised name, the same read `controller_names`
+        does; split out because a spectator's pawn may already be gone."""
+        name_off = self.off.m_sSanitizedPlayerName
+        if not name_off:
+            return ""
+        text = ""
+        ptr = self.p.u64(controller + name_off)
+        if HEAP_LO <= ptr < HEAP_HI:
+            text = self.p.astr(ptr, 32)
+        if not text:
+            text = self.p.wstr(controller + name_off, 32)
+        return text if text and text.isprintable() else ""
+
     def controller_names(self) -> dict:
         """pawn pointer -> sanitised player name, from the controller objects.
 
@@ -528,8 +632,7 @@ class Game:
         here and their `m_hPlayerPawn` handle is followed back to a pawn."""
         names = {}
         pawn_off = self.off.m_hPlayerPawn
-        name_off = self.off.m_sSanitizedPlayerName
-        if not pawn_off or not name_off:
+        if not pawn_off or not self.off.m_sSanitizedPlayerName:
             return names
         with self.lock:
             controllers = list(self.ctrls)
@@ -545,13 +648,8 @@ class Game:
             # UTF-16 gave box-drawing garbage that still passed a printable
             # check, so the names were "working" and unreadable. A build that
             # stores the characters inline falls through to the wide read.
-            text = ""
-            ptr = self.p.u64(c.pawn + name_off)
-            if HEAP_LO <= ptr < HEAP_HI:
-                text = self.p.astr(ptr, 32)
-            if not text:
-                text = self.p.wstr(c.pawn + name_off, 32)
-            if text and text.isprintable():
+            text = self._controller_name(c.pawn)
+            if text:
                 names[pawn] = text
         return names
 
@@ -719,14 +817,16 @@ class Game:
 
     def snapshot(self, team: int, me: int, include_team: bool = True,
                  need_spotted: bool = False, need_weapon: bool = False,
-                 need_armour: bool = False):
+                 need_armour: bool = False, need_flags: bool = False,
+                 need_ammo: bool = False):
         """(entities, drops) - everything the draw and the aim need, plus the
         reason each candidate was left out.
 
         Cached for 4 ms: the aim thread asks 250 times a second and the renderer
         as fast as the loop allows, and both would otherwise pay for the same
         reads twice."""
-        key = (team, me, include_team, need_spotted, need_weapon, need_armour)
+        key = (team, me, include_team, need_spotted, need_weapon, need_armour,
+               need_flags, need_ammo)
         now = time.monotonic()
         with self.lock:
             hit = self.snap_cache.get(key)
@@ -797,8 +897,12 @@ class Game:
                 e.spotted, e.mask = self.spotted(c.pawn)
             if need_weapon:
                 e.weapon = self.weapon_of(c.pawn)
+            if need_ammo:
+                e.ammo = self.ammo_of(c.pawn)
             if need_armour:
                 e.armour = self.armour_of(c.pawn)
+            if need_flags:
+                e.flags = self.flags_of(c.pawn)
             out.append(e)
 
         with self.lock:
@@ -1191,10 +1295,11 @@ class Game:
     # -- bomb -------------------------------------------------------------
 
     def read_bomb(self):
-        """(seconds_left, defuse_seconds, defused, being_defused) or None.
+        """(seconds_left, defuse_left, defused, being_defused) or None.
 
         Needs the optional C4 fields; with them unset this returns None and the
-        panel simply does not draw a timer."""
+        panel simply does not draw a timer. The position is cached alongside it
+        so the radar can mark the plant without a second read."""
         blow_off = self.off.optional("m_flC4Blow")
         if not blow_off or not self.off.get("dwPlantedC4"):
             return None
@@ -1203,13 +1308,12 @@ class Game:
             return self.bomb
         self.bomb_at = now
         root = self.p.module_ptr(self.anchor("dwPlantedC4"))
-        if not root:
-            self.bomb = None
-            return None
-        ent = self.p.u64(root)
+        ent = self.p.u64(root) if root else 0
         if not ent:
             self.bomb = None
+            self.bomb_pos = None
             return None
+        self.bomb_pos = self.origin_of(ent)
         raw = self.p.read(ent + blow_off, 4)
         if raw is None:
             self.bomb = None
@@ -1217,10 +1321,25 @@ class Game:
         blow = struct.unpack("<f", raw)[0]
         gv = self.off.get("dwGlobalVars")
         curtime = self.p.f32(self.p.module_ptr(gv) + 0x30) if gv else 0.0
+
+        defused_off = self.off.optional("m_bBombDefused")
+        defused = bool(defused_off and self.p.u8(ent + defused_off))
+        if defused:
+            self.bomb = (0.0, 0.0, True, False)
+            return self.bomb
+
+        being_off = self.off.optional("m_bBeingDefused")
+        being = bool(being_off and self.p.u8(ent + being_off))
+        defuse_left = 0.0
+        dcd = self.off.optional("m_flDefuseCountDown")
+        if being and dcd and curtime:
+            d = self.p.f32(ent + dcd) - curtime
+            if 0.0 < d < 90.0:
+                defuse_left = d
+
         left = blow - curtime if curtime else 0.0
         if not (0.0 < left < 90.0):
             self.bomb = None
             return None
-        result = (left, 0.0, False, False)
-        self.bomb = result
-        return result
+        self.bomb = (left, defuse_left, False, being)
+        return self.bomb

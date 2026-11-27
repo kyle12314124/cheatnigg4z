@@ -51,6 +51,8 @@ class Renderer:
         self._last_cam = None
         self.frame_no = 0
         self.dt = 0.0
+        self._spec_at = 0.0
+        self._spec: list[str] = []
 
     # -- easing -----------------------------------------------------------
 
@@ -145,8 +147,10 @@ class Renderer:
         need_vis = cfg.vis_mode != 0
         ents, drops = g.snapshot(team, me, include_team=cfg.teammates,
                                  need_spotted=need_vis,
-                                 need_weapon=cfg.weapon,
-                                 need_armour=cfg.armour)
+                                 need_weapon=cfg.weapon or cfg.ammo,
+                                 need_armour=cfg.armour or cfg.flags,
+                                 need_flags=cfg.flags,
+                                 need_ammo=cfg.ammo)
         live = set()
         now = time.monotonic()
 
@@ -173,6 +177,8 @@ class Renderer:
             self._radar(me, team, ents, eye, ang)
         if cfg.watermark:
             self._watermark(w, h)
+        if cfg.spectators:
+            self._spectators(w, h)
         self._trace(me, team, ents, drops)
 
     # -- one body ---------------------------------------------------------
@@ -203,17 +209,31 @@ class Renderer:
         if cfg.vis_mode == 1 and not e.spotted:
             alpha = 0.45
             base = shade(base, 0.55)
-        colour = rgb(base)
+        if cfg.dist_fade and cfg.max_dist_m > 0:
+            # Fade toward the cutoff instead of popping a box off at the line.
+            dm = e.dist * 0.01905
+            near = cfg.max_dist_m * 0.8
+            if dm > near:
+                span = max(1.0, cfg.max_dist_m - near)
+                alpha *= max(0.12, 1.0 - (dm - near) / span)
+        colour = rgb(shade(base, alpha))
         if e.spotted:
             self.visible += 1
 
+        if cfg.snaplines:
+            self._snapline(pf, w, h, colour)
+        if locked and cfg.target_line:
+            ov.line(w * 0.5, h * 0.5, ph[0], ph[1],
+                    rgb(cfg.colour("col_target")), 1, dash=(2, 5))
         if cfg.box_fill:
             ov.fill(x0, y0, x1, y1, rgb(shade(base, 0.22)))
         if cfg.box:
             self._box(x0, y0, x1, y1, colour, cfg.box_outline)
         if cfg.skeleton and e.bones:
-            self._skeleton(e, eye, ang, w, h,
-                           rgb(shade(cfg.colour("col_skeleton"), alpha)))
+            skel = (rgb(health_colour(max(0.0, min(1.0, e.health / 100.0))))
+                    if cfg.skeleton_health
+                    else rgb(shade(cfg.colour("col_skeleton"), alpha)))
+            self._skeleton(e, eye, ang, w, h, skel)
         if cfg.head_dot:
             r = max(1.5, min(4.0, height * 0.035))
             ov.oval(ph[0] - r, ph[1] - r, ph[0] + r, ph[1] + r, colour, 1)
@@ -231,7 +251,22 @@ class Renderer:
         if cfg.weapon and e.weapon:
             ov.text(x0, y1 + 2, e.weapon, rgb(cfg.colour("col_text")),
                     anchor="w", shadow=True)
+        if cfg.ammo and e.ammo >= 0:
+            ov.text(x0, y1 + (13 if cfg.weapon and e.weapon else 2),
+                    f"ammo {e.ammo}", rgb(cfg.colour("col_text")),
+                    anchor="w", shadow=True)
         return True
+
+    def _snapline(self, foot, w, h, colour):
+        """A thin line from the screen edge to the body's feet.
+
+        Bottom-centre or crosshair, per config. It is the cheapest way to keep
+        track of a body at the edge of vision without moving the view."""
+        if self.cfg.snapline_from == 1:
+            ox, oy = w * 0.5, h * 0.5
+        else:
+            ox, oy = w * 0.5, h
+        self.ov.line(ox, oy, foot[0], foot[1], colour, 1)
 
     def _box(self, x0, y0, x1, y1, colour, outline: bool):
         ov = self.ov
@@ -292,6 +327,11 @@ class Renderer:
         ov.fill(hx, y0, hx + bar_w, y1, "#0b0d10")
         top = y1 - (y1 - y0) * frac
         ov.fill(hx, top, hx + bar_w, y1, rgb(health_colour(frac)))
+        # Quarter ticks: the bar reads at a glance, the ticks read exactly.
+        if height > 34:
+            for q in (0.25, 0.5, 0.75):
+                ty = y1 - (y1 - y0) * q
+                ov.line(hx, ty, hx + bar_w, ty, "#05070a", 1)
         if self.cfg.health_num and height > 26:
             ov.text(x0 - 4, y1, str(e.health), rgb(self.cfg.colour("col_text")),
                     anchor="e", shadow=True)
@@ -309,18 +349,39 @@ class Renderer:
         ov = self.ov
         text_col = rgb(self.cfg.colour("col_text"))
         name = e.name or f"#{e.index}"
+        if self.cfg.name_bg:
+            # A solid pill keeps a bright name legible over a bright wall. The
+            # width is estimated from the mono font, which is close enough that
+            # the pill never trails a long name.
+            tw = max(26.0, len(name) * 6.2 + 8.0)
+            ov.solid(x0 - 2, y0 - 20, x0 + tw, y0 - 3, "#0b0e12")
         ov.text(x0, y0 - 11, name, text_col, anchor="w", shadow=True)
-        if height > 40:
-            bits = []
-            if e.friendly:
-                bits.append("TM")
-            if e.spotted:
-                bits.append("V")
-            if e.dormant:
-                bits.append("D")
-            if bits:
-                ov.text(x0, y0 - 22, " ".join(bits), colour, anchor="w",
-                        shadow=True)
+        bits = self._bits(e)
+        if bits and height > 34:
+            ov.text(x0, y0 - (33 if self.cfg.name_bg else 22), " ".join(bits),
+                    colour, anchor="w", shadow=True)
+
+    def _bits(self, e):
+        """Short flags, only for data that exists this frame."""
+        bits = []
+        if e.friendly:
+            bits.append("TM")
+        if e.spotted == 1:
+            bits.append("V")
+        if e.dormant:
+            bits.append("D")
+        flags = e.flags or {}
+        if flags.get("scoped"):
+            bits.append("S")
+        if flags.get("defusing"):
+            bits.append("DF")
+        if flags.get("defuser"):
+            bits.append("K")
+        if flags.get("helmet"):
+            bits.append("H")
+        if flags.get("flashed"):
+            bits.append("F")
+        return bits
 
     # -- extras -----------------------------------------------------------
 
@@ -350,21 +411,28 @@ class Renderer:
                            cx + box_w * 0.5, max(ph[1], pf[1]), "#7d8188")
 
     def _arrow(self, e, eye, ang, w, h):
-        """A chevron on the screen edge pointing at a body behind the camera."""
+        """A chevron clamped to the screen edge, pointing at a body behind."""
         dx = e.origin[0] - eye[0]
         dy = e.origin[1] - eye[1]
         want_yaw = math.degrees(math.atan2(dy, dx))
-        rel = norm_deg(want_yaw - ang[1])
+        rel = math.radians(norm_deg(want_yaw - ang[1]))
+        # Direction on screen: sin(rel) right, -cos(rel) up, so the arrow sits
+        # where the body would be if the frustum wrapped around the screen.
+        ux, uy = math.sin(rel), -math.cos(rel)
         cx, cy = w * 0.5, h * 0.5
-        radius = min(w, h) * 0.42
-        rad = math.radians(rel)
-        px = cx + math.sin(rad) * radius
-        py = cy - math.cos(rad) * radius * 0.55
+        mx, my = w * 0.5 - 26.0, h * 0.5 - 26.0
+        scale = min(mx / abs(ux) if abs(ux) > 1e-6 else 1e9,
+                    my / abs(uy) if abs(uy) > 1e-6 else 1e9)
+        px, py = cx + ux * scale, cy + uy * scale
         colour = rgb(self.cfg.colour("col_target" if e.index == self.aim.target
                                      else "col_enemy"))
         size = 7.0
-        self.ov.poly([(px, py - size), (px - size * 0.7, py + size * 0.6),
-                      (px + size * 0.7, py + size * 0.6)], colour)
+        # Triangle points along the screen direction, not always straight up.
+        tipx, tipy = px + ux * size, py + uy * size
+        bx, by = px - ux * size * 0.6, py - uy * size * 0.6
+        nx, ny = -uy * size * 0.6, ux * size * 0.6
+        self.ov.poly([(tipx, tipy), (bx + nx, by + ny), (bx - nx, by - ny)],
+                     colour)
 
     def _bomb(self, w, h):
         bomb = None
@@ -374,10 +442,25 @@ class Renderer:
             bomb = None
         if not bomb:
             return
-        left = bomb[0]
-        self.ov.text(w * 0.5, 26, f"C4  {left:0.0f}s",
-                     rgb(self.cfg.colour("col_target")), anchor="center",
-                     shadow=True, size=12)
+        left, defuse_left, defused, being = bomb
+        ov = self.ov
+        col = rgb(self.cfg.colour("col_target"))
+        if defused:
+            ov.text(w * 0.5, 26, "C4  DEFUSED", col, anchor="center",
+                    shadow=True, size=12)
+            return
+        text = f"C4  {left:0.0f}s"
+        if being:
+            text += f"   defuse {defuse_left:0.1f}s"
+        ov.text(w * 0.5, 26, text, col, anchor="center", shadow=True, size=12)
+        if being and defuse_left > 0.0:
+            # A five-second defuse is the common case; without the kit it is
+            # ten, so the bar is an estimate and labelled by the countdown.
+            frac = max(0.0, min(1.0, 1.0 - defuse_left / 10.0))
+            bw = 120.0
+            bx = w * 0.5 - bw * 0.5
+            ov.fill(bx, 34, bx + bw, 38, "#0b0d10")
+            ov.fill(bx, 34, bx + bw * frac, 38, "#5fa8ff")
 
     def _crosshair(self, w, h):
         ov = self.ov
@@ -422,15 +505,32 @@ class Renderer:
         cy_, sy_ = math.cos(math.radians(yaw)), math.sin(math.radians(yaw))
         scale = max(0.3, cfg.radar_zoom)       # pixels per metre
 
+        def plot(wx, wy):
+            dx = wx - eye[0]
+            dy = wy - eye[1]
+            fwd = (dx * cy_ + dy * sy_) * 0.01905
+            right = (dx * sy_ - dy * cy_) * 0.01905
+            return cx + right * scale, cy - fwd * scale
+
+        if cfg.radar_cone:
+            # The view wedge, from the live lens rather than a fixed guess.
+            if cfg.radar_rotate:
+                vx, vy = 0.0, -1.0
+            else:
+                yr = math.radians(ang[1])
+                vx, vy = -math.sin(yr), -math.cos(yr)
+            base = math.atan2(vy, vx)
+            half = math.radians(min(80.0,
+                                    math.degrees(math.atan(self.g.view_tans()[0]))))
+            for side in (-1, 1):
+                a = base + side * half
+                ov.line(cx, cy, cx + math.cos(a) * (r - 5),
+                        cy + math.sin(a) * (r - 5), "#202733", 1)
+
         for e in ents:
             if e.origin is None:
                 continue
-            dx = e.origin[0] - eye[0]
-            dy = e.origin[1] - eye[1]
-            fwd = (dx * cy_ + dy * sy_) * 0.01905
-            right = (dx * sy_ - dy * cy_) * 0.01905
-            px = cx + right * scale
-            py = cy - fwd * scale
+            px, py = plot(e.origin[0], e.origin[1])
             if (px - cx) ** 2 + (py - cy) ** 2 > (r - 3) ** 2:
                 continue
             col = (cfg.colour("col_target") if e.index == self.aim.target
@@ -438,8 +538,53 @@ class Renderer:
                    else cfg.colour("col_enemy"))
             ov.oval(px - 2.5, py - 2.5, px + 2.5, py + 2.5, "", 0,
                     fill=rgb(col))
+            # Height: a short tick up for above us, down for below. The radar is
+            # top-down, so without it a body on a different floor reads as a
+            # body around the corner.
+            dz = e.origin[2] - eye[2]
+            if abs(dz) > 80.0:
+                tick = -3.0 if dz > 0 else 3.0
+                ov.line(px, py, px, py + tick, rgb(col), 1)
+
+        if cfg.radar_bomb:
+            bpos = getattr(self.g, "bomb_pos", None)
+            if bpos:
+                px, py = plot(bpos[0], bpos[1])
+                d = math.hypot(px - cx, py - cy)
+                if d > r - 6:
+                    px = cx + (px - cx) * (r - 6) / d
+                    py = cy + (py - cy) * (r - 6) / d
+                pulse = 0.5 + 0.5 * math.sin(time.monotonic() * 6.0)
+                col = rgb(cfg.colour("col_target"))
+                ov.oval(px - 4, py - 4, px + 4, py + 4, col, 1,
+                        fill=col if pulse > 0.5 else "")
+                ov.text(px, py - 9, "C4", col, anchor="center", shadow=True)
+
+        ov.oval(cx - 3, cy - 3, cx + 3, cy + 3, "", 0, fill="#dfe6f2")
         ov.text(cx, cy - r - 10, "radar", rgb(cfg.colour("col_text")),
                 anchor="center", shadow=True)
+
+    def _spectators(self, w, h):
+        """Who is watching us, refreshed twice a second."""
+        now = time.monotonic()
+        if now - self._spec_at > 0.5:
+            self._spec_at = now
+            try:
+                me, _team = self.g.local_player()
+                self._spec = self.g.spectators(me) if me else []
+            except Exception:
+                self._spec = []
+        if not self._spec:
+            return
+        ov = self.ov
+        shown = self._spec[:6]
+        x = 18.0
+        y = h - 20.0 - len(shown) * 13.0
+        ov.text(x, y - 4, f"spectators {len(self._spec)}",
+                rgb(self.cfg.colour("col_target")), shadow=True)
+        for i, name in enumerate(shown):
+            ov.text(x, y + i * 13, name,
+                    rgb(self.cfg.colour("col_text")), shadow=True)
 
     def _watermark(self, w, h):
         text = (f"ELYYYKKK  {self.fps:4.0f}fps  {self.drawn} bodies  "

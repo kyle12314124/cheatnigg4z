@@ -8,6 +8,12 @@ if not defined PY (
   where python >nul 2>nul && set "PY=python"
 )
 if not defined PY (
+  if exist "%LOCALAPPDATA%\Programs\Python\Python315\python.exe" set "PY=%LOCALAPPDATA%\Programs\Python\Python315\python.exe"
+)
+if not defined PY (
+  if exist "%LOCALAPPDATA%\Programs\Python\Python314\python.exe" set "PY=%LOCALAPPDATA%\Programs\Python\Python314\python.exe"
+)
+if not defined PY (
   if exist "%LOCALAPPDATA%\Programs\Python\Python313\python.exe" set "PY=%LOCALAPPDATA%\Programs\Python\Python313\python.exe"
 )
 if not defined PY (

@@ -14,3 +14,6 @@ python/plate_trace.txt
 # python
 __pycache__/
 *.pyc
+
+# offsets refresh cache
+_offsets_cache/

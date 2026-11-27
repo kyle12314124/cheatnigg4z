@@ -51,6 +51,8 @@ from platecore.offsets import Offsets
 from platecore.proc import Proc, find_game_window, focus_window, key_down
 from platecore.ui import (BRAND, VK_ESC, VK_F1, VK_F2, VK_X, Menu, Overlay,
                           key_name)
+from platecore.updater import (maybe_update, report as report_update,
+                               update_offsets)
 
 
 def load_offsets() -> Offsets:
@@ -748,7 +750,8 @@ def run_selftest() -> int:
         import importlib
         mods = ("platecore.proc", "platecore.mathx", "platecore.offsets",
                 "platecore.config", "platecore.game", "platecore.esp",
-                "platecore.aim", "platecore.ui", "platecore.demo")
+                "platecore.aim", "platecore.ui", "platecore.demo",
+                "platecore.updater")
         for name in mods:
             importlib.import_module(name)
         check(True, "every module imports", f"{len(mods)} modules")
@@ -925,6 +928,27 @@ def run_selftest() -> int:
     check(defaults_vis.get("trigger_vis") is False
           and defaults_vis.get("aim_vis") is False,
           "both spotted gates default to off", "off")
+
+    # The updater is part of the live path now: prove a merge prepends the fresh
+    # value, keeps the old candidates, leaves structural keys alone, and that
+    # the dump's field names map onto the keys this build reads.
+    from platecore.updater import _merge_text, _resolve
+    merged, changed, added = _merge_text(
+        "# head\ndwEntityList 111, 222  # keep me\nentStride 70\n",
+        {"dwEntityList": 0x333, "m_iHealth": 0x34C})
+    check("dwEntityList 333, 111, 222  # keep me" in merged,
+          "updater prepends the fresh anchor", "")
+    check(changed == [("dwEntityList", 0x111, 0x333)],
+          "updater reports the diff", str(changed))
+    check("entStride 70" in merged and added == ["m_iHealth"],
+          "updater leaves structural keys alone", str(added))
+    mapped = _resolve({"client.dll": {"classes": {
+        "C_BaseEntity": {"fields": {"m_iHealth": 844, "m_iTeamNum": 999}},
+        "CCSPlayerController": {"fields": {"m_hPlayerPawn": 2348}},
+    }}}, {"client.dll": {"dwEntityList": 40977840}})
+    check(mapped.get("m_iHealth") == 844
+          and mapped.get("dwEntityList") == 40977840,
+          "updater maps dump fields", str(len(mapped)))
 
     print(f"\n  {'OK' if fails == 0 else 'PROBLEMS'} ({fails} failed)")
     return 0 if fails == 0 else 1
@@ -1126,6 +1150,8 @@ MODES = {
     "--why": "every candidate with the reason it was dropped",
     "--dump": "every non-null slot, nothing filtered",
     "--spotted": "the visibility read, and which mask bit is you",
+    "--update": "fetch the current dump and rewrite offsets.cfg",
+    "--no-update": "skip the automatic offsets refresh for this run",
     "--version": "print the version and exit",
     "--help": "this list",
 }
@@ -1155,6 +1181,13 @@ def main(argv):
         print()
         print(usage())
         return 2
+    if "--update" in argv:
+        return 0 if report_update(update_offsets(here, force=True)) else 1
+    auto = "--no-update" not in argv
+    if auto and "--selftest" not in argv and "--demo" not in argv:
+        note = maybe_update(here)
+        if note:
+            print(note)
     off = load_offsets()
     if "--selftest" in argv:
         return run_selftest()
@@ -1171,6 +1204,21 @@ def main(argv):
     print(f"{BRAND} {__version__}: cs2.exe pid {proc.pid}  client.dll 0x{proc.client:X} "
           f"({proc.client_size / 1048576:.1f} MB)")
     game = Game(proc, off)
+    if auto:
+        me, _team = game.local_player()
+        if me and not game.anchor_live("dwEntityList"):
+            print(f"{BRAND}: offsets do not match this build - refreshing")
+            result = update_offsets(here, force=True)
+            if result.ok and result.changed:
+                print(f"{BRAND}: {len(result.changed)} key(s) refreshed from "
+                      f"{result.source} - reloading offsets.cfg")
+                off = Offsets(off.path)
+                game = Game(proc, off)
+            elif result.ok:
+                print(f"{BRAND}: the public dump has not caught up with this "
+                      f"build yet")
+            else:
+                print(f"{BRAND}: offset refresh failed - {result.error}")
     try:
         if "--anchors" in argv:
             return run_anchors(game)
